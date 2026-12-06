@@ -29,16 +29,71 @@ jobs:
         with:
           packages: 'platform-tools platforms;android-36.1 build-tools;36.0.0'
 
-      - name: Restore Debug Keystore from Base64
+      - name: Restore Original Debug Keystore from GitHub Secret
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+        shell: bash
         run: |
-          if [ ! -f debug.keystore ]; then
-            if [ -f debug.keystore.base64 ]; then
-              tr -d '\r\n' < debug.keystore.base64 | base64 -d > debug.keystore
-            else
-              echo "Missing debug.keystore and debug.keystore.base64 required by app/build.gradle.kts debugConfig."
+          set -euo pipefail
+          trap 'rm -f debug.keystore.tmp' EXIT
+
+          if [ -z "${DEBUG_KEYSTORE_BASE64:-}" ]; then
+            echo "ERROR: GitHub Actions secret DEBUG_KEYSTORE_BASE64 is missing."
+            exit 1
+          fi
+
+          if [ -f debug.keystore ]; then
+            echo "An existing debug.keystore was found. Verifying its certificate before use."
+          else
+            if ! printf '%s' "$DEBUG_KEYSTORE_BASE64" \
+              | tr -d '[:space:]' \
+              | base64 --decode > debug.keystore.tmp 2>/dev/null; then
+              echo "ERROR: Failed to decode DEBUG_KEYSTORE_BASE64."
               exit 1
             fi
+
+            if [ ! -s debug.keystore.tmp ]; then
+              echo "ERROR: Decoded debug.keystore.tmp is empty."
+              exit 1
+            fi
+
+            mv debug.keystore.tmp debug.keystore
+            echo "Original debug keystore restored successfully."
           fi
+
+          test -s debug.keystore
+
+          echo "Keystore file presence and non-empty validation passed."
+
+      - name: Verify Original Debug Keystore Certificate
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          DEBUG_BLOCK=$(awk '/create\("debugConfig"\)/{in_block=1; next} in_block && /^[[:space:]]*\}/{exit} in_block{print}' app/build.gradle.kts)
+          KS_PASS=$(printf '%s\n' "$DEBUG_BLOCK" | sed -n 's/^[[:space:]]*storePassword = "\([^"]*\)".*/\1/p' | head -n 1)
+          KS_ALIAS=$(printf '%s\n' "$DEBUG_BLOCK" | sed -n 's/^[[:space:]]*keyAlias = "\([^"]*\)".*/\1/p' | head -n 1)
+
+          if [ -z "$KS_PASS" ] || [ -z "$KS_ALIAS" ]; then
+            echo "ERROR: Unable to read debugConfig signing settings from app/build.gradle.kts."
+            exit 1
+          fi
+
+          export KS_PASS
+          if ! KEYTOOL_OUT=$(keytool -list -v -keystore debug.keystore -alias "$KS_ALIAS" -storepass:env KS_PASS 2>/dev/null); then
+            echo "ERROR: debug.keystore verification failed for the configured alias or password."
+            exit 1
+          fi
+
+          ACTUAL_SHA1=$(printf '%s\n' "$KEYTOOL_OUT" | sed -n 's/^[[:space:]]*SHA1:[[:space:]]*\([0-9A-Fa-f:]*\).*/\1/p' | head -n 1 | tr -d ':' | tr '[:upper:]' '[:lower:]')
+          EXPECTED_SHA1="2633dddc6f10cc18a267e8d25baf84ce7527976d"
+
+          if [ "$ACTUAL_SHA1" != "$EXPECTED_SHA1" ]; then
+            echo "ERROR: debug.keystore SHA-1 fingerprint mismatch. Expected ${EXPECTED_SHA1}."
+            exit 1
+          fi
+
+          echo "Original debug keystore alias and SHA-1 verification passed (${ACTUAL_SHA1})."
 
       - name: Setup Gradle (matches gradle-wrapper.properties 9.3.1)
         uses: gradle/actions/setup-gradle@v4
