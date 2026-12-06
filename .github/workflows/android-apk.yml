@@ -104,9 +104,9 @@ jobs:
         run: |
           if [ -f ./gradlew ]; then
             chmod +x ./gradlew
-            ./gradlew :app:assembleDebug --no-daemon --stacktrace
+            ./gradlew :app:assembleDebug --no-daemon --stacktrace -Pkotlin.compiler.execution.strategy=daemon
           else
-            gradle :app:assembleDebug --no-daemon --stacktrace
+            gradle :app:assembleDebug --no-daemon --stacktrace -Pkotlin.compiler.execution.strategy=daemon
           fi
 
       - name: Verify Debug APK Output
