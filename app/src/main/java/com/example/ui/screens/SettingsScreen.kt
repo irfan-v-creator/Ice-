@@ -41,6 +41,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -78,6 +79,11 @@ fun SettingsScreen(
   val scrollState = rememberScrollState()
   val snackbarHostState = remember { SnackbarHostState() }
   val scope = rememberCoroutineScope()
+
+  LaunchedEffect(cloudSyncViewModel) {
+    viewModel.refreshStorageDiagnostics()
+    cloudSyncViewModel?.refreshLocalQueueSummaryIfSignedIn()
+  }
 
   val exportBackupLauncher = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.CreateDocument("application/json")
@@ -261,7 +267,7 @@ fun SettingsScreen(
               color = FigmaInk
             )
             Text(
-              text = "Active on device with SQLite Write-Ahead Logging (WAL)",
+              text = state.offlineStorageStatus,
               style = MaterialTheme.typography.bodySmall,
               color = FigmaMuted
             )

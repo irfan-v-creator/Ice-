@@ -354,7 +354,7 @@ fun EditPurchaseInvoiceDialog(
       when (inv.discountType) {
         DiscountType.NONE -> "0"
         DiscountType.FLAT -> SubledgerCalculationEngine.formatPaiseForInput(inv.discountValueRaw)
-        DiscountType.PERCENT -> (inv.discountValueRaw / 100.0).let { if (it == it.toLong().toDouble()) it.toLong().toString() else it.toString() }
+        DiscountType.PERCENT -> SubledgerCalculationEngine.formatBasisPointsAsPercent(inv.discountValueRaw)
       }
     )
   }
@@ -411,7 +411,7 @@ fun EditPurchaseInvoiceDialog(
   val discRaw = when (discountType) {
     DiscountType.NONE -> 0L
     DiscountType.FLAT -> SubledgerCalculationEngine.parseRupeesToPaiseOrNull(discountValueText, allowNegative = false, allowEmptyAsZero = true) ?: 0L
-    DiscountType.PERCENT -> ((discountValueText.toDoubleOrNull() ?: 0.0) * 100.0).toLong().coerceIn(0L, 10000L)
+    DiscountType.PERCENT -> runCatching { SubledgerCalculationEngine.parsePercentToBasisPoints(discountValueText) }.getOrDefault(0L)
   }
   val chargesPaise = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(additionalChargesText, allowNegative = false, allowEmptyAsZero = true) ?: 0L
   val computedTotals = SubledgerCalculationEngine.computeInvoiceTotals(subtotalPaise, discountType, discRaw, chargesPaise)

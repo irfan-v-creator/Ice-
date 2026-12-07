@@ -12,6 +12,7 @@ import com.example.data.repository.SubledgerRepository
 import com.example.data.repository.SupplierRepository
 import com.example.domain.engine.CreditLimitAssessment
 import com.example.domain.engine.SubledgerCalculationEngine
+import com.example.domain.model.DiscountType
 import com.example.domain.model.InvoiceCancellationPaymentMode
 import com.example.domain.model.PartyType
 import com.example.domain.model.PaymentAllocationType
@@ -23,23 +24,30 @@ import com.example.domain.model.PurchaseInvoice
 import com.example.domain.model.PurchaseInvoiceDetail
 import com.example.domain.model.PurchaseInvoiceItem
 import com.example.domain.model.ReturnSettlementType
+import com.example.domain.model.SubledgerEntryType
 import com.example.domain.model.Supplier
+import com.example.domain.model.UnitType
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import java.util.UUID
 
 data class PurchaseItemDraft(
   val product: Product,
   val batchNumber: String,
   val expiryDate: Long,
   val quantityPieces: Int,
-  val costPerPiecePaise: Long
+  val costPerPiecePaise: Long,
+  val unitType: UnitType = UnitType.PIECE,
+  val unitQuantity: Int = quantityPieces,
+  val unitRatePaise: Long = costPerPiecePaise
 ) {
   val lineTotalPaise: Long get() = quantityPieces.toLong() * costPerPiecePaise
 }
@@ -121,6 +129,24 @@ class PurchaseViewModel(
           .mapValues { (_, list) -> list.sumOf { it.allocatedAmountPaise } }
       }
       .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
+  val supplierUnpaidOpeningBalances: StateFlow<Map<Long, Long>> =
+    combine(
+      subledgerRepo?.allEntries ?: flowOf(emptyList()),
+      subledgerRepo?.getAllActiveAllocationsByPartyType(PartyType.SUPPLIER) ?: flowOf(emptyList())
+    ) { entries, allocs ->
+      val openingCreditsBySup = entries
+        .filter { !it.isReversed && it.partyType == PartyType.SUPPLIER && it.entryType == SubledgerEntryType.OPENING_BALANCE && it.creditPaise > 0L }
+        .groupBy { it.partyId }
+        .mapValues { (_, list) -> list.sumOf { it.creditPaise } }
+      val openingAllocBySup = allocs
+        .filter { !it.isReversed && it.allocationType == PaymentAllocationType.OPENING_BALANCE }
+        .groupBy { it.partyId }
+        .mapValues { (_, list) -> list.sumOf { it.allocatedAmountPaise } }
+      openingCreditsBySup.mapValues { (supId, origCredit) ->
+        (origCredit - (openingAllocBySup[supId] ?: 0L)).coerceAtLeast(0L)
+      }.filterValues { it > 0L }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
 
   suspend fun generateNextInvoiceNumber(): String {
     return purchaseRepo.generateNextInvoiceNumber()
@@ -279,6 +305,9 @@ class PurchaseViewModel(
     notes: String,
     applyAvailableAdvance: Boolean = true,
     allowCreditLimitOverride: Boolean = false,
+    discountType: DiscountType = DiscountType.NONE,
+    discountValueRaw: Long = 0L,
+    additionalChargesPaise: Long = 0L,
     onCreditLimitExceeded: ((CreditLimitAssessment) -> Unit)? = null,
     onSuccess: () -> Unit,
     onError: (String) -> Unit
@@ -294,7 +323,10 @@ class PurchaseViewModel(
             expiryDate = draft.expiryDate,
             quantityPieces = draft.quantityPieces,
             costPerPiecePaise = draft.costPerPiecePaise,
-            lineTotalPaise = draft.lineTotalPaise
+            lineTotalPaise = draft.lineTotalPaise,
+            unitType = draft.unitType,
+            unitQuantity = draft.unitQuantity,
+            unitRatePaise = draft.unitRatePaise
           )
         }
 
@@ -308,7 +340,10 @@ class PurchaseViewModel(
           paymentMethod = paymentMethod,
           notes = notes,
           applyAvailableAdvance = applyAvailableAdvance,
-          allowCreditLimitOverride = allowCreditLimitOverride
+          allowCreditLimitOverride = allowCreditLimitOverride,
+          discountType = discountType,
+          discountValueRaw = discountValueRaw,
+          additionalChargesPaise = additionalChargesPaise
         )
         onSuccess()
       } catch (e: CancellationException) {
@@ -333,6 +368,10 @@ class PurchaseViewModel(
     paymentDate: Long,
     paymentMethod: PaymentMethod,
     notes: String,
+    operationRef: String = UUID.randomUUID().toString(),
+    useManualAllocation: Boolean = false,
+    manualInvoiceAllocations: Map<Long, Long> = emptyMap(),
+    manualOpeningBalancePaise: Long = 0L,
     onSuccess: () -> Unit,
     onError: (String) -> Unit
   ) {
@@ -345,7 +384,11 @@ class PurchaseViewModel(
           amountPaise = amountPaise,
           paymentDate = paymentDate,
           paymentMethod = paymentMethod,
-          notes = notes
+          notes = notes,
+          operationRef = operationRef,
+          useManualAllocation = useManualAllocation,
+          manualInvoiceAllocations = manualInvoiceAllocations,
+          manualOpeningBalancePaise = manualOpeningBalancePaise
         )
         onSuccess()
       } catch (e: CancellationException) {
@@ -360,6 +403,9 @@ class PurchaseViewModel(
 
   fun applySupplierAdvance(
     supplierId: Long,
+    useManualAllocation: Boolean = false,
+    manualInvoiceAllocations: Map<Long, Long> = emptyMap(),
+    manualOpeningBalancePaise: Long = 0L,
     onSuccess: (Long) -> Unit,
     onError: (String) -> Unit
   ) {
@@ -367,7 +413,12 @@ class PurchaseViewModel(
     viewModelScope.launch {
       _isSubmitting.value = true
       try {
-        val applied = purchaseRepo.applyAvailableSupplierAdvance(supplierId)
+        val applied = purchaseRepo.applyAvailableSupplierAdvance(
+          supplierId = supplierId,
+          useManualAllocation = useManualAllocation,
+          manualInvoiceAllocations = manualInvoiceAllocations,
+          manualOpeningBalancePaise = manualOpeningBalancePaise
+        )
         onSuccess(applied)
       } catch (e: CancellationException) {
         throw e

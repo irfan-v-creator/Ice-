@@ -144,7 +144,7 @@ class CloudSyncRepository(
   }
 
   suspend fun refreshLocalPendingQueueSummary(): SyncWorkspaceMetaEntity? = withContext(Dispatchers.IO) {
-    guardSessionMutation(mutationGate) {
+    guardSessionMutation(mutationGate, notifyCommit = false) {
       val uid = auth.currentUser?.uid ?: return@guardSessionMutation null
     val now = System.currentTimeMillis()
     val dao = syncDb.syncStateDao()
@@ -203,7 +203,7 @@ class CloudSyncRepository(
         IllegalStateException("Google Sign-In required before accessing Firestore.")
       )
 
-      guardSessionMutation(mutationGate) {
+      guardSessionMutation(mutationGate, notifyCommit = false) {
         executeSyncNowInternal(resolvedUid, forceRetryFailed)
       }
     }
@@ -565,7 +565,7 @@ class CloudSyncRepository(
       val resolvedUid = uid ?: return@withContext Result.failure(
         IllegalStateException("Google Sign-In required before resolving conflicts.")
       )
-      guardSessionMutation(mutationGate) {
+      guardSessionMutation(mutationGate, notifyCommit = false) {
         executeResolveConflictInternal(resolvedUid, candidate, strategy)
       }
     }

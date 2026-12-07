@@ -73,6 +73,7 @@ class ProductRepository(
   private val productDao = db.productDao()
   private val unitDao = db.productUnitDao()
   private val productSupplierDao = db.productSupplierDao()
+  private val auditDao = db.financialAuditLogDao()
 
   val allActiveProducts: Flow<List<Product>> = productDao.getAllActive().map { list ->
     list.map { it.toDomain() }
@@ -112,7 +113,8 @@ class ProductRepository(
     product: Product,
     piecesPerBox: Int,
     boxesPerCarton: Int,
-    supplierCosts: List<ProductSupplier> = emptyList()
+    supplierCosts: List<ProductSupplier> = emptyList(),
+    replaceSupplierCosts: Boolean = false
   ): Long = guardSessionMutation(mutationGate) {
     db.withTransaction {
     UnitConversionEngine.validateRatios(piecesPerBox, boxesPerCarton)
@@ -145,6 +147,14 @@ class ProductRepository(
       )
     )
 
+    if (replaceSupplierCosts) {
+      val keptSupplierIds = supplierCosts.map { it.supplierId }.toSet()
+      val existingRows = productSupplierDao.getSuppliersForProductSync(productId)
+      existingRows
+        .filter { it.supplierId !in keptSupplierIds }
+        .forEach { productSupplierDao.delete(it) }
+    }
+
     for (sc in supplierCosts) {
       val existingSc = productSupplierDao.getSpecificSupplierCost(productId, sc.supplierId)
       productSupplierDao.insertOrUpdate(
@@ -164,7 +174,32 @@ class ProductRepository(
   }
 
   suspend fun softDelete(productId: Long) = guardSessionMutation(mutationGate) {
-    productDao.softDelete(productId)
+    db.withTransaction {
+      val existing = productDao.getProductSync(productId) ?: return@withTransaction
+      if (!existing.isActive) return@withTransaction
+      val now = System.currentTimeMillis()
+      productDao.softDelete(productId, now)
+      auditDao.insert(
+        FinancialAuditLogEntity(
+          operationType = AuditOperationType.FINANCIAL_ADJUSTMENT,
+          entityType = "PRODUCT",
+          entityId = productId,
+          reason = "Product archived / soft-deleted",
+          beforeJson = JSONObject()
+            .put("name", existing.name)
+            .put("sku", existing.sku)
+            .put("category", existing.category)
+            .put("isActive", existing.isActive)
+            .toString(),
+          afterJson = JSONObject()
+            .put("isActive", false)
+            .put("deletedAt", now)
+            .toString(),
+          operationReference = existing.sku,
+          createdAt = now
+        )
+      )
+    }
   }
 }
 
@@ -495,7 +530,32 @@ class SupplierRepository(
   }
 
   suspend fun softDelete(supplierId: Long) = guardSessionMutation(mutationGate) {
-    supplierDao.softDelete(supplierId)
+    db.withTransaction {
+      val existing = supplierDao.getSupplierSync(supplierId) ?: return@withTransaction
+      if (!existing.isActive) return@withTransaction
+      val now = System.currentTimeMillis()
+      supplierDao.softDelete(supplierId, now)
+      auditDao.insert(
+        FinancialAuditLogEntity(
+          operationType = AuditOperationType.FINANCIAL_ADJUSTMENT,
+          entityType = "SUPPLIER",
+          entityId = supplierId,
+          relatedPartyType = PartyType.SUPPLIER,
+          relatedPartyId = supplierId,
+          reason = "Supplier archived / soft-deleted",
+          beforeJson = JSONObject()
+            .put("name", existing.name)
+            .put("isActive", existing.isActive)
+            .toString(),
+          afterJson = JSONObject()
+            .put("isActive", false)
+            .put("deletedAt", now)
+            .toString(),
+          operationReference = existing.name,
+          createdAt = now
+        )
+      )
+    }
   }
 }
 
@@ -847,7 +907,32 @@ class CustomerRepository(
   }
 
   suspend fun softDelete(customerId: Long) = guardSessionMutation(mutationGate) {
-    customerDao.softDelete(customerId)
+    db.withTransaction {
+      val existing = customerDao.getCustomerSync(customerId) ?: return@withTransaction
+      if (!existing.isActive) return@withTransaction
+      val now = System.currentTimeMillis()
+      customerDao.softDelete(customerId, now)
+      auditDao.insert(
+        FinancialAuditLogEntity(
+          operationType = AuditOperationType.FINANCIAL_ADJUSTMENT,
+          entityType = "CUSTOMER",
+          entityId = customerId,
+          relatedPartyType = PartyType.CUSTOMER,
+          relatedPartyId = customerId,
+          reason = "Customer archived / soft-deleted",
+          beforeJson = JSONObject()
+            .put("shopName", existing.shopName)
+            .put("isActive", existing.isActive)
+            .toString(),
+          afterJson = JSONObject()
+            .put("isActive", false)
+            .put("deletedAt", now)
+            .toString(),
+          operationReference = existing.shopName,
+          createdAt = now
+        )
+      )
+    }
   }
 }
 
@@ -1148,6 +1233,7 @@ class PurchaseRepository(
   private val movementDao = db.stockMovementDao()
   private val subledgerDao = db.subledgerDao()
   private val allocationDao = db.paymentAllocationDao()
+  private val auditDao = db.financialAuditLogDao()
 
   private val appSettingDao = db.appSettingDao()
 
@@ -1276,6 +1362,30 @@ class PurchaseRepository(
       partyAddressSnapshot = supplier.address
     )
     val invoiceId = purchaseDao.insert(invoiceEntity)
+
+    if (assessment.isExceeded && allowCreditLimitOverride) {
+      auditDao.insert(
+        FinancialAuditLogEntity(
+          operationType = AuditOperationType.FINANCIAL_ADJUSTMENT,
+          entityType = "PURCHASE_INVOICE",
+          entityId = invoiceId,
+          relatedPartyType = PartyType.SUPPLIER,
+          relatedPartyId = supplierId,
+          reason = "Confirmed supplier credit limit override (${SubledgerCalculationEngine.formatPaise(assessment.projectedBalancePaise)} > ${SubledgerCalculationEngine.formatPaise(assessment.creditLimitPaise)})",
+          beforeJson = JSONObject()
+            .put("currentBalancePaise", assessment.currentBalancePaise)
+            .put("creditLimitPaise", assessment.creditLimitPaise)
+            .toString(),
+          afterJson = JSONObject()
+            .put("projectedBalancePaise", assessment.projectedBalancePaise)
+            .put("exceededByPaise", assessment.exceededByPaise)
+            .put("newExposurePaise", assessment.newCreditExposurePaise)
+            .toString(),
+          operationReference = cleanInvoiceNumber,
+          createdAt = now
+        )
+      )
+    }
 
     val parsedTrailingSeq = cleanInvoiceNumber.substringAfterLast("-").toIntOrNull()
     val currentSeq = appSettingDao.getSync("seq_purchase_invoice")?.value?.toIntOrNull() ?: 0
@@ -1469,10 +1579,65 @@ class PurchaseRepository(
     amountPaise: Long,
     paymentDate: Long,
     paymentMethod: PaymentMethod,
-    notes: String
+    notes: String,
+    operationRef: String = "",
+    useManualAllocation: Boolean = false,
+    manualInvoiceAllocations: Map<Long, Long> = emptyMap(),
+    manualOpeningBalancePaise: Long = 0L
   ): Long = guardSessionMutation(mutationGate) {
     db.withTransaction {
     require(amountPaise > 0) { "Payment amount must be greater than zero" }
+
+    val cleanRef = operationRef.trim()
+    if (cleanRef.isNotBlank()) {
+      val existingPayment = subledgerDao.getPaymentByOperationRefSync(
+        partyType = PartyType.SUPPLIER,
+        partyId = supplierId,
+        operationRef = cleanRef
+      )
+      if (existingPayment != null) {
+        return@withTransaction existingPayment.id
+      }
+    }
+
+    val openingTargets = buildSupplierOpeningTargets(supplierId)
+    val unpaidInvoices = purchaseDao.getUnpaidForSupplier(supplierId)
+    val invoiceTargets = unpaidInvoices.map { inv ->
+      InvoiceAllocationTarget(
+        invoiceId = inv.id,
+        totalAmountPaise = inv.totalAmountPaise,
+        alreadyPaidPaise = inv.paidAmountPaise,
+        invoiceDate = inv.invoiceDate
+      )
+    }
+
+    // Validate allocation inputs before inserting subledger entry
+    val previewAllocationResult = if (useManualAllocation) {
+      PaymentAllocationEngine.allocateManualAcrossDuesAndAdvance(
+        paymentId = 0L,
+        partyType = PartyType.SUPPLIER,
+        partyId = supplierId,
+        totalPaymentPaise = amountPaise,
+        openingBalances = openingTargets,
+        invoices = invoiceTargets,
+        requestedOpeningBalancePaise = manualOpeningBalancePaise,
+        requestedInvoiceAllocations = manualInvoiceAllocations,
+        allocatedAt = paymentDate,
+        advanceNote = "Supplier advance payment (${paymentMethod.displayName})${if (notes.isNotBlank()) " - $notes" else ""}",
+        allowExcessAsAdvance = true
+      )
+    } else {
+      PaymentAllocationEngine.allocateFifoAcrossDuesAndAdvance(
+        paymentId = 0L,
+        partyType = PartyType.SUPPLIER,
+        partyId = supplierId,
+        totalPaymentPaise = amountPaise,
+        openingBalances = openingTargets,
+        invoices = invoiceTargets,
+        allocatedAt = paymentDate,
+        advanceNote = "Supplier advance payment (${paymentMethod.displayName})${if (notes.isNotBlank()) " - $notes" else ""}"
+      )
+    }
 
     // 1. Record in Subledger (Debit AP, reducing what we owe)
     val subledgerId = subledgerDao.insert(
@@ -1485,42 +1650,21 @@ class PurchaseRepository(
         debitPaise = amountPaise,
         creditPaise = 0L,
         entryDate = paymentDate,
-        notes = "Supplier Payment (${paymentMethod.displayName}) - $notes"
+        notes = "Supplier Payment (${paymentMethod.displayName}) - $notes",
+        operationRef = cleanRef
       )
     )
 
-    // 2. FIFO Allocation across opening balance + unpaid invoices + ADVANCE for any excess
-    val openingTargets = buildSupplierOpeningTargets(supplierId)
-    val unpaidInvoices = purchaseDao.getUnpaidForSupplier(supplierId)
-    val invoiceTargets = unpaidInvoices.map { inv ->
-      InvoiceAllocationTarget(
-        invoiceId = inv.id,
-        totalAmountPaise = inv.totalAmountPaise,
-        alreadyPaidPaise = inv.paidAmountPaise,
-        invoiceDate = inv.invoiceDate
-      )
+    // 2. Persist validated allocations linked to subledgerId
+    for (alloc in previewAllocationResult.allocations) {
+      allocationDao.insert(alloc.copy(paymentId = subledgerId).toEntity())
     }
 
-    val allocationResult = PaymentAllocationEngine.allocateFifoAcrossDuesAndAdvance(
-      paymentId = subledgerId,
-      partyType = PartyType.SUPPLIER,
-      partyId = supplierId,
-      totalPaymentPaise = amountPaise,
-      openingBalances = openingTargets,
-      invoices = invoiceTargets,
-      allocatedAt = paymentDate,
-      advanceNote = "Supplier advance payment (${paymentMethod.displayName})${if (notes.isNotBlank()) " - $notes" else ""}"
-    )
-
-    for (alloc in allocationResult.allocations) {
-      allocationDao.insert(alloc.toEntity())
-    }
-
-    for ((invId, addedPaid) in allocationResult.invoiceAdditionalPaidPaise) {
+    for ((invId, addedPaid) in previewAllocationResult.invoiceAdditionalPaidPaise) {
       if (addedPaid <= 0L) continue
       val inv = unpaidInvoices.first { it.id == invId }
       val newPaid = (inv.paidAmountPaise + addedPaid).coerceAtMost(inv.totalAmountPaise)
-      val status = allocationResult.invoiceStatuses[invId] ?: PaymentStatus.PARTIALLY_PAID
+      val status = previewAllocationResult.invoiceStatuses[invId] ?: PaymentStatus.PARTIALLY_PAID
       purchaseDao.update(inv.copy(paidAmountPaise = newPaid, paymentStatus = status))
     }
 
@@ -1530,7 +1674,10 @@ class PurchaseRepository(
 
   suspend fun applyAvailableSupplierAdvance(
     supplierId: Long,
-    appliedAt: Long = System.currentTimeMillis()
+    appliedAt: Long = System.currentTimeMillis(),
+    useManualAllocation: Boolean = false,
+    manualInvoiceAllocations: Map<Long, Long> = emptyMap(),
+    manualOpeningBalancePaise: Long = 0L
   ): Long = guardSessionMutation(mutationGate) {
     db.withTransaction {
     val activeAdvances = allocationDao.getActiveAllocationsByTypeForPartySync(
@@ -1539,6 +1686,102 @@ class PurchaseRepository(
       allocationType = PaymentAllocationType.ADVANCE
     )
     if (activeAdvances.isEmpty()) return@withTransaction 0L
+
+    if (useManualAllocation) {
+      val totalAvailable = activeAdvances.sumOf { it.allocatedAmountPaise }
+      val requestedTotal = manualOpeningBalancePaise + manualInvoiceAllocations.values.sum()
+      require(requestedTotal > 0L) { "Enter at least one bill or opening balance amount to apply advance." }
+      require(requestedTotal <= totalAvailable) {
+        "Requested allocation (${SubledgerCalculationEngine.formatPaise(requestedTotal)}) exceeds available advance (${SubledgerCalculationEngine.formatPaise(totalAvailable)})."
+      }
+
+      val initialOpeningTargets = buildSupplierOpeningTargets(supplierId)
+      val initialUnpaid = purchaseDao.getUnpaidForSupplier(supplierId)
+      val initialInvoiceTargets = initialUnpaid.map { inv ->
+        InvoiceAllocationTarget(inv.id, inv.totalAmountPaise, inv.paidAmountPaise, inv.invoiceDate)
+      }
+      PaymentAllocationEngine.allocateManualAcrossDuesAndAdvance(
+        paymentId = activeAdvances.first().paymentId,
+        partyType = PartyType.SUPPLIER,
+        partyId = supplierId,
+        totalPaymentPaise = totalAvailable,
+        openingBalances = initialOpeningTargets,
+        invoices = initialInvoiceTargets,
+        requestedOpeningBalancePaise = manualOpeningBalancePaise,
+        requestedInvoiceAllocations = manualInvoiceAllocations,
+        allocatedAt = appliedAt,
+        allowExcessAsAdvance = true
+      )
+
+      var obRemaining = manualOpeningBalancePaise
+      val invRemaining = manualInvoiceAllocations.filterValues { it > 0L }.toMutableMap()
+      var totalApplied = 0L
+
+      for (adv in activeAdvances) {
+        val neededNow = obRemaining + invRemaining.values.sum()
+        if (neededNow <= 0L) break
+        var advBudget = adv.allocatedAmountPaise
+        if (advBudget <= 0L) continue
+
+        val takeOb = kotlin.math.min(advBudget, obRemaining)
+        advBudget -= takeOb
+        val takeInv = mutableMapOf<Long, Long>()
+        for ((invId, remAmt) in invRemaining) {
+          if (advBudget <= 0L) break
+          if (remAmt <= 0L) continue
+          val slice = kotlin.math.min(advBudget, remAmt)
+          takeInv[invId] = slice
+          advBudget -= slice
+        }
+        val consumedNow = takeOb + takeInv.values.sum()
+        if (consumedNow <= 0L) continue
+
+        val stepOpening = buildSupplierOpeningTargets(supplierId)
+        val stepInvoices = purchaseDao.getUnpaidForSupplier(supplierId)
+        val stepTargets = stepInvoices.map { inv ->
+          InvoiceAllocationTarget(inv.id, inv.totalAmountPaise, inv.paidAmountPaise, inv.invoiceDate)
+        }
+        val stepResult = PaymentAllocationEngine.allocateManualAcrossDuesAndAdvance(
+          paymentId = adv.paymentId,
+          partyType = PartyType.SUPPLIER,
+          partyId = supplierId,
+          totalPaymentPaise = adv.allocatedAmountPaise,
+          openingBalances = stepOpening,
+          invoices = stepTargets,
+          requestedOpeningBalancePaise = takeOb,
+          requestedInvoiceAllocations = takeInv,
+          allocatedAt = appliedAt,
+          advanceNote = "Remaining supplier advance (Payment #${adv.paymentId})",
+          allowExcessAsAdvance = true
+        )
+
+        allocationDao.markReversed(adv.id, appliedAt, "Applied supplier advance manually")
+        for (alloc in stepResult.allocations) {
+          val updatedNotes = when (alloc.allocationType) {
+            PaymentAllocationType.INVOICE -> "Applied supplier advance manually (Payment #${adv.paymentId})"
+            PaymentAllocationType.OPENING_BALANCE -> "Applied supplier advance manually to opening balance (Payment #${adv.paymentId})"
+            PaymentAllocationType.ADVANCE -> alloc.notes
+          }
+          val consumedFlag = alloc.allocationType != PaymentAllocationType.ADVANCE
+          allocationDao.insert(alloc.copy(notes = updatedNotes, isFromAdvanceConsumption = consumedFlag).toEntity())
+        }
+        for ((invId, addedPaid) in stepResult.invoiceAdditionalPaidPaise) {
+          if (addedPaid <= 0L) continue
+          val inv = stepInvoices.first { it.id == invId }
+          val newPaid = (inv.paidAmountPaise + addedPaid).coerceAtMost(inv.totalAmountPaise)
+          val status = stepResult.invoiceStatuses[invId] ?: PaymentStatus.PARTIALLY_PAID
+          purchaseDao.update(inv.copy(paidAmountPaise = newPaid, paymentStatus = status))
+        }
+
+        obRemaining -= takeOb
+        for ((invId, taken) in takeInv) {
+          val left = (invRemaining[invId] ?: 0L) - taken
+          if (left <= 0L) invRemaining.remove(invId) else invRemaining[invId] = left
+        }
+        totalApplied += consumedNow
+      }
+      return@withTransaction totalApplied
+    }
 
     var totalApplied = 0L
     for (adv in activeAdvances) {
@@ -1603,6 +1846,7 @@ class SalesRepository(
   private val movementDao = db.stockMovementDao()
   private val subledgerDao = db.subledgerDao()
   private val allocationDao = db.paymentAllocationDao()
+  private val auditDao = db.financialAuditLogDao()
 
   private val appSettingDao = db.appSettingDao()
 
@@ -1624,6 +1868,29 @@ class SalesRepository(
 
   val allSalesItems: Flow<List<SalesInvoiceItem>> = itemDao.getAllItems().map { list ->
     list.map { it.toDomain() }
+  }
+
+  data class OverdueInvoiceSummary(
+    val overdueCount: Int,
+    val totalOverdueBalancePaise: Long,
+    val oldestOverdueDueDate: Long?
+  ) {
+    val hasOverdueInvoices: Boolean get() = overdueCount > 0
+  }
+
+  suspend fun getOverdueSummaryForCustomerSync(
+    customerId: Long,
+    asOfDate: Long = System.currentTimeMillis()
+  ): OverdueInvoiceSummary {
+    val unpaid = salesDao.getUnpaidForCustomer(customerId)
+    val overdue = unpaid.filter {
+      it.dueDate > 0L && it.dueDate < asOfDate && (it.totalAmountPaise - it.paidAmountPaise) > 0L
+    }
+    return OverdueInvoiceSummary(
+      overdueCount = overdue.size,
+      totalOverdueBalancePaise = overdue.sumOf { (it.totalAmountPaise - it.paidAmountPaise).coerceAtLeast(0L) },
+      oldestOverdueDueDate = overdue.minOfOrNull { it.dueDate }
+    )
   }
 
   data class RequestedSaleLine(
@@ -1810,6 +2077,30 @@ class SalesRepository(
     )
     val invoiceId = salesDao.insert(headerEntity)
 
+    if (assessment.isExceeded && allowCreditLimitOverride) {
+      auditDao.insert(
+        FinancialAuditLogEntity(
+          operationType = AuditOperationType.FINANCIAL_ADJUSTMENT,
+          entityType = "SALES_INVOICE",
+          entityId = invoiceId,
+          relatedPartyType = PartyType.CUSTOMER,
+          relatedPartyId = customerId,
+          reason = "Confirmed customer credit limit override (${SubledgerCalculationEngine.formatPaise(assessment.projectedBalancePaise)} > ${SubledgerCalculationEngine.formatPaise(assessment.creditLimitPaise)})",
+          beforeJson = JSONObject()
+            .put("currentBalancePaise", assessment.currentBalancePaise)
+            .put("creditLimitPaise", assessment.creditLimitPaise)
+            .toString(),
+          afterJson = JSONObject()
+            .put("projectedBalancePaise", assessment.projectedBalancePaise)
+            .put("exceededByPaise", assessment.exceededByPaise)
+            .put("newExposurePaise", assessment.newCreditExposurePaise)
+            .toString(),
+          operationReference = cleanInvoiceNumber,
+          createdAt = now
+        )
+      )
+    }
+
     val parsedTrailingSeq = cleanInvoiceNumber.substringAfterLast("-").toIntOrNull()
     val currentSeq = appSettingDao.getSync("seq_sales_invoice")?.value?.toIntOrNull() ?: 0
     val nextSeqValue = maxOf(currentSeq + 1, parsedTrailingSeq ?: 0)
@@ -1975,10 +2266,64 @@ class SalesRepository(
     amountPaise: Long,
     paymentDate: Long,
     paymentMethod: PaymentMethod,
-    notes: String
+    notes: String,
+    operationRef: String = "",
+    useManualAllocation: Boolean = false,
+    manualInvoiceAllocations: Map<Long, Long> = emptyMap(),
+    manualOpeningBalancePaise: Long = 0L
   ): Long = guardSessionMutation(mutationGate) {
     db.withTransaction {
     require(amountPaise > 0) { "Payment amount must be greater than zero" }
+
+    val cleanRef = operationRef.trim()
+    if (cleanRef.isNotBlank()) {
+      val existingPayment = subledgerDao.getPaymentByOperationRefSync(
+        partyType = PartyType.CUSTOMER,
+        partyId = customerId,
+        operationRef = cleanRef
+      )
+      if (existingPayment != null) {
+        return@withTransaction existingPayment.id
+      }
+    }
+
+    val openingTargets = buildCustomerOpeningTargets(customerId)
+    val unpaidInvoices = salesDao.getUnpaidForCustomer(customerId)
+    val invoiceTargets = unpaidInvoices.map { inv ->
+      InvoiceAllocationTarget(
+        invoiceId = inv.id,
+        totalAmountPaise = inv.totalAmountPaise,
+        alreadyPaidPaise = inv.paidAmountPaise,
+        invoiceDate = inv.invoiceDate
+      )
+    }
+
+    val previewAllocationResult = if (useManualAllocation) {
+      PaymentAllocationEngine.allocateManualAcrossDuesAndAdvance(
+        paymentId = 0L,
+        partyType = PartyType.CUSTOMER,
+        partyId = customerId,
+        totalPaymentPaise = amountPaise,
+        openingBalances = openingTargets,
+        invoices = invoiceTargets,
+        requestedOpeningBalancePaise = manualOpeningBalancePaise,
+        requestedInvoiceAllocations = manualInvoiceAllocations,
+        allocatedAt = paymentDate,
+        advanceNote = "Customer advance payment (${paymentMethod.displayName})${if (notes.isNotBlank()) " - $notes" else ""}",
+        allowExcessAsAdvance = true
+      )
+    } else {
+      PaymentAllocationEngine.allocateFifoAcrossDuesAndAdvance(
+        paymentId = 0L,
+        partyType = PartyType.CUSTOMER,
+        partyId = customerId,
+        totalPaymentPaise = amountPaise,
+        openingBalances = openingTargets,
+        invoices = invoiceTargets,
+        allocatedAt = paymentDate,
+        advanceNote = "Customer advance payment (${paymentMethod.displayName})${if (notes.isNotBlank()) " - $notes" else ""}"
+      )
+    }
 
     // 1. Record in Subledger (Credit AR, reducing customer debt)
     val subledgerId = subledgerDao.insert(
@@ -1991,42 +2336,21 @@ class SalesRepository(
         debitPaise = 0L,
         creditPaise = amountPaise,
         entryDate = paymentDate,
-        notes = "Payment received (${paymentMethod.displayName}) - $notes"
+        notes = "Payment received (${paymentMethod.displayName}) - $notes",
+        operationRef = cleanRef
       )
     )
 
-    // 2. FIFO Payment Allocation across opening balance + unpaid invoices + ADVANCE for any excess
-    val openingTargets = buildCustomerOpeningTargets(customerId)
-    val unpaidInvoices = salesDao.getUnpaidForCustomer(customerId)
-    val invoiceTargets = unpaidInvoices.map { inv ->
-      InvoiceAllocationTarget(
-        invoiceId = inv.id,
-        totalAmountPaise = inv.totalAmountPaise,
-        alreadyPaidPaise = inv.paidAmountPaise,
-        invoiceDate = inv.invoiceDate
-      )
+    // 2. Persist validated allocations linked to subledgerId
+    for (alloc in previewAllocationResult.allocations) {
+      allocationDao.insert(alloc.copy(paymentId = subledgerId).toEntity())
     }
 
-    val allocationResult = PaymentAllocationEngine.allocateFifoAcrossDuesAndAdvance(
-      paymentId = subledgerId,
-      partyType = PartyType.CUSTOMER,
-      partyId = customerId,
-      totalPaymentPaise = amountPaise,
-      openingBalances = openingTargets,
-      invoices = invoiceTargets,
-      allocatedAt = paymentDate,
-      advanceNote = "Customer advance payment (${paymentMethod.displayName})${if (notes.isNotBlank()) " - $notes" else ""}"
-    )
-
-    for (alloc in allocationResult.allocations) {
-      allocationDao.insert(alloc.toEntity())
-    }
-
-    for ((invId, addedPaid) in allocationResult.invoiceAdditionalPaidPaise) {
+    for ((invId, addedPaid) in previewAllocationResult.invoiceAdditionalPaidPaise) {
       if (addedPaid <= 0L) continue
       val inv = unpaidInvoices.first { it.id == invId }
       val newPaid = (inv.paidAmountPaise + addedPaid).coerceAtMost(inv.totalAmountPaise)
-      val status = allocationResult.invoiceStatuses[invId] ?: PaymentStatus.PARTIALLY_PAID
+      val status = previewAllocationResult.invoiceStatuses[invId] ?: PaymentStatus.PARTIALLY_PAID
       salesDao.update(inv.copy(paidAmountPaise = newPaid, paymentStatus = status))
     }
 
@@ -2036,7 +2360,10 @@ class SalesRepository(
 
   suspend fun applyAvailableCustomerAdvance(
     customerId: Long,
-    appliedAt: Long = System.currentTimeMillis()
+    appliedAt: Long = System.currentTimeMillis(),
+    useManualAllocation: Boolean = false,
+    manualInvoiceAllocations: Map<Long, Long> = emptyMap(),
+    manualOpeningBalancePaise: Long = 0L
   ): Long = guardSessionMutation(mutationGate) {
     db.withTransaction {
     val activeAdvances = allocationDao.getActiveAllocationsByTypeForPartySync(
@@ -2045,6 +2372,102 @@ class SalesRepository(
       allocationType = PaymentAllocationType.ADVANCE
     )
     if (activeAdvances.isEmpty()) return@withTransaction 0L
+
+    if (useManualAllocation) {
+      val totalAvailable = activeAdvances.sumOf { it.allocatedAmountPaise }
+      val requestedTotal = manualOpeningBalancePaise + manualInvoiceAllocations.values.sum()
+      require(requestedTotal > 0L) { "Enter at least one invoice or opening balance amount to apply advance." }
+      require(requestedTotal <= totalAvailable) {
+        "Requested allocation (${SubledgerCalculationEngine.formatPaise(requestedTotal)}) exceeds available advance (${SubledgerCalculationEngine.formatPaise(totalAvailable)})."
+      }
+
+      val initialOpeningTargets = buildCustomerOpeningTargets(customerId)
+      val initialUnpaid = salesDao.getUnpaidForCustomer(customerId)
+      val initialInvoiceTargets = initialUnpaid.map { inv ->
+        InvoiceAllocationTarget(inv.id, inv.totalAmountPaise, inv.paidAmountPaise, inv.invoiceDate)
+      }
+      PaymentAllocationEngine.allocateManualAcrossDuesAndAdvance(
+        paymentId = activeAdvances.first().paymentId,
+        partyType = PartyType.CUSTOMER,
+        partyId = customerId,
+        totalPaymentPaise = totalAvailable,
+        openingBalances = initialOpeningTargets,
+        invoices = initialInvoiceTargets,
+        requestedOpeningBalancePaise = manualOpeningBalancePaise,
+        requestedInvoiceAllocations = manualInvoiceAllocations,
+        allocatedAt = appliedAt,
+        allowExcessAsAdvance = true
+      )
+
+      var obRemaining = manualOpeningBalancePaise
+      val invRemaining = manualInvoiceAllocations.filterValues { it > 0L }.toMutableMap()
+      var totalApplied = 0L
+
+      for (adv in activeAdvances) {
+        val neededNow = obRemaining + invRemaining.values.sum()
+        if (neededNow <= 0L) break
+        var advBudget = adv.allocatedAmountPaise
+        if (advBudget <= 0L) continue
+
+        val takeOb = kotlin.math.min(advBudget, obRemaining)
+        advBudget -= takeOb
+        val takeInv = mutableMapOf<Long, Long>()
+        for ((invId, remAmt) in invRemaining) {
+          if (advBudget <= 0L) break
+          if (remAmt <= 0L) continue
+          val slice = kotlin.math.min(advBudget, remAmt)
+          takeInv[invId] = slice
+          advBudget -= slice
+        }
+        val consumedNow = takeOb + takeInv.values.sum()
+        if (consumedNow <= 0L) continue
+
+        val stepOpening = buildCustomerOpeningTargets(customerId)
+        val stepInvoices = salesDao.getUnpaidForCustomer(customerId)
+        val stepTargets = stepInvoices.map { inv ->
+          InvoiceAllocationTarget(inv.id, inv.totalAmountPaise, inv.paidAmountPaise, inv.invoiceDate)
+        }
+        val stepResult = PaymentAllocationEngine.allocateManualAcrossDuesAndAdvance(
+          paymentId = adv.paymentId,
+          partyType = PartyType.CUSTOMER,
+          partyId = customerId,
+          totalPaymentPaise = adv.allocatedAmountPaise,
+          openingBalances = stepOpening,
+          invoices = stepTargets,
+          requestedOpeningBalancePaise = takeOb,
+          requestedInvoiceAllocations = takeInv,
+          allocatedAt = appliedAt,
+          advanceNote = "Remaining customer advance (Payment #${adv.paymentId})",
+          allowExcessAsAdvance = true
+        )
+
+        allocationDao.markReversed(adv.id, appliedAt, "Applied customer advance manually")
+        for (alloc in stepResult.allocations) {
+          val updatedNotes = when (alloc.allocationType) {
+            PaymentAllocationType.INVOICE -> "Applied customer advance manually (Payment #${adv.paymentId})"
+            PaymentAllocationType.OPENING_BALANCE -> "Applied customer advance manually to opening balance (Payment #${adv.paymentId})"
+            PaymentAllocationType.ADVANCE -> alloc.notes
+          }
+          val consumedFlag = alloc.allocationType != PaymentAllocationType.ADVANCE
+          allocationDao.insert(alloc.copy(notes = updatedNotes, isFromAdvanceConsumption = consumedFlag).toEntity())
+        }
+        for ((invId, addedPaid) in stepResult.invoiceAdditionalPaidPaise) {
+          if (addedPaid <= 0L) continue
+          val inv = stepInvoices.first { it.id == invId }
+          val newPaid = (inv.paidAmountPaise + addedPaid).coerceAtMost(inv.totalAmountPaise)
+          val status = stepResult.invoiceStatuses[invId] ?: PaymentStatus.PARTIALLY_PAID
+          salesDao.update(inv.copy(paidAmountPaise = newPaid, paymentStatus = status))
+        }
+
+        obRemaining -= takeOb
+        for ((invId, taken) in takeInv) {
+          val left = (invRemaining[invId] ?: 0L) - taken
+          if (left <= 0L) invRemaining.remove(invId) else invRemaining[invId] = left
+        }
+        totalApplied += consumedNow
+      }
+      return@withTransaction totalApplied
+    }
 
     var totalApplied = 0L
     for (adv in activeAdvances) {
@@ -2104,6 +2527,7 @@ class ExpenseRepository(
   private val mutationGate: SessionMutationGate? = null
 ) {
   private val expenseDao = db.expenseDao()
+  private val auditDao = db.financialAuditLogDao()
 
   val allExpenses: Flow<List<Expense>> = expenseDao.getAllActive().map { list ->
     list.map { it.toDomain() }
@@ -2117,21 +2541,65 @@ class ExpenseRepository(
     referenceNumber: String = "",
     notes: String = ""
   ): Long = guardSessionMutation(mutationGate) {
-    require(amountPaise > 0) { "Expense amount must be greater than zero" }
-    expenseDao.insert(
-      ExpenseEntity(
-        category = category,
-        amountPaise = amountPaise,
-        expenseDate = expenseDate,
-        paymentMethod = paymentMethod,
-        referenceNumber = referenceNumber,
-        notes = notes
+    db.withTransaction {
+      require(amountPaise > 0) { "Expense amount must be greater than zero" }
+      val now = System.currentTimeMillis()
+      val expenseId = expenseDao.insert(
+        ExpenseEntity(
+          category = category,
+          amountPaise = amountPaise,
+          expenseDate = expenseDate,
+          paymentMethod = paymentMethod,
+          referenceNumber = referenceNumber,
+          notes = notes,
+          createdAt = now
+        )
       )
-    )
+      auditDao.insert(
+        FinancialAuditLogEntity(
+          operationType = AuditOperationType.FINANCIAL_ADJUSTMENT,
+          entityType = "EXPENSE",
+          entityId = expenseId,
+          reason = "Recorded ${category.displayName} expense",
+          beforeJson = "{}",
+          afterJson = JSONObject()
+            .put("category", category.name)
+            .put("amountPaise", amountPaise)
+            .put("paymentMethod", paymentMethod.name)
+            .put("expenseDate", expenseDate)
+            .toString(),
+          operationReference = referenceNumber.ifBlank { "EXP-$expenseId" },
+          createdAt = now
+        )
+      )
+      expenseId
+    }
   }
 
   suspend fun softDelete(expenseId: Long) = guardSessionMutation(mutationGate) {
-    expenseDao.softDelete(expenseId)
+    db.withTransaction {
+      val existing = expenseDao.getByIdSync(expenseId) ?: return@withTransaction
+      if (existing.deletedAt != null) return@withTransaction
+      val now = System.currentTimeMillis()
+      expenseDao.softDelete(expenseId, now)
+      auditDao.insert(
+        FinancialAuditLogEntity(
+          operationType = AuditOperationType.FINANCIAL_ADJUSTMENT,
+          entityType = "EXPENSE",
+          entityId = expenseId,
+          reason = "Expense soft-deleted (${existing.category.displayName})",
+          beforeJson = JSONObject()
+            .put("category", existing.category.name)
+            .put("amountPaise", existing.amountPaise)
+            .toString(),
+          afterJson = JSONObject()
+            .put("deletedAt", now)
+            .toString(),
+          operationReference = existing.referenceNumber.ifBlank { "EXP-$expenseId" },
+          createdAt = now
+        )
+      )
+    }
   }
 }
 

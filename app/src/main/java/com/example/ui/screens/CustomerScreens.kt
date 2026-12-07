@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -37,6 +38,7 @@ import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
@@ -65,6 +67,9 @@ import com.example.domain.engine.SubledgerCalculationEngine
 import com.example.domain.model.Product
 import com.example.ui.components.CurrencyText
 import com.example.ui.components.EmptyStateView
+import com.example.ui.components.FormErrorBanner
+import com.example.ui.components.FormSectionCard
+import com.example.ui.components.FullScreenFormModal
 import com.example.ui.theme.FigmaBackground
 import com.example.ui.theme.FigmaInk
 import com.example.ui.theme.FigmaLine
@@ -80,7 +85,8 @@ import com.example.ui.viewmodel.CustomerWithBalance
 @Composable
 fun CustomerListScreen(
   viewModel: CustomerViewModel,
-  modifier: Modifier = Modifier
+  modifier: Modifier = Modifier,
+  onViewCustomerStatement: ((com.example.domain.model.Customer) -> Unit)? = null
 ) {
   val customersWithBalance by viewModel.customersWithBalance.collectAsState()
   val searchQuery by viewModel.searchQuery.collectAsState()
@@ -230,6 +236,7 @@ fun CustomerListScreen(
                 showDialog = true
               },
               onDelete = { viewModel.deleteCustomer(item.customer.id) },
+              onViewStatement = onViewCustomerStatement?.let { cb -> { cb(item.customer) } },
               onDialError = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } }
             )
           }
@@ -259,6 +266,7 @@ fun CustomerCard(
   item: CustomerWithBalance,
   onEdit: () -> Unit,
   onDelete: () -> Unit,
+  onViewStatement: (() -> Unit)? = null,
   onDialError: (String) -> Unit = {}
 ) {
   val context = LocalContext.current
@@ -382,6 +390,25 @@ fun CustomerCard(
           }
         }
       }
+
+      if (onViewStatement != null) {
+        Spacer(modifier = Modifier.height(10.dp))
+        OutlinedButton(
+          onClick = onViewStatement,
+          shape = RoundedCornerShape(8.dp),
+          modifier = Modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = 48.dp)
+            .testTag("customer_statement_btn_${customer.id}")
+        ) {
+          Text(
+            text = "View Account Statement & Ledger",
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = FigmaNavy
+          )
+        }
+      }
     }
   }
 }
@@ -395,143 +422,191 @@ fun AddEditCustomerDialog(
   onUpdateForm: ((com.example.ui.viewmodel.CustomerFormState) -> com.example.ui.viewmodel.CustomerFormState) -> Unit,
   onSetCustomPrice: (Long, String) -> Unit
 ) {
-  AlertDialog(
-    onDismissRequest = onDismiss,
-    title = {
-      Text(
-        text = if (formState.id == 0L) "Add Retail Shop" else "Edit Shop Details",
-        fontWeight = FontWeight.Bold,
-        color = FigmaInk
-      )
+  val customPriceCount = formState.customPrices.values.count { it.isNotBlank() }
+  var customPricesExpanded by remember(formState.id) {
+    mutableStateOf(customPriceCount > 0)
+  }
+  var customPriceSearch by remember(formState.id) { mutableStateOf("") }
+
+  val filteredProducts = remember(allProducts, customPriceSearch) {
+    val clean = customPriceSearch.trim()
+    if (clean.isEmpty()) allProducts else allProducts.filter {
+      it.name.contains(clean, ignoreCase = true) || it.sku.contains(clean, ignoreCase = true)
+    }
+  }
+
+  FullScreenFormModal(
+    title = if (formState.id == 0L) "Add Retail Shop" else "Edit Shop Details",
+    subtitle = "Shop profile, credit terms, opening ledger & pricing",
+    primaryButtonText = when {
+      formState.isSaving -> "Saving..."
+      formState.isLoadingDetails -> "Loading..."
+      else -> "Save Shop"
     },
-    text = {
-      Column(
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+    primaryEnabled = !formState.isSaving && !formState.isLoadingDetails,
+    primaryTestTag = "save_customer_btn",
+    modalTestTag = "customer_form_modal",
+    onDismiss = onDismiss,
+    onPrimaryClick = onSave
+  ) {
+    FormErrorBanner(errorMessage = formState.errorMessage, testTagValue = "customer_form_error")
+
+    FormSectionCard(
+      title = "1. Shop Identity & Contact",
+      subtitle = "Retail store details for billing & reminders"
+    ) {
+      OutlinedTextField(
+        value = formState.shopName,
+        onValueChange = { onUpdateForm { s -> s.copy(shopName = it, errorMessage = null) } },
+        label = { Text("Shop / Store Name *") },
+        singleLine = true,
         modifier = Modifier
           .fillMaxWidth()
-          .verticalScroll(rememberScrollState())
-      ) {
-        if (formState.errorMessage != null) {
-          Surface(
-            color = FigmaRed.copy(alpha = 0.08f),
-            shape = RoundedCornerShape(8.dp),
-            modifier = Modifier.border(1.dp, FigmaRed.copy(alpha = 0.3f), RoundedCornerShape(8.dp))
-          ) {
-            Text(
-              text = formState.errorMessage,
-              color = FigmaRed,
-              style = MaterialTheme.typography.bodySmall,
-              modifier = Modifier.padding(8.dp)
-            )
-          }
-        }
+          .testTag("customer_shop_name_input")
+      )
 
+      OutlinedTextField(
+        value = formState.ownerName,
+        onValueChange = { onUpdateForm { s -> s.copy(ownerName = it) } },
+        label = { Text("Owner / Contact Person") },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth()
+      )
+
+      OutlinedTextField(
+        value = formState.phoneNumber,
+        onValueChange = { onUpdateForm { s -> s.copy(phoneNumber = it) } },
+        label = { Text("Phone Number") },
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth()
+      )
+
+      OutlinedTextField(
+        value = formState.address,
+        onValueChange = { onUpdateForm { s -> s.copy(address = it) } },
+        label = { Text("Shop Location / Address") },
+        modifier = Modifier.fillMaxWidth()
+      )
+    }
+
+    FormSectionCard(
+      title = "2. Opening Balance & Credit Terms",
+      subtitle = "Baseline subledger receivable/advance and credit control"
+    ) {
+      Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
         OutlinedTextField(
-          value = formState.shopName,
-          onValueChange = { onUpdateForm { s -> s.copy(shopName = it) } },
-          label = { Text("Shop / Store Name *") },
+          value = formState.openingBalanceRupees,
+          onValueChange = { onUpdateForm { s -> s.copy(openingBalanceRupees = it, errorMessage = null) } },
+          label = { Text("Opening Balance (₹)") },
+          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+          singleLine = true,
           modifier = Modifier
-            .fillMaxWidth()
-            .testTag("customer_shop_name_input")
+            .weight(1f)
+            .testTag("customer_opening_balance_input")
         )
 
         OutlinedTextField(
-          value = formState.ownerName,
-          onValueChange = { onUpdateForm { s -> s.copy(ownerName = it) } },
-          label = { Text("Owner / Contact Person") },
-          modifier = Modifier.fillMaxWidth()
+          value = formState.creditLimitRupees,
+          onValueChange = { onUpdateForm { s -> s.copy(creditLimitRupees = it, errorMessage = null) } },
+          label = { Text("Credit Limit (₹)") },
+          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+          singleLine = true,
+          modifier = Modifier.weight(1f)
         )
+      }
 
-        OutlinedTextField(
-          value = formState.phoneNumber,
-          onValueChange = { onUpdateForm { s -> s.copy(phoneNumber = it) } },
-          label = { Text("Phone Number") },
-          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
-          modifier = Modifier.fillMaxWidth()
+      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FilterChip(
+          selected = !formState.openingBalanceIsAdvance,
+          onClick = { onUpdateForm { s -> s.copy(openingBalanceIsAdvance = false) } },
+          label = { Text("Receivable Due", fontSize = 12.sp) },
+          modifier = Modifier.testTag("customer_opening_due_chip")
         )
-
-        OutlinedTextField(
-          value = formState.address,
-          onValueChange = { onUpdateForm { s -> s.copy(address = it) } },
-          label = { Text("Shop Location / Address") },
-          modifier = Modifier.fillMaxWidth()
+        FilterChip(
+          selected = formState.openingBalanceIsAdvance,
+          onClick = { onUpdateForm { s -> s.copy(openingBalanceIsAdvance = true) } },
+          label = { Text("Advance Credit", fontSize = 12.sp) },
+          modifier = Modifier.testTag("customer_opening_advance_chip")
         )
+      }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-          OutlinedTextField(
-            value = formState.openingBalanceRupees,
-            onValueChange = { onUpdateForm { s -> s.copy(openingBalanceRupees = it) } },
-            label = { Text("Opening Balance (₹)") },
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-            modifier = Modifier
-              .weight(1f)
-              .testTag("customer_opening_balance_input")
-          )
-
-          OutlinedTextField(
-            value = formState.creditLimitRupees,
-            onValueChange = { onUpdateForm { s -> s.copy(creditLimitRupees = it) } },
-            label = { Text("Credit Limit (₹)") },
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-            modifier = Modifier.weight(1f)
-          )
-        }
-
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-          FilterChip(
-            selected = !formState.openingBalanceIsAdvance,
-            onClick = { onUpdateForm { s -> s.copy(openingBalanceIsAdvance = false) } },
-            label = { Text("Receivable Due", fontSize = 11.sp) },
-            modifier = Modifier.testTag("customer_opening_due_chip")
-          )
-          FilterChip(
-            selected = formState.openingBalanceIsAdvance,
-            onClick = { onUpdateForm { s -> s.copy(openingBalanceIsAdvance = true) } },
-            label = { Text("Advance Credit", fontSize = 11.sp) },
-            modifier = Modifier.testTag("customer_opening_advance_chip")
-          )
-        }
-
+      Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
         IceTrackDatePickerField(
           label = "Opening Balance Date",
           dateMillis = formState.openingBalanceDate,
           onDateSelected = { millis -> onUpdateForm { s -> s.copy(openingBalanceDate = millis) } },
+          modifier = Modifier.weight(1f),
           testTagValue = "customer_opening_date_picker"
         )
-
-        if (formState.id != 0L) {
-          OutlinedTextField(
-            value = formState.openingBalanceEditReason,
-            onValueChange = { onUpdateForm { s -> s.copy(openingBalanceEditReason = it) } },
-            label = { Text("Opening Balance Change Reason (Audit)") },
-            modifier = Modifier
-              .fillMaxWidth()
-              .testTag("customer_opening_reason_input")
-          )
-        }
 
         OutlinedTextField(
           value = formState.paymentTermsDays,
           onValueChange = { onUpdateForm { s -> s.copy(paymentTermsDays = it) } },
           label = { Text("Payment Terms (Days)") },
           keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-          modifier = Modifier.fillMaxWidth()
+          singleLine = true,
+          modifier = Modifier.weight(1f)
+        )
+      }
+
+      if (formState.id != 0L) {
+        OutlinedTextField(
+          value = formState.openingBalanceEditReason,
+          onValueChange = { onUpdateForm { s -> s.copy(openingBalanceEditReason = it) } },
+          label = { Text("Opening Balance Change Reason (Audit)") },
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("customer_opening_reason_input")
+        )
+      }
+
+      Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = FigmaSoftTeal,
+        modifier = Modifier
+          .fillMaxWidth()
+          .border(1.dp, FigmaLine, RoundedCornerShape(10.dp))
+      ) {
+        Text(
+          text = "Creates an audited baseline subledger ${if (formState.openingBalanceIsAdvance) "advance credit" else "receivable"} entry.",
+          style = MaterialTheme.typography.labelSmall,
+          color = FigmaInk,
+          modifier = Modifier.padding(10.dp)
+        )
+      }
+    }
+
+    if (allProducts.isNotEmpty()) {
+      FormSectionCard(
+        title = "3. Shop-Specific Custom Prices (Optional)",
+        subtitle = "Override default catalog prices for this retail shop",
+        badgeText = if (customPriceCount > 0) "$customPriceCount set" else "Default prices",
+        collapsible = true,
+        expanded = customPricesExpanded,
+        onToggleExpand = { customPricesExpanded = !customPricesExpanded },
+        toggleTestTag = "customer_custom_prices_toggle"
+      ) {
+        OutlinedTextField(
+          value = customPriceSearch,
+          onValueChange = { customPriceSearch = it },
+          placeholder = { Text("Search product or SKU...", color = FigmaMuted) },
+          leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = FigmaMuted) },
+          singleLine = true,
+          shape = RoundedCornerShape(10.dp),
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("customer_custom_price_search")
         )
 
-        if (allProducts.isNotEmpty()) {
-          Spacer(modifier = Modifier.height(4.dp))
+        if (filteredProducts.isEmpty()) {
           Text(
-            text = "Shop-Specific Product Prices (Optional)",
-            style = MaterialTheme.typography.labelMedium,
-            fontWeight = FontWeight.Bold,
-            color = FigmaInk
-          )
-          Text(
-            text = "Leave blank to use the product's default selling price.",
-            style = MaterialTheme.typography.labelSmall,
+            text = "No matching products.",
+            style = MaterialTheme.typography.bodySmall,
             color = FigmaMuted
           )
-          allProducts.forEach { prod ->
+        } else {
+          filteredProducts.forEach { prod ->
             val defaultStr = SubledgerCalculationEngine.formatPaiseForInput(prod.defaultSellingPricePaise)
             OutlinedTextField(
               value = formState.customPrices[prod.id] ?: "",
@@ -545,43 +620,7 @@ fun AddEditCustomerDialog(
             )
           }
         }
-
-        Surface(
-          shape = RoundedCornerShape(8.dp),
-          color = FigmaSoftTeal,
-          modifier = Modifier
-            .fillMaxWidth()
-            .border(1.dp, FigmaLine, RoundedCornerShape(8.dp))
-        ) {
-          Text(
-            text = "Creates an audited baseline subledger ${if (formState.openingBalanceIsAdvance) "advance credit" else "receivable"} entry.",
-            style = MaterialTheme.typography.labelSmall,
-            color = FigmaInk,
-            modifier = Modifier.padding(8.dp)
-          )
-        }
-      }
-    },
-    confirmButton = {
-      Button(
-        onClick = onSave,
-        enabled = !formState.isSaving && !formState.isLoadingDetails,
-        colors = ButtonDefaults.buttonColors(containerColor = FigmaTeal, contentColor = FigmaWhite),
-        modifier = Modifier.testTag("save_customer_btn")
-      ) {
-        Text(
-          when {
-            formState.isSaving -> "Saving..."
-            formState.isLoadingDetails -> "Loading..."
-            else -> "Save Shop"
-          }
-        )
-      }
-    },
-    dismissButton = {
-      TextButton(onClick = onDismiss) {
-        Text("Cancel", color = FigmaMuted)
       }
     }
-  )
+  }
 }

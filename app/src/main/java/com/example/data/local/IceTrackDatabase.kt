@@ -182,6 +182,7 @@ abstract class IceTrackDatabase : RoomDatabase() {
         IceTrackDatabase::class.java,
         dbName
       )
+        .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
         .addMigrations(
           DatabaseMigrations.MIGRATION_1_2,
           DatabaseMigrations.MIGRATION_2_3,

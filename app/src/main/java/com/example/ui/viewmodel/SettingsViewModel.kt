@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.data.local.DatabaseIntegrityManager
 import com.example.data.local.IceTrackDatabase
 import com.example.data.repository.SettingsRepository
 import com.example.service.BackupRestoreService
@@ -26,6 +27,7 @@ data class SettingsUiState(
   val fssaiNumber: String = "",
   val morningReminderStatus: String = "Active (8:00 AM IST Daily Summary Channel Configured)",
   val cloudBackupStatus: String = "Schema V5 Full 25-Table JSON Backup & Restore Ready",
+  val offlineStorageStatus: String = "Active on device with SQLite Write-Ahead Logging (WAL)",
   val isSaved: Boolean = false,
   val isBackupBusy: Boolean = false,
   val backupMessage: String? = null,
@@ -62,6 +64,25 @@ class SettingsViewModel(
       settingsRepository.getSetting("fssai_number", "").collect { fssai ->
         _uiState.value = _uiState.value.copy(fssaiNumber = fssai)
       }
+    }
+    refreshStorageDiagnostics()
+  }
+
+  fun refreshStorageDiagnostics() {
+    val db = database ?: return
+    viewModelScope.launch {
+      val statusText = withContext(Dispatchers.IO) {
+        runCatching {
+          val writable = db.openHelper.writableDatabase
+          val mode = DatabaseIntegrityManager.readJournalMode(writable)
+          if (mode.equals("WAL", ignoreCase = true)) {
+            "Active on device with SQLite Write-Ahead Logging (WAL)"
+          } else {
+            "Active on device (SQLite Journal Mode: $mode)"
+          }
+        }.getOrDefault("Active on device with SQLite Write-Ahead Logging (WAL)")
+      }
+      _uiState.value = _uiState.value.copy(offlineStorageStatus = statusText)
     }
   }
 

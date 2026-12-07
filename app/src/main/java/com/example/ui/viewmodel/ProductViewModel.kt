@@ -26,12 +26,20 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
+val PREDEFINED_PRODUCT_CATEGORIES = listOf(
+  "Sticks/Bars",
+  "Cones",
+  "Cups",
+  "Family Tubs",
+  "Bulk Packs"
+)
+
 data class ProductFormState(
   val id: Long = 0,
   val createdAt: Long = System.currentTimeMillis(),
   val name: String = "",
   val sku: String = "",
-  val category: String = "Sticks/Bars",
+  val category: String = "",
   val purchasePriceRupees: String = "",
   val sellingPriceRupees: String = "",
   val minStockPieces: String = "10",
@@ -64,11 +72,26 @@ class ProductViewModel(
         InventoryValuationSummary(0, 0, 0L, 0L)
       )
 
+  val hasAnyCatalogProducts: StateFlow<Boolean> = productRepository.activeProductCount
+    .map { it > 0 }
+    .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+
+  val filterCategories: StateFlow<List<String>> = productRepository.allActiveProducts
+    .map { list ->
+      val dbCats = list.map { it.category.trim() }.filter { it.isNotEmpty() }
+      listOf("All") + (PREDEFINED_PRODUCT_CATEGORIES + dbCats).distinct()
+    }
+    .stateIn(
+      viewModelScope,
+      SharingStarted.WhileSubscribed(5000),
+      listOf("All") + PREDEFINED_PRODUCT_CATEGORIES
+    )
+
   @OptIn(ExperimentalCoroutinesApi::class)
   val products: StateFlow<List<Product>> = searchQuery.flatMapLatest { query ->
     productRepository.searchProducts(query)
   }.combine(selectedCategory) { list, category ->
-    if (category == "All") list else list.filter { it.category == category }
+    if (category == "All") list else list.filter { it.category.equals(category, ignoreCase = true) }
   }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
   private val _formState = MutableStateFlow(ProductFormState())
@@ -140,6 +163,11 @@ class ProductViewModel(
       _formState.value = state.copy(errorMessage = "SKU / Code cannot be empty")
       return
     }
+    val cleanCategory = state.category.trim()
+    if (cleanCategory.isEmpty()) {
+      _formState.value = state.copy(errorMessage = "Please select or enter a product category")
+      return
+    }
 
     val piecesPerBox = state.piecesPerBox.trim().toIntOrNull()
     val boxesPerCarton = state.boxesPerCarton.trim().toIntOrNull()
@@ -188,7 +216,7 @@ class ProductViewModel(
           id = state.id,
           name = state.name.trim(),
           sku = state.sku.trim(),
-          category = state.category,
+          category = cleanCategory,
           defaultPurchasePricePaise = purchasePaise,
           defaultSellingPricePaise = sellingPaise,
           minStockLevelPieces = minStock,
@@ -198,7 +226,8 @@ class ProductViewModel(
           product = product,
           piecesPerBox = piecesPerBox,
           boxesPerCarton = boxesPerCarton,
-          supplierCosts = state.supplierCosts
+          supplierCosts = state.supplierCosts,
+          replaceSupplierCosts = true
         )
         _formState.value = ProductFormState()
         onSuccess()

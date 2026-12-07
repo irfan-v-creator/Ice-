@@ -13,15 +13,18 @@ import com.example.data.sync.SyncSummary
 import com.example.data.sync.SyncWorkspaceMetaEntity
 import com.example.domain.engine.ConflictCandidate
 import com.example.domain.engine.ConflictResolutionStrategy
+import com.example.session.SessionMutationGate
 import com.google.firebase.auth.FirebaseAuth
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -47,13 +50,15 @@ data class CloudSyncUiState(
   val remoteLastSyncEpochMs: Long? = null
 )
 
+@OptIn(FlowPreview::class)
 class CloudSyncViewModel(
   private val uid: String,
   private val userEmail: String,
   private val userDisplayName: String,
   private val syncRepository: CloudSyncRepository,
   private val syncGate: CloudSyncSafetyPolicy = CloudSyncSafetyGate,
-  private val isReconciliationRequired: () -> Boolean = { false }
+  private val isReconciliationRequired: () -> Boolean = { false },
+  private val mutationGate: SessionMutationGate? = null
 ) : ViewModel() {
 
   private val _busyAndStatus = MutableStateFlow(
@@ -135,6 +140,15 @@ class CloudSyncViewModel(
 
   init {
     refreshLocalQueueSummaryIfSignedIn()
+    if (mutationGate != null) {
+      viewModelScope.launch {
+        mutationGate.localDataMutations
+          .debounce(200L)
+          .collect {
+            refreshLocalQueueSummaryIfSignedIn()
+          }
+      }
+    }
   }
 
   /**
@@ -210,7 +224,8 @@ class CloudSyncViewModel(
     private val userDisplayName: String,
     private val syncRepository: CloudSyncRepository,
     private val syncGate: CloudSyncSafetyPolicy = CloudSyncSafetyGate,
-    private val isReconciliationRequired: () -> Boolean = { false }
+    private val isReconciliationRequired: () -> Boolean = { false },
+    private val mutationGate: SessionMutationGate? = null
   ) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -220,7 +235,8 @@ class CloudSyncViewModel(
         userDisplayName = userDisplayName,
         syncRepository = syncRepository,
         syncGate = syncGate,
-        isReconciliationRequired = isReconciliationRequired
+        isReconciliationRequired = isReconciliationRequired,
+        mutationGate = mutationGate
       ) as T
     }
   }

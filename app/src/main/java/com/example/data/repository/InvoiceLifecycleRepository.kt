@@ -460,16 +460,39 @@ class InvoiceLifecycleRepository(
     val targetEntries = subledgerDao.getEntriesForPartySync(PartyType.CUSTOMER, req.customerId).map { it.toDomain() }
     val targetBalance = SubledgerCalculationEngine.calculateCustomerBalance(targetEntries)
     val netDueAfterEdit = (newTotalPaise - finalPaidPaise).coerceAtLeast(0L)
-    if (targetCustomer.creditLimitPaise > 0L && targetBalance > targetCustomer.creditLimitPaise && !req.allowCreditLimitOverride) {
+    if (targetCustomer.creditLimitPaise > 0L && targetBalance > targetCustomer.creditLimitPaise) {
       val assessment = PaymentAllocationEngine.assessCreditLimit(
         currentBalancePaise = (targetBalance - netDueAfterEdit).coerceAtLeast(0L),
         newCreditExposurePaise = netDueAfterEdit,
         creditLimitPaise = targetCustomer.creditLimitPaise
       )
-      if (assessment.isExceeded) {
+      if (assessment.isExceeded && !req.allowCreditLimitOverride) {
         throw CreditLimitExceededException(
           assessment = assessment,
           message = "Customer credit limit (${SubledgerCalculationEngine.formatPaise(assessment.creditLimitPaise)}) exceeded after edit."
+        )
+      }
+      if (assessment.isExceeded && req.allowCreditLimitOverride) {
+        auditDao.insert(
+          FinancialAuditLogEntity(
+            operationType = AuditOperationType.FINANCIAL_ADJUSTMENT,
+            entityType = "SALES_INVOICE",
+            entityId = existing.id,
+            relatedPartyType = PartyType.CUSTOMER,
+            relatedPartyId = req.customerId,
+            reason = "Confirmed customer credit limit override on edit (${SubledgerCalculationEngine.formatPaise(assessment.projectedBalancePaise)} > ${SubledgerCalculationEngine.formatPaise(assessment.creditLimitPaise)}): $cleanReason",
+            beforeJson = JSONObject()
+              .put("currentBalancePaise", assessment.currentBalancePaise)
+              .put("creditLimitPaise", assessment.creditLimitPaise)
+              .toString(),
+            afterJson = JSONObject()
+              .put("projectedBalancePaise", assessment.projectedBalancePaise)
+              .put("exceededByPaise", assessment.exceededByPaise)
+              .put("newExposurePaise", assessment.newCreditExposurePaise)
+              .toString(),
+            operationReference = existing.invoiceNumber,
+            createdAt = now
+          )
         )
       }
     }

@@ -364,7 +364,8 @@ private fun IsolatedSessionHost(
           userEmail = session.userEmail,
           userDisplayName = session.userDisplayName,
           syncRepository = session.cloudSyncRepo,
-          isReconciliationRequired = { session.reconciliationRequired }
+          isReconciliationRequired = { session.reconciliationRequired },
+          mutationGate = session.mutationGate
         )
       )
 
@@ -411,24 +412,39 @@ fun MainAppContent(
   var currentScreen by remember { mutableStateOf(Screen.DASHBOARD) }
   var selectedLedgerCustomerId by remember { mutableStateOf<Long?>(null) }
   var selectedLedgerCustomerName by remember { mutableStateOf<String?>(null) }
-  var returnToRemindersFromLedger by remember { mutableStateOf(false) }
+  var selectedLedgerSupplierId by remember { mutableStateOf<Long?>(null) }
+  var selectedLedgerSupplierName by remember { mutableStateOf<String?>(null) }
+  var ledgerReturnScreen by remember { mutableStateOf<Screen?>(null) }
   val globalPendingConfirmation by paymentReminderViewModel.pendingConfirmation.collectAsState()
   val customerShopNamesById by paymentReminderViewModel.customerShopNamesById.collectAsState()
+  val allCustomersForNames by salesViewModel.allCustomersIncludingArchived.collectAsState()
+  val allSuppliersForNames by purchaseViewModel.allSuppliersIncludingArchived.collectAsState()
+  val customerNamesMap = remember(customerShopNamesById, allCustomersForNames) {
+    customerShopNamesById + allCustomersForNames.associate { it.id to it.shopName }
+  }
+  val supplierNamesMap = remember(allSuppliersForNames) {
+    allSuppliersForNames.associate { it.id to it.name }
+  }
 
-  // BackHandler: Return from customer-filtered ledger to Reminders, or sub-screens to Dashboard
+  fun clearLedgerSelection() {
+    selectedLedgerCustomerId = null
+    selectedLedgerCustomerName = null
+    selectedLedgerSupplierId = null
+    selectedLedgerSupplierName = null
+    ledgerReturnScreen = null
+  }
+
+  // BackHandler: Return from party-filtered ledger to origin screen, or sub-screens to Dashboard
   if (currentScreen != Screen.DASHBOARD) {
     BackHandler {
-      if (currentScreen == Screen.LEDGER && returnToRemindersFromLedger) {
-        selectedLedgerCustomerId = null
-        selectedLedgerCustomerName = null
-        returnToRemindersFromLedger = false
-        currentScreen = Screen.PAYMENT_REMINDERS
+      val targetBack = ledgerReturnScreen
+      if (currentScreen == Screen.LEDGER && targetBack != null) {
+        clearLedgerSelection()
+        currentScreen = targetBack
       } else if (currentScreen == Screen.NOTES_REFUNDS_AUDIT) {
         currentScreen = Screen.MORE
       } else {
-        selectedLedgerCustomerId = null
-        selectedLedgerCustomerName = null
-        returnToRemindersFromLedger = false
+        clearLedgerSelection()
         currentScreen = Screen.DASHBOARD
       }
     }
@@ -441,7 +457,7 @@ fun MainAppContent(
     Screen.PURCHASE,
     Screen.LEDGER,
     Screen.REPORTS
-  ) && !(currentScreen == Screen.LEDGER && returnToRemindersFromLedger)
+  ) && !(currentScreen == Screen.LEDGER && ledgerReturnScreen != null)
 
   Scaffold(
     containerColor = FigmaBackground,
@@ -456,7 +472,10 @@ fun MainAppContent(
               Screen.SUPPLIERS -> "Suppliers"
               Screen.PAYMENT_REMINDERS -> "Payment Reminders"
               Screen.NOTES_REFUNDS_AUDIT -> "Notes, Refunds & Audit"
-              Screen.LEDGER -> "Transaction Subledger"
+              Screen.LEDGER -> when {
+                selectedLedgerCustomerId != null || selectedLedgerSupplierId != null -> "Account Statement"
+                else -> "Transaction Subledger"
+              }
               Screen.SETTINGS -> "Business Settings"
               Screen.STOCK -> "Inventory Stock"
               Screen.SALES -> "Sales & Billing"
@@ -474,17 +493,14 @@ fun MainAppContent(
           if (!isRootDestination) {
             IconButton(
               onClick = {
-                if (currentScreen == Screen.LEDGER && returnToRemindersFromLedger) {
-                  selectedLedgerCustomerId = null
-                  selectedLedgerCustomerName = null
-                  returnToRemindersFromLedger = false
-                  currentScreen = Screen.PAYMENT_REMINDERS
+                val targetBack = ledgerReturnScreen
+                if (currentScreen == Screen.LEDGER && targetBack != null) {
+                  clearLedgerSelection()
+                  currentScreen = targetBack
                 } else if (currentScreen == Screen.NOTES_REFUNDS_AUDIT) {
                   currentScreen = Screen.MORE
                 } else {
-                  selectedLedgerCustomerId = null
-                  selectedLedgerCustomerName = null
-                  returnToRemindersFromLedger = false
+                  clearLedgerSelection()
                   currentScreen = Screen.DASHBOARD
                 }
               },
@@ -492,8 +508,10 @@ fun MainAppContent(
             ) {
               Icon(
                 imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                contentDescription = if (currentScreen == Screen.LEDGER && returnToRemindersFromLedger) {
+                contentDescription = if (currentScreen == Screen.LEDGER && ledgerReturnScreen == Screen.PAYMENT_REMINDERS) {
                   "Back to Payment Reminders"
+                } else if (currentScreen == Screen.LEDGER && ledgerReturnScreen != null) {
+                  "Back to Parties"
                 } else {
                   "Back to Dashboard"
                 },
@@ -583,9 +601,7 @@ fun MainAppContent(
         NavigationBarItem(
           selected = currentScreen == Screen.LEDGER,
           onClick = {
-            selectedLedgerCustomerId = null
-            selectedLedgerCustomerName = null
-            returnToRemindersFromLedger = false
+            clearLedgerSelection()
             currentScreen = Screen.LEDGER
           },
           icon = { Icon(Icons.Default.AccountBalanceWallet, contentDescription = "Ledger") },
@@ -639,15 +655,34 @@ fun MainAppContent(
           }
         )
         Screen.PRODUCTS -> ProductListScreen(viewModel = productViewModel)
-        Screen.CUSTOMERS -> CustomerListScreen(viewModel = customerViewModel)
-        Screen.SUPPLIERS -> SupplierListScreen(viewModel = supplierViewModel)
+        Screen.CUSTOMERS -> CustomerListScreen(
+          viewModel = customerViewModel,
+          onViewCustomerStatement = { customer ->
+            clearLedgerSelection()
+            selectedLedgerCustomerId = customer.id
+            selectedLedgerCustomerName = customer.shopName
+            ledgerReturnScreen = Screen.CUSTOMERS
+            currentScreen = Screen.LEDGER
+          }
+        )
+        Screen.SUPPLIERS -> SupplierListScreen(
+          viewModel = supplierViewModel,
+          onViewSupplierStatement = { supplier ->
+            clearLedgerSelection()
+            selectedLedgerSupplierId = supplier.id
+            selectedLedgerSupplierName = supplier.name
+            ledgerReturnScreen = Screen.SUPPLIERS
+            currentScreen = Screen.LEDGER
+          }
+        )
         Screen.PAYMENT_REMINDERS -> PaymentReminderDashboardScreen(
           viewModel = paymentReminderViewModel,
           showPendingConfirmationDialog = false,
           onViewCustomerLedger = { customer ->
+            clearLedgerSelection()
             selectedLedgerCustomerId = customer.id
             selectedLedgerCustomerName = customer.shopName
-            returnToRemindersFromLedger = true
+            ledgerReturnScreen = Screen.PAYMENT_REMINDERS
             currentScreen = Screen.LEDGER
           }
         )
@@ -656,11 +691,14 @@ fun MainAppContent(
           subledgerRepository = subledgerRepo,
           filteredCustomerId = selectedLedgerCustomerId,
           filteredCustomerName = selectedLedgerCustomerName,
-          onClearCustomerFilter = {
-            selectedLedgerCustomerId = null
-            selectedLedgerCustomerName = null
-            returnToRemindersFromLedger = false
-          },
+          onClearCustomerFilter = { clearLedgerSelection() },
+          filteredSupplierId = selectedLedgerSupplierId,
+          filteredSupplierName = selectedLedgerSupplierName,
+          onClearSupplierFilter = { clearLedgerSelection() },
+          customerNamesById = customerNamesMap,
+          supplierNamesById = supplierNamesMap,
+          salesViewModel = salesViewModel,
+          purchaseViewModel = purchaseViewModel,
           financeViewModel = financeLifecycleViewModel,
           onOpenNotesAndAudit = { currentScreen = Screen.NOTES_REFUNDS_AUDIT }
         )
@@ -671,9 +709,7 @@ fun MainAppContent(
         )
         Screen.MORE -> MoreScreen(onNavigate = {
           if (it == Screen.LEDGER) {
-            selectedLedgerCustomerId = null
-            selectedLedgerCustomerName = null
-            returnToRemindersFromLedger = false
+            clearLedgerSelection()
           }
           currentScreen = it
         })

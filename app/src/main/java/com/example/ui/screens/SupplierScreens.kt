@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -37,6 +38,7 @@ import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
@@ -64,6 +66,9 @@ import androidx.compose.ui.unit.sp
 import com.example.domain.engine.SubledgerCalculationEngine
 import com.example.ui.components.CurrencyText
 import com.example.ui.components.EmptyStateView
+import com.example.ui.components.FormErrorBanner
+import com.example.ui.components.FormSectionCard
+import com.example.ui.components.FullScreenFormModal
 import com.example.ui.theme.FigmaBackground
 import com.example.ui.theme.FigmaInk
 import com.example.ui.theme.FigmaLine
@@ -79,7 +84,8 @@ import com.example.ui.viewmodel.SupplierWithBalance
 @Composable
 fun SupplierListScreen(
   viewModel: SupplierViewModel,
-  modifier: Modifier = Modifier
+  modifier: Modifier = Modifier,
+  onViewSupplierStatement: ((com.example.domain.model.Supplier) -> Unit)? = null
 ) {
   val suppliersWithBalance by viewModel.suppliersWithBalance.collectAsState()
   val searchQuery by viewModel.searchQuery.collectAsState()
@@ -228,6 +234,7 @@ fun SupplierListScreen(
                 showDialog = true
               },
               onDelete = { viewModel.deleteSupplier(item.supplier.id) },
+              onViewStatement = onViewSupplierStatement?.let { cb -> { cb(item.supplier) } },
               onDialError = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } }
             )
           }
@@ -255,6 +262,7 @@ fun SupplierCard(
   item: SupplierWithBalance,
   onEdit: () -> Unit,
   onDelete: () -> Unit,
+  onViewStatement: (() -> Unit)? = null,
   onDialError: (String) -> Unit = {}
 ) {
   val context = LocalContext.current
@@ -378,6 +386,25 @@ fun SupplierCard(
           }
         }
       }
+
+      if (onViewStatement != null) {
+        Spacer(modifier = Modifier.height(10.dp))
+        OutlinedButton(
+          onClick = onViewStatement,
+          shape = RoundedCornerShape(8.dp),
+          modifier = Modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = 48.dp)
+            .testTag("supplier_statement_btn_${supplier.id}")
+        ) {
+          Text(
+            text = "View Account Statement & Ledger",
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = FigmaNavy
+          )
+        }
+      }
     }
   }
 }
@@ -389,161 +416,141 @@ fun AddEditSupplierDialog(
   onSave: () -> Unit,
   onUpdateForm: ((com.example.ui.viewmodel.SupplierFormState) -> com.example.ui.viewmodel.SupplierFormState) -> Unit
 ) {
-  AlertDialog(
-    onDismissRequest = onDismiss,
-    title = {
-      Text(
-        text = if (formState.id == 0L) "Add Supplier" else "Edit Supplier",
-        fontWeight = FontWeight.Bold,
-        color = FigmaInk
-      )
-    },
-    text = {
-      Column(
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+  FullScreenFormModal(
+    title = if (formState.id == 0L) "Add Supplier" else "Edit Supplier",
+    subtitle = "Factory supplier details, credit limit & opening payable",
+    primaryButtonText = if (formState.isSaving) "Saving..." else "Save Supplier",
+    primaryEnabled = !formState.isSaving,
+    primaryTestTag = "save_supplier_btn",
+    modalTestTag = "supplier_form_modal",
+    onDismiss = onDismiss,
+    onPrimaryClick = onSave
+  ) {
+    FormErrorBanner(errorMessage = formState.errorMessage, testTagValue = "supplier_form_error")
+
+    FormSectionCard(
+      title = "1. Supplier Identity & Contact",
+      subtitle = "Company, contact person & depot location"
+    ) {
+      OutlinedTextField(
+        value = formState.name,
+        onValueChange = { onUpdateForm { s -> s.copy(name = it, errorMessage = null) } },
+        label = { Text("Supplier / Company Name *") },
+        singleLine = true,
         modifier = Modifier
           .fillMaxWidth()
-          .verticalScroll(rememberScrollState())
-      ) {
-        if (formState.errorMessage != null) {
-          Surface(
-            color = FigmaRed.copy(alpha = 0.08f),
-            shape = RoundedCornerShape(8.dp),
-            modifier = Modifier.border(1.dp, FigmaRed.copy(alpha = 0.3f), RoundedCornerShape(8.dp))
-          ) {
-            Text(
-              text = formState.errorMessage,
-              color = FigmaRed,
-              style = MaterialTheme.typography.bodySmall,
-              modifier = Modifier.padding(8.dp)
-            )
-          }
-        }
+          .testTag("supplier_name_input")
+      )
 
+      OutlinedTextField(
+        value = formState.contactPerson,
+        onValueChange = { onUpdateForm { s -> s.copy(contactPerson = it) } },
+        label = { Text("Contact Person") },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth()
+      )
+
+      OutlinedTextField(
+        value = formState.phoneNumber,
+        onValueChange = { onUpdateForm { s -> s.copy(phoneNumber = it) } },
+        label = { Text("Phone Number") },
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth()
+      )
+
+      OutlinedTextField(
+        value = formState.address,
+        onValueChange = { onUpdateForm { s -> s.copy(address = it) } },
+        label = { Text("Factory / Depot Address") },
+        modifier = Modifier.fillMaxWidth()
+      )
+    }
+
+    FormSectionCard(
+      title = "2. Opening Balance & Credit Terms",
+      subtitle = "Baseline payable or advance credit & payment terms"
+    ) {
+      Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
         OutlinedTextField(
-          value = formState.name,
-          onValueChange = { onUpdateForm { s -> s.copy(name = it) } },
-          label = { Text("Supplier / Company Name *") },
-          modifier = Modifier
-            .fillMaxWidth()
-            .testTag("supplier_name_input")
-        )
-
-        OutlinedTextField(
-          value = formState.contactPerson,
-          onValueChange = { onUpdateForm { s -> s.copy(contactPerson = it) } },
-          label = { Text("Contact Person") },
-          modifier = Modifier.fillMaxWidth()
-        )
-
-        OutlinedTextField(
-          value = formState.phoneNumber,
-          onValueChange = { onUpdateForm { s -> s.copy(phoneNumber = it) } },
-          label = { Text("Phone Number") },
-          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
-          modifier = Modifier.fillMaxWidth()
-        )
-
-        OutlinedTextField(
-          value = formState.address,
-          onValueChange = { onUpdateForm { s -> s.copy(address = it) } },
-          label = { Text("Factory / Depot Address") },
-          modifier = Modifier.fillMaxWidth()
-        )
-
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-          OutlinedTextField(
-            value = formState.openingBalanceRupees,
-            onValueChange = { onUpdateForm { s -> s.copy(openingBalanceRupees = it) } },
-            label = { Text("Opening Balance (₹)") },
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-            modifier = Modifier
-              .weight(1f)
-              .testTag("supplier_opening_balance_input")
-          )
-
-          OutlinedTextField(
-            value = formState.creditTermsDays,
-            onValueChange = { onUpdateForm { s -> s.copy(creditTermsDays = it) } },
-            label = { Text("Credit Terms (Days)") },
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-            modifier = Modifier.weight(1f)
-          )
-        }
-
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-          FilterChip(
-            selected = !formState.openingBalanceIsAdvance,
-            onClick = { onUpdateForm { s -> s.copy(openingBalanceIsAdvance = false) } },
-            label = { Text("Payable Due", fontSize = 11.sp) },
-            modifier = Modifier.testTag("supplier_opening_due_chip")
-          )
-          FilterChip(
-            selected = formState.openingBalanceIsAdvance,
-            onClick = { onUpdateForm { s -> s.copy(openingBalanceIsAdvance = true) } },
-            label = { Text("Advance Paid", fontSize = 11.sp) },
-            modifier = Modifier.testTag("supplier_opening_advance_chip")
-          )
-        }
-
-        IceTrackDatePickerField(
-          label = "Opening Balance Date",
-          dateMillis = formState.openingBalanceDate,
-          onDateSelected = { millis -> onUpdateForm { s -> s.copy(openingBalanceDate = millis) } },
-          testTagValue = "supplier_opening_date_picker"
-        )
-
-        if (formState.id != 0L) {
-          OutlinedTextField(
-            value = formState.openingBalanceEditReason,
-            onValueChange = { onUpdateForm { s -> s.copy(openingBalanceEditReason = it) } },
-            label = { Text("Opening Balance Change Reason (Audit)") },
-            modifier = Modifier
-              .fillMaxWidth()
-              .testTag("supplier_opening_reason_input")
-          )
-        }
-
-        OutlinedTextField(
-          value = formState.creditLimitRupees,
-          onValueChange = { onUpdateForm { s -> s.copy(creditLimitRupees = it) } },
-          label = { Text("Credit Limit (₹, 0 = Unlimited)") },
+          value = formState.openingBalanceRupees,
+          onValueChange = { onUpdateForm { s -> s.copy(openingBalanceRupees = it, errorMessage = null) } },
+          label = { Text("Opening Balance (₹)") },
           keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+          singleLine = true,
           modifier = Modifier
-            .fillMaxWidth()
-            .testTag("supplier_credit_limit_input")
+            .weight(1f)
+            .testTag("supplier_opening_balance_input")
         )
 
-        Surface(
-          shape = RoundedCornerShape(8.dp),
-          color = FigmaSoftTeal,
+        OutlinedTextField(
+          value = formState.creditTermsDays,
+          onValueChange = { onUpdateForm { s -> s.copy(creditTermsDays = it) } },
+          label = { Text("Credit Terms (Days)") },
+          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+          singleLine = true,
+          modifier = Modifier.weight(1f)
+        )
+      }
+
+      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FilterChip(
+          selected = !formState.openingBalanceIsAdvance,
+          onClick = { onUpdateForm { s -> s.copy(openingBalanceIsAdvance = false) } },
+          label = { Text("Payable Due", fontSize = 12.sp) },
+          modifier = Modifier.testTag("supplier_opening_due_chip")
+        )
+        FilterChip(
+          selected = formState.openingBalanceIsAdvance,
+          onClick = { onUpdateForm { s -> s.copy(openingBalanceIsAdvance = true) } },
+          label = { Text("Advance Paid", fontSize = 12.sp) },
+          modifier = Modifier.testTag("supplier_opening_advance_chip")
+        )
+      }
+
+      IceTrackDatePickerField(
+        label = "Opening Balance Date",
+        dateMillis = formState.openingBalanceDate,
+        onDateSelected = { millis -> onUpdateForm { s -> s.copy(openingBalanceDate = millis) } },
+        testTagValue = "supplier_opening_date_picker"
+      )
+
+      if (formState.id != 0L) {
+        OutlinedTextField(
+          value = formState.openingBalanceEditReason,
+          onValueChange = { onUpdateForm { s -> s.copy(openingBalanceEditReason = it) } },
+          label = { Text("Opening Balance Change Reason (Audit)") },
           modifier = Modifier
             .fillMaxWidth()
-            .border(1.dp, FigmaLine, RoundedCornerShape(8.dp))
-        ) {
-          Text(
-            text = "Creates an audited baseline subledger ${if (formState.openingBalanceIsAdvance) "advance paid" else "payable"} entry.",
-            style = MaterialTheme.typography.labelSmall,
-            color = FigmaInk,
-            modifier = Modifier.padding(8.dp)
-          )
-        }
+            .testTag("supplier_opening_reason_input")
+        )
       }
-    },
-    confirmButton = {
-      Button(
-        onClick = onSave,
-        enabled = !formState.isSaving,
-        colors = ButtonDefaults.buttonColors(containerColor = FigmaTeal, contentColor = FigmaWhite),
-        modifier = Modifier.testTag("save_supplier_btn")
+
+      OutlinedTextField(
+        value = formState.creditLimitRupees,
+        onValueChange = { onUpdateForm { s -> s.copy(creditLimitRupees = it) } },
+        label = { Text("Credit Limit (₹, 0 = Unlimited)") },
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+        singleLine = true,
+        modifier = Modifier
+          .fillMaxWidth()
+          .testTag("supplier_credit_limit_input")
+      )
+
+      Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = FigmaSoftTeal,
+        modifier = Modifier
+          .fillMaxWidth()
+          .border(1.dp, FigmaLine, RoundedCornerShape(10.dp))
       ) {
-        Text(if (formState.isSaving) "Saving..." else "Save Supplier")
-      }
-    },
-    dismissButton = {
-      TextButton(onClick = onDismiss) {
-        Text("Cancel", color = FigmaMuted)
+        Text(
+          text = "Creates an audited baseline subledger ${if (formState.openingBalanceIsAdvance) "advance paid" else "payable"} entry.",
+          style = MaterialTheme.typography.labelSmall,
+          color = FigmaInk,
+          modifier = Modifier.padding(10.dp)
+        )
       }
     }
-  )
+  }
 }

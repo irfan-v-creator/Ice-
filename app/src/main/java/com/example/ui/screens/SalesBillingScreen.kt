@@ -38,6 +38,8 @@ import kotlinx.coroutines.launch
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -69,17 +71,37 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
 import android.content.Intent
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.WarningAmber
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.ui.text.input.KeyboardType
 import com.example.data.repository.InvoiceLifecycleRepository
+import com.example.data.repository.SalesRepository
 import com.example.domain.engine.CreditLimitAssessment
 import com.example.domain.engine.PaymentAllocationEngine
 import com.example.domain.engine.SubledgerCalculationEngine
 import com.example.domain.model.Customer
+import com.example.domain.model.DiscountType
 import com.example.domain.model.InvoiceStatus
 import com.example.domain.model.PaymentMethod
 import com.example.domain.model.PaymentStatus
 import com.example.domain.model.Product
+import com.example.domain.model.ProductBatch
+import com.example.domain.model.ProductUnit
 import com.example.domain.model.SalesInvoice
+import com.example.domain.model.UnitType
 import com.example.ui.components.EmptyStateView
+import com.example.ui.components.EntitySearchSelectorDialog
+import com.example.ui.components.EntitySearchSelectorField
+import com.example.ui.components.FormErrorBanner
+import com.example.ui.components.FormSectionCard
+import com.example.ui.components.FullScreenFormModal
+import com.example.ui.components.InvoiceDiscountAndChargesInputs
+import com.example.ui.components.SearchPickerOption
+import com.example.ui.components.UnitTypeSelectorRow
+import com.example.ui.components.convertQuantityToPieces
+import com.example.ui.components.formatUnitQuantitySummary
 import com.example.ui.theme.FigmaAmber
 import com.example.ui.theme.FigmaBackground
 import com.example.ui.theme.FigmaInk
@@ -104,6 +126,9 @@ private data class PendingSaleCreditOverride(
   val notes: String,
   val allowExpired: Boolean,
   val applyAvailableAdvance: Boolean,
+  val discountType: DiscountType,
+  val discountValueRaw: Long,
+  val additionalChargesPaise: Long,
   val assessment: CreditLimitAssessment
 )
 
@@ -117,8 +142,11 @@ fun SalesBillingScreen(
   val allCustomers by viewModel.allCustomersIncludingArchived.collectAsState()
   val products by viewModel.products.collectAsState()
   val allProducts by viewModel.allProductsIncludingArchived.collectAsState()
+  val stockedBatches by viewModel.stockedBatches.collectAsState()
   val customerBalances by viewModel.customerBalances.collectAsState()
   val customerAdvances by viewModel.customerAdvances.collectAsState()
+  val customerUnpaidOpeningBalances by viewModel.customerUnpaidOpeningBalances.collectAsState()
+  val overdueByCustomer by viewModel.overdueByCustomer.collectAsState()
   val isSubmitting by viewModel.isSubmitting.collectAsState()
   val selectedSalesDetail by viewModel.selectedSalesDetail.collectAsState()
   val context = LocalContext.current
@@ -256,8 +284,10 @@ fun SalesBillingScreen(
     CreateSalesInvoiceDialog(
       customers = customers,
       products = products,
+      stockedBatches = stockedBatches,
       customerBalances = customerBalances,
       customerAdvances = customerAdvances,
+      overdueByCustomer = overdueByCustomer,
       isSubmitting = isSubmitting,
       externalErrorMessage = overrideFailureError,
       onClearExternalError = {
@@ -268,12 +298,13 @@ fun SalesBillingScreen(
       onGetPrice = { custId, prodId, defPrice ->
         viewModel.getSellingPriceForShop(custId, prodId, defPrice)
       },
+      onGetProductUnit = { prodId -> viewModel.getProductUnit(prodId) },
       onDismiss = {
         pendingCreditOverride = null
         overrideFailureError = null
         showNewSaleDialog = false
       },
-      onSubmit = { customerId, invNum, invDate, dueDate, items, paidAmount, method, notes, allowExpired, applyAdvance, onError ->
+      onSubmit = { customerId, invNum, invDate, dueDate, items, paidAmount, method, notes, allowExpired, applyAdvance, discountType, discountRaw, chargesPaise, onError ->
         overrideFailureError = null
         viewModel.createSalesInvoice(
           customerId = customerId,
@@ -287,6 +318,9 @@ fun SalesBillingScreen(
           allowExpired = allowExpired,
           applyAvailableAdvance = applyAdvance,
           allowCreditLimitOverride = false,
+          discountType = discountType,
+          discountValueRaw = discountRaw,
+          additionalChargesPaise = chargesPaise,
           onCreditLimitExceeded = { assessment ->
             pendingCreditOverride = PendingSaleCreditOverride(
               customerId = customerId,
@@ -299,6 +333,9 @@ fun SalesBillingScreen(
               notes = notes,
               allowExpired = allowExpired,
               applyAvailableAdvance = applyAdvance,
+              discountType = discountType,
+              discountValueRaw = discountRaw,
+              additionalChargesPaise = chargesPaise,
               assessment = assessment
             )
           },
@@ -346,6 +383,9 @@ fun SalesBillingScreen(
               allowExpired = pending.allowExpired,
               applyAvailableAdvance = pending.applyAvailableAdvance,
               allowCreditLimitOverride = true,
+              discountType = pending.discountType,
+              discountValueRaw = pending.discountValueRaw,
+              additionalChargesPaise = pending.additionalChargesPaise,
               onSuccess = {
                 pendingCreditOverride = null
                 overrideFailureError = null
@@ -380,11 +420,16 @@ fun SalesBillingScreen(
       allCustomers = customers,
       customerBalances = customerBalances,
       customerAdvances = customerAdvances,
+      customerUnpaidOpeningBalances = customerUnpaidOpeningBalances,
+      allSalesInvoices = salesInvoices,
       isSubmitting = isSubmitting,
       onDismiss = { showCustomerPaymentDialog = null },
-      onApplyAdvance = { custId, onError ->
+      onApplyAdvance = { custId, useManual, manualInvoices, manualOb, onError ->
         viewModel.applyCustomerAdvance(
           customerId = custId,
+          useManualAllocation = useManual,
+          manualInvoiceAllocations = manualInvoices,
+          manualOpeningBalancePaise = manualOb,
           onSuccess = { applied ->
             showCustomerPaymentDialog = null
             scope.launch {
@@ -394,13 +439,17 @@ fun SalesBillingScreen(
           onError = onError
         )
       },
-      onSubmit = { custId, amount, date, method, notes, onError ->
+      onSubmit = { custId, amount, date, method, notes, opRef, useManual, manualInvoices, manualOb, onError ->
         viewModel.recordCustomerPayment(
           customerId = custId,
           amountPaise = amount,
           paymentDate = date,
           paymentMethod = method,
           notes = notes,
+          operationRef = opRef,
+          useManualAllocation = useManual,
+          manualInvoiceAllocations = manualInvoices,
+          manualOpeningBalancePaise = manualOb,
           onSuccess = { showCustomerPaymentDialog = null },
           onError = onError
         )
@@ -665,24 +714,60 @@ fun SalesInvoiceCard(
 fun CreateSalesInvoiceDialog(
   customers: List<Customer>,
   products: List<Product>,
+  stockedBatches: List<ProductBatch> = emptyList(),
   customerBalances: Map<Long, Long> = emptyMap(),
   customerAdvances: Map<Long, Long> = emptyMap(),
+  overdueByCustomer: Map<Long, SalesRepository.OverdueInvoiceSummary> = emptyMap(),
   isSubmitting: Boolean = false,
   externalErrorMessage: String? = null,
   onClearExternalError: () -> Unit = {},
   onGenerateInvoiceNumber: suspend () -> String = { "INV-${System.currentTimeMillis() % 100000}" },
   onGetPrice: suspend (Long, Long, Long) -> Long,
+  onGetProductUnit: suspend (Long) -> ProductUnit? = { null },
   onDismiss: () -> Unit,
-  onSubmit: (Long, String, Long, Long, List<SalesItemDraft>, Long, PaymentMethod?, String, Boolean, Boolean, (String) -> Unit) -> Unit
+  onSubmit: (
+    customerId: Long,
+    invoiceNumber: String,
+    invoiceDate: Long,
+    dueDate: Long,
+    items: List<SalesItemDraft>,
+    paidAmountPaise: Long,
+    paymentMethod: PaymentMethod?,
+    notes: String,
+    allowExpired: Boolean,
+    applyAvailableAdvance: Boolean,
+    discountType: DiscountType,
+    discountValueRaw: Long,
+    additionalChargesPaise: Long,
+    onError: (String) -> Unit
+  ) -> Unit
 ) {
   val coroutineScope = androidx.compose.runtime.rememberCoroutineScope()
+  val initialNow = remember { System.currentTimeMillis() }
   var selectedCustomerId by remember { mutableStateOf(customers.firstOrNull()?.id ?: 0L) }
   var invoiceNumber by remember { mutableStateOf("") }
+  var invoiceDate by remember { mutableStateOf(initialNow) }
+  var dueDateManuallyEdited by remember { mutableStateOf(false) }
+  var dueDate by remember {
+    mutableStateOf(
+      PaymentAllocationEngine.calculateDueDate(
+        initialNow,
+        customers.firstOrNull()?.paymentTermsDays ?: 7
+      )
+    )
+  }
   var notes by remember { mutableStateOf("") }
   var paidAmountRupees by remember { mutableStateOf("0") }
   var paymentMethod by remember { mutableStateOf(PaymentMethod.CASH) }
   var applyAvailableAdvance by remember { mutableStateOf(true) }
+  var discountType by remember { mutableStateOf(DiscountType.NONE) }
+  var discountValueText by remember { mutableStateOf("0") }
+  var additionalChargesText by remember { mutableStateOf("0") }
   var errorMessage by remember { mutableStateOf<String?>(null) }
+
+  var showCustomerPicker by remember { mutableStateOf(false) }
+  var showProductPicker by remember { mutableStateOf(false) }
+  var showOverdueConfirmDialog by remember { mutableStateOf(false) }
 
   androidx.compose.runtime.LaunchedEffect(Unit) {
     if (invoiceNumber.isBlank()) {
@@ -691,12 +776,14 @@ fun CreateSalesInvoiceDialog(
   }
 
   val items = remember { mutableStateListOf<SalesItemDraft>() }
+  val unitCache = remember { mutableStateMapOf<Long, ProductUnit?>() }
 
   var selectedProductId by remember { mutableStateOf(products.firstOrNull()?.id ?: 0L) }
+  var selectedUnitType by remember { mutableStateOf(UnitType.PIECE) }
   var quantityInput by remember { mutableStateOf("") }
   var priceInput by remember { mutableStateOf("") }
+  var editingItemIndex by remember { mutableStateOf<Int?>(null) }
 
-  // Auto-fill price function
   fun autoFillPrice(custId: Long, prodId: Long) {
     val prod = products.find { it.id == prodId } ?: return
     coroutineScope.launch {
@@ -705,174 +792,415 @@ fun CreateSalesInvoiceDialog(
     }
   }
 
-  // Initial auto-fill for default selections
   androidx.compose.runtime.LaunchedEffect(selectedCustomerId, selectedProductId) {
+    if (selectedProductId != 0L && !unitCache.containsKey(selectedProductId)) {
+      unitCache[selectedProductId] = onGetProductUnit(selectedProductId)
+    }
     if (priceInput.isBlank() && selectedCustomerId != 0L && selectedProductId != 0L) {
       autoFillPrice(selectedCustomerId, selectedProductId)
     }
   }
 
   val selectedCustomer = customers.find { it.id == selectedCustomerId }
+  val selectedProduct = products.find { it.id == selectedProductId }
+  val selectedProductUnit = unitCache[selectedProductId]
+  val piecesPerBox = (selectedProductUnit?.piecesPerBox ?: 1).coerceAtLeast(1)
+  val boxesPerCarton = (selectedProductUnit?.boxesPerCarton ?: 1).coerceAtLeast(1)
+
   val selectedBalancePaise = customerBalances[selectedCustomerId] ?: 0L
   val selectedAdvancePaise = customerAdvances[selectedCustomerId] ?: 0L
-  val totalAmountPaise = items.sumOf { it.lineTotalPaise }
+  val selectedOverdue = overdueByCustomer[selectedCustomerId]
 
-  AlertDialog(
-    onDismissRequest = onDismiss,
-    properties = DialogProperties(usePlatformDefaultWidth = false),
-    modifier = Modifier
-      .fillMaxWidth(0.92f)
-      .widthIn(max = 520.dp),
-    title = { Text(text = "New Sales Invoice", fontWeight = FontWeight.Bold, color = FigmaInk) },
-    text = {
-      Column(
-        modifier = Modifier
-          .fillMaxWidth()
-          .verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-      ) {
-        Text(text = "Select Retail Shop:", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = FigmaInk)
-        customers.forEach { cust ->
-          Row(
-            modifier = Modifier
-              .fillMaxWidth()
-              .clickable {
-                selectedCustomerId = cust.id
-                errorMessage = null
-                onClearExternalError()
-                autoFillPrice(cust.id, selectedProductId)
-              }
-              .background(
-                if (selectedCustomerId == cust.id) FigmaSoftTeal else FigmaWhite,
-                RoundedCornerShape(6.dp)
-              )
-              .padding(8.dp),
-            verticalAlignment = Alignment.CenterVertically
-          ) {
-            Text(
-              text = "${cust.shopName} (${cust.ownerName})",
-              fontWeight = if (selectedCustomerId == cust.id) FontWeight.Bold else FontWeight.Normal,
-              color = FigmaInk,
-              fontSize = 13.sp
-            )
+  // Live sellable non-expired FEFO stock per product minus already drafted lines (excluding row being edited)
+  fun availableFefoStockFor(productId: Long): Int {
+    val totalSellable = stockedBatches
+      .filter { it.productId == productId && it.isActive && it.currentQuantityPieces > 0 && it.expiryDate >= invoiceDate }
+      .sumOf { it.currentQuantityPieces }
+    val reservedInDraft = items.mapIndexed { idx, draft ->
+      if (idx != editingItemIndex && draft.product.id == productId) draft.quantityPieces else 0
+    }.sum()
+    return (totalSellable - reservedInDraft).coerceAtLeast(0)
+  }
+
+  val selectedProductAvailablePieces = availableFefoStockFor(selectedProductId)
+
+  val subtotalPaise = items.sumOf { it.lineTotalPaise }
+  val discRawPreview = when (discountType) {
+    DiscountType.NONE -> 0L
+    DiscountType.FLAT -> SubledgerCalculationEngine.parseRupeesToPaiseOrNull(discountValueText, allowNegative = false, allowEmptyAsZero = true) ?: 0L
+    DiscountType.PERCENT -> runCatching { SubledgerCalculationEngine.parsePercentToBasisPoints(discountValueText) }.getOrDefault(0L)
+  }
+  val chargesPaisePreview = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(additionalChargesText, allowNegative = false, allowEmptyAsZero = true) ?: 0L
+  val computedTotals = SubledgerCalculationEngine.computeInvoiceTotals(
+    subtotalPaise = subtotalPaise,
+    discountType = discountType,
+    discountValueRaw = discRawPreview,
+    additionalChargesPaise = chargesPaisePreview
+  )
+  val totalAmountPaise = computedTotals.totalAmountPaise
+
+  fun executeSubmit(
+    parsedDiscRaw: Long,
+    parsedCharges: Long,
+    paidPaise: Long
+  ) {
+    errorMessage = null
+    onSubmit(
+      selectedCustomerId,
+      invoiceNumber.trim(),
+      invoiceDate,
+      dueDate,
+      items.toList(),
+      paidPaise,
+      if (paidPaise > 0) paymentMethod else null,
+      notes.trim(),
+      false, // allowExpired = false strictly enforces FEFO non-expired stock
+      applyAvailableAdvance,
+      discountType,
+      parsedDiscRaw,
+      parsedCharges
+    ) { err ->
+      errorMessage = err
+    }
+  }
+
+  FullScreenFormModal(
+    title = "New Sales Invoice",
+    subtitle = "FEFO batch dispatch, shop rates & billing",
+    primaryButtonText = if (isSubmitting) "Generating..." else "Generate Bill & Dispatch",
+    primaryEnabled = !isSubmitting,
+    primaryTestTag = "sales_submit_btn",
+    modalTestTag = "sales_form_modal",
+    onDismiss = onDismiss,
+    onPrimaryClick = {
+      if (selectedCustomerId == 0L) {
+        errorMessage = "Please select a retail shop"
+        return@FullScreenFormModal
+      }
+      if (invoiceNumber.isBlank()) {
+        errorMessage = "Invoice number cannot be empty"
+        return@FullScreenFormModal
+      }
+      if (items.isEmpty()) {
+        errorMessage = "Please add at least one line item"
+        return@FullScreenFormModal
+      }
+      val parsedDiscRaw = when (discountType) {
+        DiscountType.NONE -> 0L
+        DiscountType.FLAT -> SubledgerCalculationEngine.parseRupeesToPaiseOrNull(discountValueText, allowNegative = false, allowEmptyAsZero = true)
+          ?: run {
+            errorMessage = "Invalid flat discount amount"
+            return@FullScreenFormModal
           }
+        DiscountType.PERCENT -> runCatching { SubledgerCalculationEngine.parsePercentToBasisPoints(discountValueText) }
+          .getOrElse {
+            errorMessage = "Invalid percent discount (0 - 100%)"
+            return@FullScreenFormModal
+          }
+      }
+      val parsedCharges = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(additionalChargesText, allowNegative = false, allowEmptyAsZero = true)
+        ?: run {
+          errorMessage = "Invalid additional charges amount"
+          return@FullScreenFormModal
         }
+      val paidPaise = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(
+        paidAmountRupees,
+        allowNegative = false,
+        allowEmptyAsZero = true
+      )
+      if (paidPaise == null) {
+        errorMessage = "Please enter a valid payment received amount"
+        return@FullScreenFormModal
+      }
+      if (dueDate < invoiceDate) {
+        errorMessage = "Due date cannot be earlier than invoice date"
+        return@FullScreenFormModal
+      }
 
-        selectedCustomer?.let { cust ->
-          Surface(
-            shape = RoundedCornerShape(8.dp),
-            color = FigmaSoftTeal,
-            modifier = Modifier
-              .fillMaxWidth()
-              .border(1.dp, FigmaLine, RoundedCornerShape(8.dp))
+      val advApplied = if (applyAvailableAdvance) kotlin.math.min(selectedAdvancePaise, totalAmountPaise) else 0L
+      val netCreditExposure = (totalAmountPaise - advApplied - paidPaise).coerceAtLeast(0L)
+      if (selectedOverdue != null && netCreditExposure > 0L) {
+        showOverdueConfirmDialog = true
+        return@FullScreenFormModal
+      }
+
+      executeSubmit(parsedDiscRaw, parsedCharges, paidPaise)
+    }
+  ) {
+    FormSectionCard(
+      title = "1. Retail Shop & Billing Dates",
+      subtitle = "Select shop and confirm invoice schedule"
+    ) {
+      EntitySearchSelectorField(
+        label = "Retail Shop *",
+        selectedTitle = selectedCustomer?.let { "${it.shopName} (${it.ownerName.ifBlank { "Owner" }})" } ?: "",
+        selectedSubtitle = selectedCustomer?.let { cust ->
+          val limitStr = if (cust.creditLimitPaise > 0L) SubledgerCalculationEngine.formatPaise(cust.creditLimitPaise) else "Unlimited"
+          "Due: ${SubledgerCalculationEngine.formatPaise(selectedBalancePaise)} · Terms ${cust.paymentTermsDays}d · Limit $limitStr"
+        },
+        buttonTestTag = "sales_customer_picker_btn",
+        placeholder = "Select a retail shop",
+        onClick = { showCustomerPicker = true }
+      )
+
+      if (selectedAdvancePaise > 0L) {
+        Surface(
+          shape = RoundedCornerShape(8.dp),
+          color = FigmaSoftTeal,
+          modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, FigmaLine, RoundedCornerShape(8.dp))
+        ) {
+          Text(
+            text = "Available Customer Advance Credit: ${SubledgerCalculationEngine.formatPaise(selectedAdvancePaise)}",
+            style = MaterialTheme.typography.labelMedium,
+            color = FigmaTeal,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(8.dp)
+          )
+        }
+      }
+
+      selectedOverdue?.let { overdue ->
+        Surface(
+          shape = RoundedCornerShape(10.dp),
+          color = FigmaRed.copy(alpha = 0.08f),
+          modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, FigmaRed.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+            .testTag("sales_overdue_warning_banner")
+        ) {
+          Row(
+            modifier = Modifier.padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
           ) {
-            Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-              val termsText = "Terms: ${cust.paymentTermsDays} days"
-              val limitText = if (cust.creditLimitPaise > 0L) {
-                "Limit: ${SubledgerCalculationEngine.formatPaise(cust.creditLimitPaise)}"
-              } else {
-                "Limit: Unlimited"
-              }
-              Text(text = "$termsText · $limitText", fontSize = 11.sp, color = FigmaNavy, fontWeight = FontWeight.SemiBold)
+            Icon(
+              imageVector = Icons.Default.WarningAmber,
+              contentDescription = "Overdue invoices warning",
+              tint = FigmaRed,
+              modifier = Modifier.size(18.dp)
+            )
+            Column {
               Text(
-                text = "Current Due: ${SubledgerCalculationEngine.formatPaise(selectedBalancePaise)}" +
-                  if (selectedAdvancePaise > 0L) " · Advance Credit: ${SubledgerCalculationEngine.formatPaise(selectedAdvancePaise)}" else "",
-                fontSize = 11.sp,
+                text = "Overdue Payment Warning (${overdue.overdueCount} invoice(s))",
+                style = MaterialTheme.typography.labelMedium,
+                color = FigmaRed,
+                fontWeight = FontWeight.Bold
+              )
+              Text(
+                text = "Total overdue: ${SubledgerCalculationEngine.formatPaise(overdue.totalOverdueBalancePaise)}" +
+                  (overdue.oldestOverdueDueDate?.let { " · Oldest due ${SubledgerCalculationEngine.formatDate(it)}" } ?: ""),
+                style = MaterialTheme.typography.bodySmall,
                 color = FigmaInk
               )
             }
           }
         }
+      }
 
-        OutlinedTextField(
-          value = invoiceNumber,
-          onValueChange = {
-            invoiceNumber = it
-            errorMessage = null
-            onClearExternalError()
-          },
-          label = { Text("Invoice Number / Bill No.") },
-          modifier = Modifier.fillMaxWidth()
-        )
+      OutlinedTextField(
+        value = invoiceNumber,
+        onValueChange = {
+          invoiceNumber = it
+          errorMessage = null
+          onClearExternalError()
+        },
+        label = { Text("Invoice Number / Bill No.") },
+        singleLine = true,
+        modifier = Modifier
+          .fillMaxWidth()
+          .testTag("sales_invoice_number_input")
+      )
 
-        HorizontalDivider(thickness = 1.dp, color = FigmaLine)
-        Text(text = "Add Item to Bill:", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = FigmaInk)
-
-        products.forEach { prod ->
-          Row(
-            modifier = Modifier
-              .fillMaxWidth()
-              .clickable {
-                selectedProductId = prod.id
-                autoFillPrice(selectedCustomerId, prod.id)
-              }
-              .background(
-                if (selectedProductId == prod.id) FigmaSoftTeal else FigmaWhite,
-                RoundedCornerShape(6.dp)
+      Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+        IceTrackDatePickerField(
+          label = "Invoice Date",
+          dateMillis = invoiceDate,
+          onDateSelected = { millis ->
+            invoiceDate = millis
+            if (!dueDateManuallyEdited) {
+              dueDate = PaymentAllocationEngine.calculateDueDate(
+                millis,
+                selectedCustomer?.paymentTermsDays ?: 7
               )
-              .padding(6.dp),
-            verticalAlignment = Alignment.CenterVertically
+            }
+          },
+          modifier = Modifier.weight(1f),
+          testTagValue = "sales_invoice_date_picker"
+        )
+        IceTrackDatePickerField(
+          label = "Due Date",
+          dateMillis = dueDate,
+          onDateSelected = { millis ->
+            dueDateManuallyEdited = true
+            dueDate = millis
+          },
+          modifier = Modifier.weight(1f),
+          testTagValue = "sales_due_date_picker"
+        )
+      }
+    }
+
+    FormSectionCard(
+      title = if (editingItemIndex != null) "2. Edit Bill Line Item" else "2. Add Item to Bill",
+      subtitle = "Dispatches non-expired stock automatically via FEFO"
+    ) {
+      EntitySearchSelectorField(
+        label = "Product *",
+        selectedTitle = selectedProduct?.let { "${it.name} (Default: ${SubledgerCalculationEngine.formatPaise(it.defaultSellingPricePaise)})" } ?: "",
+        selectedSubtitle = "1 Box = $piecesPerBox pcs · 1 Carton = ${piecesPerBox * boxesPerCarton} pcs",
+        buttonTestTag = "sales_product_picker_btn",
+        placeholder = "Select a product",
+        onClick = { showProductPicker = true }
+      )
+
+      val stockOk = selectedProductAvailablePieces > 0
+      Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = if (stockOk) FigmaSoftTeal else FigmaRed.copy(alpha = 0.08f),
+        modifier = Modifier
+          .fillMaxWidth()
+          .border(1.dp, if (stockOk) FigmaLine else FigmaRed.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
+          .testTag("sales_fefo_stock_badge")
+      ) {
+        Text(
+          text = if (stockOk) {
+            "FEFO Sellable Stock: $selectedProductAvailablePieces pcs available"
+          } else {
+            "No sellable non-expired FEFO stock available for this product"
+          },
+          style = MaterialTheme.typography.labelMedium,
+          color = if (stockOk) FigmaTeal else FigmaRed,
+          fontWeight = FontWeight.SemiBold,
+          modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+        )
+      }
+
+      UnitTypeSelectorRow(
+        selectedUnit = selectedUnitType,
+        piecesPerBox = piecesPerBox,
+        boxesPerCarton = boxesPerCarton,
+        tagPrefix = "sales_unit",
+        onSelectUnit = { selectedUnitType = it }
+      )
+
+      Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+        val qtyLabel = when (selectedUnitType) {
+          UnitType.PIECE -> "Pieces"
+          UnitType.BOX -> "Boxes"
+          UnitType.CARTON -> "Cartons"
+        }
+        OutlinedTextField(
+          value = quantityInput,
+          onValueChange = { quantityInput = it },
+          label = { Text(qtyLabel) },
+          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+          singleLine = true,
+          modifier = Modifier
+            .weight(1f)
+            .testTag("sales_qty_input")
+        )
+        OutlinedTextField(
+          value = priceInput,
+          onValueChange = { priceInput = it },
+          label = { Text("Price (₹/pc)") },
+          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+          singleLine = true,
+          modifier = Modifier.weight(1f)
+        )
+      }
+
+      val previewUnitQty = quantityInput.trim().toIntOrNull() ?: 0
+      val previewPieces = convertQuantityToPieces(previewUnitQty, selectedUnitType, piecesPerBox, boxesPerCarton)
+      val previewPricePaise = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(priceInput, allowNegative = false, allowEmptyAsZero = true) ?: 0L
+      if (selectedUnitType != UnitType.PIECE && previewUnitQty > 0) {
+        Text(
+          text = "Converted quantity: $previewPieces pcs · Line amount: ${SubledgerCalculationEngine.formatPaise(previewPieces.toLong() * previewPricePaise)}",
+          style = MaterialTheme.typography.labelSmall,
+          color = FigmaTeal,
+          fontWeight = FontWeight.SemiBold
+        )
+      }
+
+      Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+        if (editingItemIndex != null) {
+          OutlinedButton(
+            onClick = {
+              editingItemIndex = null
+              quantityInput = ""
+            },
+            shape = RoundedCornerShape(8.dp),
+            modifier = Modifier.defaultMinSize(minHeight = 48.dp)
           ) {
-            Text(
-              text = "${prod.name} (Default: ${SubledgerCalculationEngine.formatPaise(prod.defaultSellingPricePaise)})",
-              fontSize = 12.sp,
-              fontWeight = if (selectedProductId == prod.id) FontWeight.Bold else FontWeight.Normal,
-              color = FigmaInk
-            )
+            Text("Cancel Edit", color = FigmaMuted)
           }
         }
-
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-          OutlinedTextField(
-            value = quantityInput,
-            onValueChange = { quantityInput = it },
-            label = { Text("Pieces") },
-            modifier = Modifier.weight(1f)
-          )
-          OutlinedTextField(
-            value = priceInput,
-            onValueChange = { priceInput = it },
-            label = { Text("Price (₹/pc)") },
-            modifier = Modifier.weight(1f)
-          )
-        }
-
         Button(
           onClick = {
             val prod = products.find { it.id == selectedProductId }
-            val qty = quantityInput.trim().toIntOrNull()
+            val unitQty = quantityInput.trim().toIntOrNull()
             val pricePaise = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(priceInput)
 
-            if (prod == null || qty == null || qty <= 0 || pricePaise == null || pricePaise <= 0L) {
+            if (prod == null || unitQty == null || unitQty <= 0 || pricePaise == null || pricePaise <= 0L) {
               errorMessage = "Please enter valid product, positive quantity, and price."
               return@Button
             }
+            val qtyPieces = convertQuantityToPieces(unitQty, selectedUnitType, piecesPerBox, boxesPerCarton)
+            if (qtyPieces > selectedProductAvailablePieces) {
+              errorMessage = "Requested $qtyPieces pcs exceeds sellable FEFO stock ($selectedProductAvailablePieces pcs)."
+              return@Button
+            }
 
-            items.add(
-              SalesItemDraft(
-                product = prod,
-                quantityPieces = qty,
-                unitPricePaise = pricePaise
-              )
+            val multiplier = convertQuantityToPieces(1, selectedUnitType, piecesPerBox, boxesPerCarton).coerceAtLeast(1)
+            val draft = SalesItemDraft(
+              product = prod,
+              quantityPieces = qtyPieces,
+              unitPricePaise = pricePaise,
+              unitType = selectedUnitType,
+              unitQuantity = unitQty,
+              unitRatePaise = pricePaise * multiplier.toLong()
             )
+            val editIdx = editingItemIndex
+            if (editIdx != null && editIdx in items.indices) {
+              items[editIdx] = draft
+              editingItemIndex = null
+            } else {
+              items.add(draft)
+            }
             quantityInput = ""
+            selectedUnitType = UnitType.PIECE
             errorMessage = null
           },
           colors = ButtonDefaults.buttonColors(containerColor = FigmaNavy, contentColor = FigmaWhite),
-          shape = RoundedCornerShape(8.dp),
-          modifier = Modifier.fillMaxWidth()
+          shape = RoundedCornerShape(10.dp),
+          modifier = Modifier
+            .weight(1f)
+            .defaultMinSize(minHeight = 48.dp)
         ) {
-          Text("+ Add Line Item")
+          Text(if (editingItemIndex != null) "Update Line Item" else "+ Add Line Item")
         }
+      }
+    }
 
-        if (items.isNotEmpty()) {
-          Text(text = "Items in Invoice (${items.size}):", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = FigmaInk)
-          items.forEachIndexed { idx, item ->
+    if (items.isNotEmpty()) {
+      FormSectionCard(
+        title = "3. Bill Summary & Payment",
+        subtitle = "${items.size} item(s) on invoice",
+        badgeText = SubledgerCalculationEngine.formatPaise(totalAmountPaise)
+      ) {
+        items.forEachIndexed { idx, item ->
+          Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = FigmaBackground,
+            modifier = Modifier
+              .fillMaxWidth()
+              .border(1.dp, FigmaLine, RoundedCornerShape(10.dp))
+          ) {
             Row(
               modifier = Modifier
                 .fillMaxWidth()
-                .background(FigmaSoftTeal, RoundedCornerShape(6.dp))
-                .padding(6.dp),
+                .padding(horizontal = 10.dp, vertical = 8.dp),
               horizontalArrangement = Arrangement.SpaceBetween,
               verticalAlignment = Alignment.CenterVertically
             ) {
@@ -883,184 +1211,303 @@ fun CreateSalesInvoiceDialog(
               ) {
                 Text(
                   text = item.product.name,
-                  fontSize = 11.sp,
-                  fontWeight = FontWeight.Bold,
+                  style = MaterialTheme.typography.labelLarge,
                   color = FigmaInk,
                   maxLines = 1,
                   overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                  text = "${item.quantityPieces} pcs @ ${SubledgerCalculationEngine.formatPaise(item.unitPricePaise)} = ${SubledgerCalculationEngine.formatPaise(item.lineTotalPaise)}",
-                  fontSize = 10.sp,
+                  text = "${formatUnitQuantitySummary(item.unitQuantity, item.unitType, item.quantityPieces)} @ ${SubledgerCalculationEngine.formatPaise(item.unitPricePaise)}/pc = ${SubledgerCalculationEngine.formatPaise(item.lineTotalPaise)}",
+                  style = MaterialTheme.typography.bodySmall,
                   color = FigmaMuted,
                   maxLines = 1,
                   overflow = TextOverflow.Ellipsis
                 )
               }
-              IconButton(onClick = { items.removeAt(idx) }, modifier = Modifier.size(24.dp)) {
-                Icon(Icons.Default.Delete, contentDescription = "Remove", tint = FigmaRed, modifier = Modifier.size(16.dp))
+              Row {
+                IconButton(
+                  onClick = {
+                    editingItemIndex = idx
+                    selectedProductId = item.product.id
+                    selectedUnitType = item.unitType
+                    quantityInput = item.unitQuantity.toString()
+                    priceInput = SubledgerCalculationEngine.formatPaiseForInput(item.unitPricePaise)
+                  },
+                  modifier = Modifier.defaultMinSize(minWidth = 40.dp, minHeight = 40.dp)
+                ) {
+                  Icon(Icons.Default.Edit, contentDescription = "Edit Line", tint = FigmaTeal, modifier = Modifier.size(18.dp))
+                }
+                IconButton(
+                  onClick = {
+                    if (editingItemIndex == idx) editingItemIndex = null
+                    items.removeAt(idx)
+                  },
+                  modifier = Modifier.defaultMinSize(minWidth = 40.dp, minHeight = 40.dp)
+                ) {
+                  Icon(Icons.Default.Delete, contentDescription = "Remove", tint = FigmaRed, modifier = Modifier.size(18.dp))
+                }
               }
             }
           }
+        }
 
-          Text(
-            text = "Total Bill Amount: ${SubledgerCalculationEngine.formatPaise(totalAmountPaise)}",
-            fontWeight = FontWeight.Bold,
-            color = FigmaInk,
-            fontSize = 14.sp
-          )
+        HorizontalDivider(thickness = 1.dp, color = FigmaLine)
 
-          OutlinedTextField(
-            value = paidAmountRupees,
-            onValueChange = {
-              paidAmountRupees = it
-              errorMessage = null
-              onClearExternalError()
-            },
-            label = { Text("Payment Received Now (₹)") },
-            modifier = Modifier.fillMaxWidth()
-          )
+        InvoiceDiscountAndChargesInputs(
+          discountType = discountType,
+          discountValueText = discountValueText,
+          additionalChargesText = additionalChargesText,
+          tagPrefix = "sales",
+          onDiscountTypeChange = { discountType = it; errorMessage = null; onClearExternalError() },
+          onDiscountValueChange = { discountValueText = it; errorMessage = null; onClearExternalError() },
+          onAdditionalChargesChange = { additionalChargesText = it; errorMessage = null; onClearExternalError() }
+        )
 
-          if (selectedAdvancePaise > 0L) {
-            val applicableAdv = kotlin.math.min(selectedAdvancePaise, totalAmountPaise)
-            Row(
-              modifier = Modifier
-                .fillMaxWidth()
-                .clickable {
-                  applyAvailableAdvance = !applyAvailableAdvance
-                  onClearExternalError()
-                },
-              verticalAlignment = Alignment.CenterVertically
-            ) {
-              Checkbox(
-                checked = applyAvailableAdvance,
-                onCheckedChange = {
-                  applyAvailableAdvance = it
-                  onClearExternalError()
-                },
-                colors = CheckboxDefaults.colors(checkedColor = FigmaTeal)
+        Surface(
+          shape = RoundedCornerShape(10.dp),
+          color = FigmaSoftTeal,
+          modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, FigmaLine, RoundedCornerShape(10.dp))
+        ) {
+          Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+              Text("Subtotal", style = MaterialTheme.typography.bodySmall, color = FigmaMuted)
+              Text(SubledgerCalculationEngine.formatPaise(computedTotals.subtotalPaise), style = MaterialTheme.typography.bodySmall, color = FigmaInk)
+            }
+            if (computedTotals.discountAmountPaise > 0L) {
+              Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("Discount", style = MaterialTheme.typography.bodySmall, color = FigmaTeal)
+                Text("-${SubledgerCalculationEngine.formatPaise(computedTotals.discountAmountPaise)}", style = MaterialTheme.typography.bodySmall, color = FigmaTeal)
+              }
+            }
+            if (computedTotals.additionalChargesPaise > 0L) {
+              Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("Additional Charges", style = MaterialTheme.typography.bodySmall, color = FigmaMuted)
+                Text("+${SubledgerCalculationEngine.formatPaise(computedTotals.additionalChargesPaise)}", style = MaterialTheme.typography.bodySmall, color = FigmaInk)
+              }
+            }
+            HorizontalDivider(thickness = 0.5.dp, color = FigmaLine)
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+              Text(
+                text = "Total Bill Amount:",
+                style = MaterialTheme.typography.titleSmall,
+                color = FigmaInk,
+                fontWeight = FontWeight.Bold
               )
               Text(
-                text = "Apply available advance (${SubledgerCalculationEngine.formatPaise(applicableAdv)})",
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = FigmaTeal
+                text = SubledgerCalculationEngine.formatPaise(totalAmountPaise),
+                style = MaterialTheme.typography.titleSmall,
+                color = FigmaInk,
+                fontWeight = FontWeight.Bold
               )
             }
           }
+        }
 
-          val advAppliedPreview = if (applyAvailableAdvance) kotlin.math.min(selectedAdvancePaise, totalAmountPaise) else 0L
-          val netAfterAdvancePreview = (totalAmountPaise - advAppliedPreview).coerceAtLeast(0L)
-          val parsedCashPaise = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(paidAmountRupees, allowNegative = false, allowEmptyAsZero = true) ?: 0L
-          if (parsedCashPaise > netAfterAdvancePreview && totalAmountPaise > 0L) {
-            val excessAdv = parsedCashPaise - netAfterAdvancePreview
+        if (selectedAdvancePaise > 0L) {
+          val applicableAdv = kotlin.math.min(selectedAdvancePaise, totalAmountPaise)
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .clickable {
+                applyAvailableAdvance = !applyAvailableAdvance
+                onClearExternalError()
+              },
+            verticalAlignment = Alignment.CenterVertically
+          ) {
+            Checkbox(
+              checked = applyAvailableAdvance,
+              onCheckedChange = {
+                applyAvailableAdvance = it
+                onClearExternalError()
+              },
+              colors = CheckboxDefaults.colors(checkedColor = FigmaTeal)
+            )
             Text(
-              text = "Excess payment of ${SubledgerCalculationEngine.formatPaise(excessAdv)} will be saved as Customer Advance.",
-              fontSize = 11.sp,
-              color = FigmaTeal,
-              fontWeight = FontWeight.Medium
+              text = "Apply available advance (${SubledgerCalculationEngine.formatPaise(applicableAdv)})",
+              fontSize = 12.sp,
+              fontWeight = FontWeight.SemiBold,
+              color = FigmaTeal
             )
           }
+        }
 
-          Text(text = "Payment Method:", fontSize = 12.sp, color = FigmaMuted)
-          FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-          ) {
-            PaymentMethod.values().forEach { method ->
-              Surface(
-                shape = RoundedCornerShape(6.dp),
-                color = if (paymentMethod == method) FigmaTeal else FigmaWhite,
-                modifier = Modifier
-                  .border(1.dp, if (paymentMethod == method) FigmaTeal else FigmaLine, RoundedCornerShape(6.dp))
-                  .clickable {
-                    paymentMethod = method
-                    onClearExternalError()
-                  }
-                  .testTag("sales_payment_method_${method.name}")
-                  .padding(horizontal = 8.dp, vertical = 4.dp)
-              ) {
-                Text(
-                  text = method.displayName,
-                  fontSize = 11.sp,
-                  color = if (paymentMethod == method) FigmaWhite else FigmaInk
-                )
-              }
+        OutlinedTextField(
+          value = paidAmountRupees,
+          onValueChange = {
+            paidAmountRupees = it
+            errorMessage = null
+            onClearExternalError()
+          },
+          label = { Text("Payment Received Now (₹)") },
+          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+          singleLine = true,
+          modifier = Modifier.fillMaxWidth()
+        )
+
+        val advAppliedPreview = if (applyAvailableAdvance) kotlin.math.min(selectedAdvancePaise, totalAmountPaise) else 0L
+        val netAfterAdvancePreview = (totalAmountPaise - advAppliedPreview).coerceAtLeast(0L)
+        val parsedCashPaise = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(paidAmountRupees, allowNegative = false, allowEmptyAsZero = true) ?: 0L
+        if (parsedCashPaise > netAfterAdvancePreview && totalAmountPaise > 0L) {
+          val excessAdv = parsedCashPaise - netAfterAdvancePreview
+          Text(
+            text = "Excess payment of ${SubledgerCalculationEngine.formatPaise(excessAdv)} will be saved as Customer Advance.",
+            fontSize = 11.sp,
+            color = FigmaTeal,
+            fontWeight = FontWeight.Medium
+          )
+        }
+
+        Text(text = "Payment Method:", fontSize = 12.sp, color = FigmaMuted)
+        FlowRow(
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+          PaymentMethod.values().forEach { method ->
+            Surface(
+              shape = RoundedCornerShape(8.dp),
+              color = if (paymentMethod == method) FigmaTeal else FigmaWhite,
+              modifier = Modifier
+                .border(1.dp, if (paymentMethod == method) FigmaTeal else FigmaLine, RoundedCornerShape(8.dp))
+                .clickable {
+                  paymentMethod = method
+                  onClearExternalError()
+                }
+                .testTag("sales_payment_method_${method.name}")
+                .padding(horizontal = 10.dp, vertical = 6.dp)
+            ) {
+              Text(
+                text = method.displayName,
+                fontSize = 12.sp,
+                color = if (paymentMethod == method) FigmaWhite else FigmaInk
+              )
             }
           }
         }
 
-        val displayedError = errorMessage ?: externalErrorMessage
-        displayedError?.let { err ->
-          Surface(
-            color = FigmaRed.copy(alpha = 0.08f),
-            shape = RoundedCornerShape(8.dp),
-            modifier = Modifier
-              .fillMaxWidth()
-              .border(1.dp, FigmaRed.copy(alpha = 0.3f), RoundedCornerShape(8.dp))
-              .testTag("sales_dialog_error")
-          ) {
-            Text(text = err, color = FigmaRed, fontSize = 12.sp, modifier = Modifier.padding(8.dp))
-          }
-        }
-      }
-    },
-    confirmButton = {
-      Button(
-        onClick = {
-          if (selectedCustomerId == 0L) {
-            errorMessage = "Please select a retail shop"
-            return@Button
-          }
-          if (invoiceNumber.isBlank()) {
-            errorMessage = "Invoice number cannot be empty"
-            return@Button
-          }
-          if (items.isEmpty()) {
-            errorMessage = "Please add at least one line item"
-            return@Button
-          }
-          val paidPaise = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(
-            paidAmountRupees,
-            allowNegative = false,
-            allowEmptyAsZero = true
-          )
-          if (paidPaise == null) {
-            errorMessage = "Please enter a valid payment received amount"
-            return@Button
-          }
-          val now = System.currentTimeMillis()
-          val termsDays = selectedCustomer?.paymentTermsDays ?: 7
-          val dueDate = PaymentAllocationEngine.calculateDueDate(now, termsDays)
-
-          errorMessage = null
-          onSubmit(
-            selectedCustomerId,
-            invoiceNumber.trim(),
-            now,
-            dueDate,
-            items.toList(),
-            paidPaise,
-            if (paidPaise > 0) paymentMethod else null,
-            notes,
-            false, // allowExpired = false strictly enforces FEFO non-expired stock
-            applyAvailableAdvance
-          ) { err ->
-            errorMessage = err
-          }
-        },
-        enabled = !isSubmitting,
-        colors = ButtonDefaults.buttonColors(containerColor = FigmaTeal, contentColor = FigmaWhite)
-      ) {
-        Text(if (isSubmitting) "Generating..." else "Generate Bill & Dispatch")
-      }
-    },
-    dismissButton = {
-      TextButton(onClick = onDismiss) {
-        Text("Cancel", color = FigmaMuted)
+        OutlinedTextField(
+          value = notes,
+          onValueChange = { notes = it },
+          label = { Text("Delivery Notes / Remarks (Optional)") },
+          modifier = Modifier.fillMaxWidth()
+        )
       }
     }
-  )
+
+    val displayedError = errorMessage ?: externalErrorMessage
+    FormErrorBanner(errorMessage = displayedError, testTagValue = "sales_dialog_error")
+  }
+
+  if (showOverdueConfirmDialog && selectedOverdue != null) {
+    AlertDialog(
+      onDismissRequest = { showOverdueConfirmDialog = false },
+      modifier = Modifier.testTag("sales_overdue_confirm_dialog"),
+      title = { Text("Overdue Invoices Warning", fontWeight = FontWeight.Bold, color = FigmaAmber) },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+          Text(
+            text = "${selectedCustomer?.shopName ?: "This shop"} has ${selectedOverdue.overdueCount} overdue bill(s) totaling ${SubledgerCalculationEngine.formatPaise(selectedOverdue.totalOverdueBalancePaise)}.",
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = FigmaInk
+          )
+          selectedOverdue.oldestOverdueDueDate?.let { oldest ->
+            Text(
+              text = "Oldest overdue date: ${SubledgerCalculationEngine.formatDate(oldest)}",
+              fontSize = 12.sp,
+              color = FigmaMuted
+            )
+          }
+          Text(
+            text = "Do you want to proceed with issuing another credit invoice?",
+            fontSize = 12.sp,
+            color = FigmaMuted
+          )
+        }
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            showOverdueConfirmDialog = false
+            val parsedDiscRaw = when (discountType) {
+              DiscountType.NONE -> 0L
+              DiscountType.FLAT -> SubledgerCalculationEngine.parseRupeesToPaiseOrNull(discountValueText, allowNegative = false, allowEmptyAsZero = true) ?: 0L
+              DiscountType.PERCENT -> runCatching { SubledgerCalculationEngine.parsePercentToBasisPoints(discountValueText) }.getOrDefault(0L)
+            }
+            val parsedCharges = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(additionalChargesText, allowNegative = false, allowEmptyAsZero = true) ?: 0L
+            val paidPaise = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(paidAmountRupees, allowNegative = false, allowEmptyAsZero = true) ?: 0L
+            executeSubmit(parsedDiscRaw, parsedCharges, paidPaise)
+          },
+          colors = ButtonDefaults.buttonColors(containerColor = FigmaAmber, contentColor = FigmaWhite),
+          modifier = Modifier.testTag("confirm_overdue_sale_proceed_btn")
+        ) {
+          Text("Proceed Anyway")
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { showOverdueConfirmDialog = false }) {
+          Text("Cancel", color = FigmaMuted)
+        }
+      }
+    )
+  }
+
+  if (showCustomerPicker) {
+    EntitySearchSelectorDialog(
+      title = "Select Retail Shop",
+      options = customers.map { cust ->
+        val overdueInfo = overdueByCustomer[cust.id]
+        val overdueSuffix = if (overdueInfo != null) " · ${overdueInfo.overdueCount} overdue" else ""
+        SearchPickerOption(
+          item = cust,
+          id = cust.id,
+          title = cust.shopName,
+          subtitle = "${cust.ownerName.ifBlank { cust.phoneNumber }}$overdueSuffix",
+          badge = "Due ${SubledgerCalculationEngine.formatPaise(customerBalances[cust.id] ?: 0L)}"
+        )
+      },
+      selectedId = selectedCustomerId,
+      searchTag = "sales_customer_search",
+      itemTagPrefix = "sales_customer_option",
+      onDismiss = { showCustomerPicker = false },
+      onSelect = { cust ->
+        selectedCustomerId = cust.id
+        if (!dueDateManuallyEdited) {
+          dueDate = PaymentAllocationEngine.calculateDueDate(invoiceDate, cust.paymentTermsDays)
+        }
+        errorMessage = null
+        onClearExternalError()
+        autoFillPrice(cust.id, selectedProductId)
+        showCustomerPicker = false
+      }
+    )
+  }
+
+  if (showProductPicker) {
+    EntitySearchSelectorDialog(
+      title = "Select Product",
+      options = products.map { prod ->
+        val stockPcs = availableFefoStockFor(prod.id)
+        SearchPickerOption(
+          item = prod,
+          id = prod.id,
+          title = prod.name,
+          subtitle = "SKU: ${prod.sku} · Stock: $stockPcs pcs",
+          badge = SubledgerCalculationEngine.formatPaise(prod.defaultSellingPricePaise)
+        )
+      },
+      selectedId = selectedProductId,
+      searchTag = "sales_product_search",
+      itemTagPrefix = "sales_product_option",
+      onDismiss = { showProductPicker = false },
+      onSelect = { prod ->
+        selectedProductId = prod.id
+        autoFillPrice(selectedCustomerId, prod.id)
+        showProductPicker = false
+      }
+    )
+  }
 }
 
 @Composable
@@ -1069,27 +1516,89 @@ fun ReceiveCustomerPaymentDialog(
   allCustomers: List<Customer>,
   customerBalances: Map<Long, Long> = emptyMap(),
   customerAdvances: Map<Long, Long> = emptyMap(),
+  customerUnpaidOpeningBalances: Map<Long, Long> = emptyMap(),
+  allSalesInvoices: List<SalesInvoice> = emptyList(),
   isSubmitting: Boolean = false,
   onDismiss: () -> Unit,
-  onApplyAdvance: (Long, (String) -> Unit) -> Unit = { _, _ -> },
-  onSubmit: (Long, Long, Long, PaymentMethod, String, (String) -> Unit) -> Unit
+  onApplyAdvance: (
+    customerId: Long,
+    useManualAllocation: Boolean,
+    manualInvoiceAllocations: Map<Long, Long>,
+    manualOpeningBalancePaise: Long,
+    onError: (String) -> Unit
+  ) -> Unit = { _, _, _, _, _ -> },
+  onSubmit: (
+    customerId: Long,
+    amountPaise: Long,
+    paymentDate: Long,
+    paymentMethod: PaymentMethod,
+    notes: String,
+    operationRef: String,
+    useManualAllocation: Boolean,
+    manualInvoiceAllocations: Map<Long, Long>,
+    manualOpeningBalancePaise: Long,
+    onError: (String) -> Unit
+  ) -> Unit
 ) {
   var selectedCustId by remember { mutableStateOf(customer.id) }
   var amountInput by remember { mutableStateOf("") }
   var selectedMethod by remember { mutableStateOf(PaymentMethod.UPI) }
   var notes by remember { mutableStateOf("") }
+  var useManualAllocation by remember { mutableStateOf(false) }
+  var manualObInput by remember(selectedCustId) { mutableStateOf("") }
+  var manualInvInputs by remember(selectedCustId) { mutableStateOf<Map<Long, String>>(emptyMap()) }
+  val operationRef = remember { java.util.UUID.randomUUID().toString() }
+  var submitInFlight by remember { mutableStateOf(false) }
   var errorText by remember { mutableStateOf<String?>(null) }
 
   val currentCust = allCustomers.find { it.id == selectedCustId } ?: customer
   val currentDue = customerBalances[selectedCustId] ?: 0L
   val currentAdvance = customerAdvances[selectedCustId] ?: 0L
+  val currentOpeningDue = customerUnpaidOpeningBalances[selectedCustId] ?: 0L
+  val unpaidInvoices = remember(allSalesInvoices, selectedCustId) {
+    allSalesInvoices
+      .filter {
+        it.customerId == selectedCustId &&
+          it.invoiceStatus == InvoiceStatus.ACTIVE &&
+          it.paymentStatus != PaymentStatus.PAID &&
+          it.balanceDuePaise > 0L
+      }
+      .sortedWith(compareBy<SalesInvoice> { it.invoiceDate }.thenBy { it.id })
+  }
+
+  fun parseManualAllocationsOrError(): Triple<Long, Map<Long, Long>, String?> {
+    if (!useManualAllocation) return Triple(0L, emptyMap(), null)
+    val obPaise = if (manualObInput.isBlank()) {
+      0L
+    } else {
+      val p = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(manualObInput, allowNegative = false, allowEmptyAsZero = true)
+      if (p == null) return Triple(0L, emptyMap(), "Invalid opening balance allocation amount.")
+      if (p > currentOpeningDue) return Triple(0L, emptyMap(), "Opening balance allocation exceeds remaining due.")
+      p
+    }
+    val map = mutableMapOf<Long, Long>()
+    val validById = unpaidInvoices.associateBy { it.id }
+    for ((invId, txt) in manualInvInputs) {
+      if (txt.isBlank()) continue
+      val p = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(txt, allowNegative = false, allowEmptyAsZero = true)
+        ?: return Triple(0L, emptyMap(), "Invalid amount entered for invoice #$invId.")
+      if (p > 0L) {
+        val inv = validById[invId] ?: continue
+        if (p > inv.balanceDuePaise) {
+          return Triple(0L, emptyMap(), "Allocated amount for #${inv.invoiceNumber} exceeds remaining balance ${SubledgerCalculationEngine.formatPaise(inv.balanceDuePaise)}.")
+        }
+        map[invId] = p
+      }
+    }
+    return Triple(obPaise, map, null)
+  }
 
   AlertDialog(
     onDismissRequest = onDismiss,
     properties = DialogProperties(usePlatformDefaultWidth = false),
     modifier = Modifier
-      .fillMaxWidth(0.92f)
-      .widthIn(max = 520.dp),
+      .fillMaxWidth(0.95f)
+      .widthIn(max = 540.dp),
     title = { Text("Receive Customer Payment", fontWeight = FontWeight.Bold, color = FigmaInk) },
     text = {
       Column(
@@ -1103,7 +1612,7 @@ fun ReceiveCustomerPaymentDialog(
           Row(
             modifier = Modifier
               .fillMaxWidth()
-              .clickable { selectedCustId = cust.id }
+              .clickable { selectedCustId = cust.id; errorText = null }
               .background(if (selectedCustId == cust.id) FigmaSoftTeal else FigmaWhite, RoundedCornerShape(6.dp))
               .padding(8.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1132,7 +1641,7 @@ fun ReceiveCustomerPaymentDialog(
             .fillMaxWidth()
             .border(1.dp, FigmaLine, RoundedCornerShape(8.dp))
         ) {
-          Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+          Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(
               text = "${currentCust.shopName} · Net Due: ${SubledgerCalculationEngine.formatPaise(currentDue.coerceAtLeast(0L))}",
               fontSize = 12.sp,
@@ -1150,15 +1659,158 @@ fun ReceiveCustomerPaymentDialog(
           }
         }
 
+        Text(text = "Allocation Strategy:", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = FigmaInk)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+          FilterChip(
+            selected = !useManualAllocation,
+            onClick = { useManualAllocation = false; errorText = null },
+            label = { Text("Auto FIFO (Default)", fontSize = 12.sp) },
+            colors = FilterChipDefaults.filterChipColors(
+              selectedContainerColor = FigmaSoftTeal,
+              selectedLabelColor = FigmaTeal
+            ),
+            modifier = Modifier
+              .weight(1f)
+              .defaultMinSize(minHeight = 48.dp)
+              .testTag("customer_alloc_mode_fifo")
+          )
+          FilterChip(
+            selected = useManualAllocation,
+            onClick = { useManualAllocation = true; errorText = null },
+            label = { Text("Manual Invoice", fontSize = 12.sp) },
+            colors = FilterChipDefaults.filterChipColors(
+              selectedContainerColor = FigmaSoftTeal,
+              selectedLabelColor = FigmaTeal
+            ),
+            modifier = Modifier
+              .weight(1f)
+              .defaultMinSize(minHeight = 48.dp)
+              .testTag("customer_alloc_mode_manual")
+          )
+        }
+
+        if (useManualAllocation) {
+          Surface(
+            shape = RoundedCornerShape(8.dp),
+            color = FigmaBackground,
+            modifier = Modifier
+              .fillMaxWidth()
+              .border(1.dp, FigmaLine, RoundedCornerShape(8.dp))
+          ) {
+            Column(
+              verticalArrangement = Arrangement.spacedBy(8.dp),
+              modifier = Modifier.padding(10.dp)
+            ) {
+              Text(
+                text = "Specify exact amounts to allocate to dues (any leftover payment becomes Advance Credit):",
+                fontSize = 11.sp,
+                color = FigmaMuted
+              )
+              if (currentOpeningDue > 0L) {
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                  verticalAlignment = Alignment.CenterVertically
+                ) {
+                  Column(modifier = Modifier.weight(1f)) {
+                    Text("Opening Balance", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = FigmaInk)
+                    Text("Due: ${SubledgerCalculationEngine.formatPaise(currentOpeningDue)}", fontSize = 11.sp, color = FigmaMuted)
+                  }
+                  TextButton(
+                    onClick = { manualObInput = SubledgerCalculationEngine.formatPaiseForInput(currentOpeningDue) },
+                    modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                  ) {
+                    Text("Full", fontSize = 11.sp, color = FigmaTeal)
+                  }
+                  OutlinedTextField(
+                    value = manualObInput,
+                    onValueChange = { manualObInput = it; errorText = null },
+                    label = { Text("₹", fontSize = 11.sp) },
+                    singleLine = true,
+                    modifier = Modifier
+                      .width(105.dp)
+                      .testTag("customer_manual_alloc_opening")
+                  )
+                }
+              }
+              if (unpaidInvoices.isEmpty() && currentOpeningDue <= 0L) {
+                Text(
+                  text = "No open bills or opening dues found. Entire payment will be stored as Advance Credit.",
+                  fontSize = 11.sp,
+                  color = FigmaTeal
+                )
+              } else {
+                unpaidInvoices.forEach { inv ->
+                  Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                  ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                      Text(inv.invoiceNumber, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = FigmaInk)
+                      Text(
+                        "${SubledgerCalculationEngine.formatDate(inv.invoiceDate)} • Due ${SubledgerCalculationEngine.formatPaise(inv.balanceDuePaise)}",
+                        fontSize = 11.sp,
+                        color = FigmaMuted
+                      )
+                    }
+                    TextButton(
+                      onClick = {
+                        manualInvInputs = manualInvInputs + (inv.id to SubledgerCalculationEngine.formatPaiseForInput(inv.balanceDuePaise))
+                      },
+                      modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("customer_manual_fill_inv_${inv.id}")
+                    ) {
+                      Text("Full", fontSize = 11.sp, color = FigmaTeal)
+                    }
+                    OutlinedTextField(
+                      value = manualInvInputs[inv.id] ?: "",
+                      onValueChange = { txt ->
+                        manualInvInputs = manualInvInputs + (inv.id to txt)
+                        errorText = null
+                      },
+                      label = { Text("₹", fontSize = 11.sp) },
+                      singleLine = true,
+                      modifier = Modifier
+                        .width(105.dp)
+                        .testTag("customer_manual_alloc_inv_${inv.id}")
+                    )
+                  }
+                }
+              }
+            }
+          }
+        }
+
         if (currentAdvance > 0L && currentDue > 0L) {
           OutlinedButton(
-            onClick = { onApplyAdvance(selectedCustId) { errorText = it } },
-            enabled = !isSubmitting,
+            onClick = {
+              if (submitInFlight || isSubmitting) return@OutlinedButton
+              val (obP, mapP, parseErr) = parseManualAllocationsOrError()
+              if (parseErr != null) {
+                errorText = parseErr
+                return@OutlinedButton
+              }
+              submitInFlight = true
+              onApplyAdvance(selectedCustId, useManualAllocation, mapP, obP) { err ->
+                submitInFlight = false
+                errorText = err
+              }
+            },
+            enabled = !isSubmitting && !submitInFlight,
             shape = RoundedCornerShape(8.dp),
-            modifier = Modifier.fillMaxWidth()
+            modifier = Modifier
+              .fillMaxWidth()
+              .defaultMinSize(minHeight = 48.dp)
+              .testTag("customer_apply_advance_btn")
           ) {
             Text(
-              text = "Apply Existing Advance (${SubledgerCalculationEngine.formatPaise(currentAdvance)})",
+              text = if (useManualAllocation) {
+                "Apply Existing Advance (${SubledgerCalculationEngine.formatPaise(currentAdvance)}) Manually"
+              } else {
+                "Apply Existing Advance (${SubledgerCalculationEngine.formatPaise(currentAdvance)})"
+              },
               fontSize = 12.sp,
               color = FigmaTeal,
               fontWeight = FontWeight.SemiBold
@@ -1168,12 +1820,24 @@ fun ReceiveCustomerPaymentDialog(
 
         OutlinedTextField(
           value = amountInput,
-          onValueChange = { amountInput = it },
+          onValueChange = { amountInput = it; errorText = null },
           label = { Text("Amount Received (₹)") },
-          modifier = Modifier.fillMaxWidth()
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("customer_payment_amount_input")
         )
 
         val parsedAmt = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(amountInput, allowNegative = false, allowEmptyAsZero = true) ?: 0L
+        if (useManualAllocation) {
+          val (obP, mapP, _) = parseManualAllocationsOrError()
+          val manualSum = obP + mapP.values.sum()
+          Text(
+            text = "Manual allocated: ${SubledgerCalculationEngine.formatPaise(manualSum)} of ${SubledgerCalculationEngine.formatPaise(parsedAmt)}",
+            fontSize = 11.sp,
+            color = if (parsedAmt in 1 until manualSum) FigmaRed else FigmaTeal,
+            fontWeight = FontWeight.Medium
+          )
+        }
         if (parsedAmt > currentDue.coerceAtLeast(0L) && parsedAmt > 0L) {
           val excess = parsedAmt - currentDue.coerceAtLeast(0L)
           Text(
@@ -1233,20 +1897,45 @@ fun ReceiveCustomerPaymentDialog(
     confirmButton = {
       Button(
         onClick = {
+          if (isSubmitting || submitInFlight) return@Button
           val paise = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(amountInput)
           if (paise == null || paise <= 0L) {
             errorText = "Please enter a valid positive received amount"
             return@Button
           }
+          val (obP, mapP, parseErr) = parseManualAllocationsOrError()
+          if (parseErr != null) {
+            errorText = parseErr
+            return@Button
+          }
+          if (useManualAllocation && (obP + mapP.values.sum()) > paise) {
+            errorText = "Manual invoice allocations exceed payment received amount."
+            return@Button
+          }
           errorText = null
-          onSubmit(selectedCustId, paise, System.currentTimeMillis(), selectedMethod, notes) { err ->
+          submitInFlight = true
+          onSubmit(
+            selectedCustId,
+            paise,
+            System.currentTimeMillis(),
+            selectedMethod,
+            notes,
+            operationRef,
+            useManualAllocation,
+            mapP,
+            obP
+          ) { err ->
+            submitInFlight = false
             errorText = err
           }
         },
-        enabled = !isSubmitting,
-        colors = ButtonDefaults.buttonColors(containerColor = FigmaTeal, contentColor = FigmaWhite)
+        enabled = !isSubmitting && !submitInFlight,
+        colors = ButtonDefaults.buttonColors(containerColor = FigmaTeal, contentColor = FigmaWhite),
+        modifier = Modifier
+          .defaultMinSize(minHeight = 48.dp)
+          .testTag("confirm_customer_payment_btn")
       ) {
-        Text(if (isSubmitting) "Saving..." else "Record Payment")
+        Text(if (isSubmitting || submitInFlight) "Saving..." else "Record Payment")
       }
     },
     dismissButton = {

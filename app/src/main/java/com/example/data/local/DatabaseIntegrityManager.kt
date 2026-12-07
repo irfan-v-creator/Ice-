@@ -7,10 +7,14 @@ import java.security.MessageDigest
 data class DbIntegrityReport(
   val integrityOk: Boolean,
   val integrityMessage: String,
-  val foreignKeyViolationCount: Int
+  val foreignKeyViolationCount: Int,
+  val journalMode: String = "unknown"
 ) {
   val isHealthy: Boolean
     get() = integrityOk && foreignKeyViolationCount == 0
+
+  val isWalActive: Boolean
+    get() = journalMode.equals("WAL", ignoreCase = true)
 }
 
 /**
@@ -30,6 +34,14 @@ object DatabaseIntegrityManager {
 
   fun uidSyncDbName(uid: String): String = "icetrack_sync_${uidToSafeHash(uid)}.db"
 
+  fun readJournalMode(db: SupportSQLiteDatabase): String {
+    return runCatching {
+      db.query("PRAGMA journal_mode").use { cursor ->
+        if (cursor.moveToFirst()) (cursor.getString(0) ?: "unknown").uppercase() else "unknown"
+      }
+    }.getOrDefault("unknown")
+  }
+
   fun verifyIntegrity(db: SupportSQLiteDatabase): DbIntegrityReport {
     val integrityMsg = db.query("PRAGMA integrity_check").use { cursor ->
       if (cursor.moveToFirst()) cursor.getString(0) ?: "unknown" else "empty"
@@ -43,10 +55,13 @@ object DatabaseIntegrityManager {
       }
     }
 
+    val journalMode = readJournalMode(db)
+
     return DbIntegrityReport(
       integrityOk = integrityOk,
       integrityMessage = integrityMsg,
-      foreignKeyViolationCount = fkViolations
+      foreignKeyViolationCount = fkViolations,
+      journalMode = journalMode
     )
   }
 

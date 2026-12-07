@@ -227,6 +227,13 @@ interface SubledgerDao {
   @Query("SELECT * FROM subledger_entries WHERE referenceType = :referenceType AND referenceId = :referenceId AND isReversed = 0 ORDER BY id ASC")
   suspend fun getActiveByReferenceSync(referenceType: String, referenceId: Long): List<SubledgerEntryEntity>
 
+  @Query("SELECT * FROM subledger_entries WHERE partyType = :partyType AND partyId = :partyId AND entryType = 'PAYMENT' AND operationRef = :operationRef AND isReversed = 0 LIMIT 1")
+  suspend fun getPaymentByOperationRefSync(
+    partyType: PartyType,
+    partyId: Long,
+    operationRef: String
+  ): SubledgerEntryEntity?
+
   @Insert(onConflict = OnConflictStrategy.ABORT)
   suspend fun insert(entry: SubledgerEntryEntity): Long
 
@@ -497,6 +504,9 @@ interface ExpenseDao {
 
   @Update
   suspend fun update(expense: ExpenseEntity)
+
+  @Query("SELECT * FROM expenses WHERE id = :id LIMIT 1")
+  suspend fun getByIdSync(id: Long): ExpenseEntity?
 
   @Query("UPDATE expenses SET deletedAt = :deletedAt WHERE id = :id")
   suspend fun softDelete(id: Long, deletedAt: Long = System.currentTimeMillis())

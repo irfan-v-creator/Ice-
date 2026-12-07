@@ -171,7 +171,9 @@ abstract class IceTrackSyncDatabase : RoomDatabase() {
         context.applicationContext,
         IceTrackSyncDatabase::class.java,
         dbName
-      ).build()
+      )
+        .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
+        .build()
     }
   }
 }

@@ -2,7 +2,11 @@ package com.example.session
 
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 
 class MutationsFrozenException(
   message: String = "Session mutations are frozen while account sign-out or shutdown is in progress."
@@ -22,6 +26,11 @@ class SessionMutationGate {
   private val frozen = AtomicBoolean(false)
   private val activeMutations = AtomicInteger(0)
   private val stateLock = Any()
+  private val localCommitFlow = MutableSharedFlow<Unit>(
+    extraBufferCapacity = 1,
+    onBufferOverflow = BufferOverflow.DROP_OLDEST
+  )
+  val localDataMutations: Flow<Unit> = localCommitFlow.asSharedFlow()
 
   fun isFrozen(): Boolean = frozen.get()
 
@@ -35,18 +44,29 @@ class SessionMutationGate {
 
   /**
    * Acquires an active mutation lease if not frozen, executes [block], and guarantees lease release.
+   * When [notifyCommit] is true and [block] finishes without throwing, notifies observers so local
+   * sync queue counts stay up to date offline without triggering cloud network sync.
    */
-  suspend fun <T> withGuardedMutation(block: suspend () -> T): T {
+  suspend fun <T> withGuardedMutation(
+    notifyCommit: Boolean = true,
+    block: suspend () -> T
+  ): T {
     synchronized(stateLock) {
       if (frozen.get()) {
         throw MutationsFrozenException()
       }
       activeMutations.incrementAndGet()
     }
+    var succeeded = false
     return try {
-      block()
+      val result = block()
+      succeeded = true
+      result
     } finally {
       activeMutations.decrementAndGet()
+      if (succeeded && notifyCommit) {
+        localCommitFlow.tryEmit(Unit)
+      }
     }
   }
 
@@ -92,10 +112,11 @@ class SessionMutationGate {
 
 internal suspend inline fun <T> guardSessionMutation(
   gate: SessionMutationGate?,
+  notifyCommit: Boolean = true,
   crossinline block: suspend () -> T
 ): T {
   return if (gate != null) {
-    gate.withGuardedMutation { block() }
+    gate.withGuardedMutation(notifyCommit = notifyCommit) { block() }
   } else {
     block()
   }

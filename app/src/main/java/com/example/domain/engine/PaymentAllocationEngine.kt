@@ -309,6 +309,140 @@ object PaymentAllocationEngine {
     }
   }
 
+  /**
+   * Allocates a party payment manually across:
+   * 1. Explicit opening balance settlement amount (optional, capped at remaining opening dues)
+   * 2. Explicit per-invoice allocations (validated via validateManualAllocations)
+   * 3. Remaining unallocated payment becomes an explicit ADVANCE allocation (if allowExcessAsAdvance = true)
+   */
+  fun allocateManualAcrossDuesAndAdvance(
+    paymentId: Long,
+    partyType: PartyType,
+    partyId: Long,
+    totalPaymentPaise: Long,
+    openingBalances: List<OpeningBalanceAllocationTarget>,
+    invoices: List<InvoiceAllocationTarget>,
+    requestedOpeningBalancePaise: Long = 0L,
+    requestedInvoiceAllocations: Map<Long, Long>,
+    allocatedAt: Long = System.currentTimeMillis(),
+    advanceNote: String = "Unallocated advance credit",
+    allowExcessAsAdvance: Boolean = true
+  ): FullAllocationResult {
+    require(totalPaymentPaise > 0L) { "Payment amount must be positive" }
+    require(requestedOpeningBalancePaise >= 0L) { "Opening balance allocation cannot be negative" }
+
+    val totalRemainingOpening = openingBalances.sumOf { it.remainingUnpaidPaise }
+    if (requestedOpeningBalancePaise > totalRemainingOpening) {
+      throw IllegalArgumentException(
+        "Opening balance allocation (${SubledgerCalculationEngine.formatPaise(requestedOpeningBalancePaise)}) " +
+          "exceeds remaining opening due (${SubledgerCalculationEngine.formatPaise(totalRemainingOpening)})"
+      )
+    }
+
+    val remainingAfterOpening = totalPaymentPaise - requestedOpeningBalancePaise
+    if (remainingAfterOpening < 0L) {
+      throw IllegalArgumentException("Opening balance allocation exceeds total payment amount")
+    }
+
+    validateManualAllocations(
+      totalPaymentPaise = remainingAfterOpening,
+      invoices = invoices,
+      requestedAllocations = requestedInvoiceAllocations
+    )
+
+    val allocations = mutableListOf<PaymentAllocation>()
+    val statusMap = mutableMapOf<Long, PaymentStatus>()
+    val invoiceAddedMap = mutableMapOf<Long, Long>()
+
+    // 1. Allocate requested opening balance FIFO across opening entries
+    var obLeftToTake = requestedOpeningBalancePaise
+    var obAllocatedTotal = 0L
+    if (obLeftToTake > 0L) {
+      val sortedOpening = openingBalances.sortedWith(
+        compareBy<OpeningBalanceAllocationTarget> { it.entryDate }.thenBy { it.subledgerEntryId }
+      )
+      for (ob in sortedOpening) {
+        if (obLeftToTake <= 0L) break
+        val needed = ob.remainingUnpaidPaise
+        if (needed <= 0L) continue
+        val take = kotlin.math.min(obLeftToTake, needed)
+        allocations.add(
+          PaymentAllocation(
+            paymentId = paymentId,
+            partyType = partyType,
+            partyId = partyId,
+            allocationType = PaymentAllocationType.OPENING_BALANCE,
+            invoiceId = null,
+            allocatedAmountPaise = take,
+            allocatedAt = allocatedAt,
+            notes = "Manual opening balance settlement (Entry #${ob.subledgerEntryId})"
+          )
+        )
+        obLeftToTake -= take
+        obAllocatedTotal += take
+      }
+    }
+
+    // 2. Allocate requested amounts to specific invoices
+    val invoiceById = invoices.associateBy { it.invoiceId }
+    var invoiceAllocatedTotal = 0L
+    for ((invId, amount) in requestedInvoiceAllocations) {
+      if (amount <= 0L) continue
+      val target = invoiceById[invId]!!
+      allocations.add(
+        PaymentAllocation(
+          paymentId = paymentId,
+          partyType = partyType,
+          partyId = partyId,
+          allocationType = PaymentAllocationType.INVOICE,
+          invoiceId = invId,
+          allocatedAmountPaise = amount,
+          allocatedAt = allocatedAt,
+          notes = "Manual invoice allocation"
+        )
+      )
+      invoiceAllocatedTotal += amount
+      invoiceAddedMap[invId] = amount
+      val newPaid = target.alreadyPaidPaise + amount
+      statusMap[invId] = when {
+        newPaid >= target.totalAmountPaise -> PaymentStatus.PAID
+        newPaid > 0L -> PaymentStatus.PARTIALLY_PAID
+        else -> PaymentStatus.UNPAID
+      }
+    }
+
+    // 3. Any remaining excess -> ADVANCE
+    val excess = totalPaymentPaise - obAllocatedTotal - invoiceAllocatedTotal
+    if (excess > 0L && !allowExcessAsAdvance) {
+      throw IllegalArgumentException(
+        "Unallocated excess (${SubledgerCalculationEngine.formatPaise(excess)}) is not permitted for this operation"
+      )
+    }
+
+    if (excess > 0L) {
+      allocations.add(
+        PaymentAllocation(
+          paymentId = paymentId,
+          partyType = partyType,
+          partyId = partyId,
+          allocationType = PaymentAllocationType.ADVANCE,
+          invoiceId = null,
+          allocatedAmountPaise = excess,
+          allocatedAt = allocatedAt,
+          notes = advanceNote
+        )
+      )
+    }
+
+    return FullAllocationResult(
+      allocations = allocations,
+      invoiceStatuses = statusMap,
+      invoiceAdditionalPaidPaise = invoiceAddedMap,
+      openingBalanceAllocatedPaise = obAllocatedTotal,
+      advanceCreatedPaise = excess
+    )
+  }
+
   data class ExcessPaymentSplit(
     val advancePaise: Long,
     val refundLiabilityPaise: Long
