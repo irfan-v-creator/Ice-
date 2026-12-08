@@ -96,6 +96,7 @@ fun ProductListScreen(
   val selectedCategory by viewModel.selectedCategory.collectAsState()
   val filterCategories by viewModel.filterCategories.collectAsState()
   val hasAnyCatalogProducts by viewModel.hasAnyCatalogProducts.collectAsState()
+  val customCatalogCategories by viewModel.customCatalogCategories.collectAsState()
   val allSuppliers by viewModel.allSuppliers.collectAsState()
   val formState by viewModel.formState.collectAsState()
 
@@ -148,13 +149,18 @@ fun ProductListScreen(
       // Category Filter Chips (Predefined + distinct DB categories)
       LazyRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier
+          .fillMaxWidth()
+          .testTag("product_filter_row")
       ) {
         items(filterCategories) { category ->
           FilterChip(
             selected = selectedCategory == category,
             onClick = { viewModel.onCategorySelected(category) },
             label = { Text(category, fontSize = 12.sp) },
+            modifier = Modifier
+              .defaultMinSize(minHeight = 48.dp)
+              .testTag("product_filter_chip_$category"),
             colors = FilterChipDefaults.filterChipColors(
               selectedContainerColor = FigmaSoftTeal,
               selectedLabelColor = FigmaTeal,
@@ -270,6 +276,7 @@ fun ProductListScreen(
   if (showDialog) {
     AddEditProductDialog(
       formState = formState,
+      existingCustomCategories = customCatalogCategories,
       allSuppliers = allSuppliers,
       onDismiss = { showDialog = false },
       onSave = {
@@ -389,6 +396,7 @@ fun ProductCard(
 @Composable
 fun AddEditProductDialog(
   formState: com.example.ui.viewmodel.ProductFormState,
+  existingCustomCategories: List<String> = emptyList(),
   allSuppliers: List<Supplier> = emptyList(),
   onDismiss: () -> Unit,
   onSave: () -> Unit,
@@ -397,9 +405,18 @@ fun AddEditProductDialog(
   val piecesBox = (formState.piecesPerBox.toIntOrNull() ?: 1).coerceAtLeast(1)
   val boxCtn = (formState.boxesPerCarton.toIntOrNull() ?: 1).coerceAtLeast(1)
   val totalPiecesInCtn = piecesBox * boxCtn
-  val isPredefinedSelected = PREDEFINED_PRODUCT_CATEGORIES.any { it.equals(formState.category.trim(), ignoreCase = true) }
-  var showCustomCategoryInput by remember(formState.id) {
-    mutableStateOf(formState.category.isNotBlank() && !isPredefinedSelected)
+  val initialEditCategory = remember(formState.id) {
+    if (formState.id != 0L) formState.category.trim() else ""
+  }
+  val selectableCategories = remember(existingCustomCategories, initialEditCategory) {
+    val seen = HashSet<String>()
+    buildList {
+      PREDEFINED_PRODUCT_CATEGORIES.forEach { if (seen.add(it.lowercase())) add(it) }
+      existingCustomCategories.forEach { if (seen.add(it.lowercase())) add(it) }
+      if (initialEditCategory.isNotEmpty() && seen.add(initialEditCategory.lowercase())) {
+        add(initialEditCategory)
+      }
+    }
   }
 
   var supplierMappingExpanded by remember(formState.id) {
@@ -483,47 +500,57 @@ fun AddEditProductDialog(
         verticalArrangement = Arrangement.spacedBy(6.dp),
         modifier = Modifier.fillMaxWidth()
       ) {
-        PREDEFINED_PRODUCT_CATEGORIES.forEach { cat ->
-          val selected = !showCustomCategoryInput && formState.category.equals(cat, ignoreCase = true)
+        selectableCategories.forEach { cat ->
+          val selected = !formState.isCreatingNewCategory && formState.category.equals(cat, ignoreCase = true)
           FilterChip(
             selected = selected,
             onClick = {
-              showCustomCategoryInput = false
-              onUpdateForm { s -> s.copy(category = cat, errorMessage = null) }
+              onUpdateForm { s ->
+                s.copy(
+                  category = cat,
+                  isCreatingNewCategory = false,
+                  errorMessage = null
+                )
+              }
             },
             label = { Text(cat, fontSize = 12.sp) },
             colors = FilterChipDefaults.filterChipColors(
               selectedContainerColor = FigmaSoftTeal,
               selectedLabelColor = FigmaTeal
             ),
-            modifier = Modifier.testTag("product_category_chip_$cat")
+            modifier = Modifier
+              .defaultMinSize(minHeight = 48.dp)
+              .testTag("product_category_chip_$cat")
           )
         }
         FilterChip(
-          selected = showCustomCategoryInput,
+          selected = formState.isCreatingNewCategory,
           onClick = {
-            showCustomCategoryInput = true
-            if (PREDEFINED_PRODUCT_CATEGORIES.any { it.equals(formState.category.trim(), ignoreCase = true) }) {
-              onUpdateForm { s -> s.copy(category = "", errorMessage = null) }
-            } else {
-              onUpdateForm { s -> s.copy(errorMessage = null) }
+            onUpdateForm { s ->
+              s.copy(
+                category = "",
+                isCreatingNewCategory = true,
+                errorMessage = null
+              )
             }
           },
-          label = { Text("Custom", fontSize = 12.sp) },
+          label = { Text("+ Create New Category", fontSize = 12.sp, fontWeight = FontWeight.SemiBold) },
           colors = FilterChipDefaults.filterChipColors(
             selectedContainerColor = FigmaSoftTeal,
             selectedLabelColor = FigmaTeal
           ),
-          modifier = Modifier.testTag("product_category_custom_chip")
+          modifier = Modifier
+            .defaultMinSize(minHeight = 48.dp)
+            .testTag("product_category_custom_chip")
         )
       }
 
-      if (showCustomCategoryInput) {
+      if (formState.isCreatingNewCategory) {
         OutlinedTextField(
           value = formState.category,
           onValueChange = { onUpdateForm { s -> s.copy(category = it, errorMessage = null) } },
-          label = { Text("Custom Category Name *") },
-          placeholder = { Text("e.g. Sundaes, Candy") },
+          label = { Text("New Category Name *") },
+          placeholder = { Text("e.g. Sundaes, Candy, Tubs Mini") },
           singleLine = true,
           modifier = Modifier
             .fillMaxWidth()

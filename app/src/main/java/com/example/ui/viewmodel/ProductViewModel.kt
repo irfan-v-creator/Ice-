@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -31,7 +32,8 @@ val PREDEFINED_PRODUCT_CATEGORIES = listOf(
   "Cones",
   "Cups",
   "Family Tubs",
-  "Bulk Packs"
+  "Bulk Packs",
+  "Other"
 )
 
 data class ProductFormState(
@@ -40,6 +42,7 @@ data class ProductFormState(
   val name: String = "",
   val sku: String = "",
   val category: String = "",
+  val isCreatingNewCategory: Boolean = false,
   val purchasePriceRupees: String = "",
   val sellingPriceRupees: String = "",
   val minStockPieces: String = "10",
@@ -76,10 +79,32 @@ class ProductViewModel(
     .map { it > 0 }
     .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
+  val customCatalogCategories: StateFlow<List<String>> = productRepository.allActiveProducts
+    .map { list ->
+      val seen = HashSet<String>()
+      PREDEFINED_PRODUCT_CATEGORIES.forEach { seen.add(it.lowercase()) }
+      buildList {
+        list.map { it.category.trim() }
+          .filter { it.isNotEmpty() }
+          .forEach { cat ->
+            if (seen.add(cat.lowercase())) {
+              add(cat)
+            }
+          }
+      }
+    }
+    .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
   val filterCategories: StateFlow<List<String>> = productRepository.allActiveProducts
     .map { list ->
-      val dbCats = list.map { it.category.trim() }.filter { it.isNotEmpty() }
-      listOf("All") + (PREDEFINED_PRODUCT_CATEGORIES + dbCats).distinct()
+      val seen = HashSet<String>()
+      val merged = mutableListOf<String>()
+      (PREDEFINED_PRODUCT_CATEGORIES + list.map { it.category.trim() }.filter { it.isNotEmpty() }).forEach { cat ->
+        if (seen.add(cat.lowercase())) {
+          merged.add(cat)
+        }
+      }
+      listOf("All") + merged
     }
     .stateIn(
       viewModelScope,
@@ -116,6 +141,7 @@ class ProductViewModel(
       name = product.name,
       sku = product.sku,
       category = product.category,
+      isCreatingNewCategory = false,
       purchasePriceRupees = SubledgerCalculationEngine.formatPaiseForInput(product.defaultPurchasePricePaise),
       sellingPriceRupees = SubledgerCalculationEngine.formatPaiseForInput(product.defaultSellingPricePaise),
       minStockPieces = product.minStockLevelPieces.toString(),
@@ -169,6 +195,14 @@ class ProductViewModel(
       return
     }
 
+    val existingKnownCategories = PREDEFINED_PRODUCT_CATEGORIES + customCatalogCategories.value
+    if (state.isCreatingNewCategory && existingKnownCategories.any { it.equals(cleanCategory, ignoreCase = true) }) {
+      _formState.value = state.copy(
+        errorMessage = "Category \"$cleanCategory\" already exists. Select it from the list above or enter a unique category name."
+      )
+      return
+    }
+
     val piecesPerBox = state.piecesPerBox.trim().toIntOrNull()
     val boxesPerCarton = state.boxesPerCarton.trim().toIntOrNull()
     if (piecesPerBox == null || boxesPerCarton == null) {
@@ -212,6 +246,19 @@ class ProductViewModel(
     viewModelScope.launch {
       _formState.value = _formState.value.copy(isSaving = true, errorMessage = null)
       try {
+        // Also re-check against live repository snapshot before writing to block stale duplicate custom categories
+        if (state.isCreatingNewCategory) {
+          val liveCats = productRepository.allActiveProducts.firstOrNull().orEmpty()
+            .map { it.category.trim() }
+            .filter { it.isNotEmpty() }
+          if ((PREDEFINED_PRODUCT_CATEGORIES + liveCats).any { it.equals(cleanCategory, ignoreCase = true) }) {
+            _formState.value = _formState.value.copy(
+              isSaving = false,
+              errorMessage = "Category \"$cleanCategory\" already exists. Select it from the list above or enter a unique category name."
+            )
+            return@launch
+          }
+        }
         val product = Product(
           id = state.id,
           name = state.name.trim(),

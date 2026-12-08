@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -17,6 +18,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.History
@@ -53,6 +55,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.domain.engine.SubledgerCalculationEngine
@@ -60,6 +63,7 @@ import com.example.domain.model.ProductBatch
 import com.example.domain.model.StockMovement
 import com.example.ui.components.CurrencyText
 import com.example.ui.components.EmptyStateView
+import com.example.ui.components.FormErrorBanner
 import com.example.ui.theme.FigmaAmber
 import com.example.ui.theme.FigmaBackground
 import com.example.ui.theme.FigmaInk
@@ -351,6 +355,7 @@ fun ProductStockCard(
         Row(
           modifier = Modifier
             .fillMaxWidth()
+            .defaultMinSize(minHeight = 48.dp)
             .clickable { expanded = !expanded },
           horizontalArrangement = Arrangement.SpaceBetween,
           verticalAlignment = Alignment.CenterVertically
@@ -369,21 +374,21 @@ fun ProductStockCard(
         }
 
         if (expanded) {
-          Spacer(modifier = Modifier.height(8.dp))
+          Spacer(modifier = Modifier.height(6.dp))
           HorizontalDivider(thickness = 0.5.dp, color = FigmaLine)
           Spacer(modifier = Modifier.height(8.dp))
 
-          Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+          Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             summary.batches.forEach { batch ->
               Row(
                 modifier = Modifier
                   .fillMaxWidth()
-                  .background(FigmaSoftTeal, RoundedCornerShape(6.dp))
-                  .padding(8.dp),
+                  .background(FigmaSoftTeal, RoundedCornerShape(8.dp))
+                  .padding(horizontal = 10.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
               ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                   Text(
                     text = "Batch: ${batch.batchNumber}",
                     fontWeight = FontWeight.Bold,
@@ -407,14 +412,15 @@ fun ProductStockCard(
                   )
                   Spacer(modifier = Modifier.width(8.dp))
                   Surface(
-                    shape = RoundedCornerShape(6.dp),
+                    shape = RoundedCornerShape(8.dp),
                     color = FigmaWhite,
                     modifier = Modifier
-                      .border(1.dp, FigmaLine, RoundedCornerShape(6.dp))
+                      .defaultMinSize(minHeight = 48.dp)
+                      .border(1.dp, FigmaTeal, RoundedCornerShape(8.dp))
                       .clickable { onAdjustBatch(batch) }
-                      .padding(horizontal = 6.dp, vertical = 4.dp)
+                      .padding(horizontal = 12.dp, vertical = 12.dp)
                   ) {
-                    Text(text = "Adjust", fontSize = 11.sp, color = FigmaTeal, fontWeight = FontWeight.SemiBold)
+                    Text(text = "Adjust", fontSize = 12.sp, color = FigmaTeal, fontWeight = FontWeight.SemiBold)
                   }
                 }
               }
@@ -481,42 +487,56 @@ fun StockAdjustmentDialog(
 
   AlertDialog(
     onDismissRequest = onDismiss,
+    containerColor = FigmaWhite,
     title = {
       Text(
-        text = "Stock Adjustment: Batch ${batch.batchNumber}",
+        text = "Stock Adjustment · ${batch.batchNumber}",
+        style = MaterialTheme.typography.titleMedium,
         fontWeight = FontWeight.Bold,
         color = FigmaInk
       )
     },
     text = {
       Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text(
-          text = "Current Stock: ${batch.currentQuantityPieces} pieces",
-          style = MaterialTheme.typography.bodyMedium,
-          color = FigmaMuted
-        )
+        Surface(
+          shape = RoundedCornerShape(8.dp),
+          color = FigmaSoftTeal,
+          modifier = Modifier.fillMaxWidth()
+        ) {
+          Text(
+            text = "Current Batch Stock: ${batch.currentQuantityPieces} pieces",
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = FigmaInk,
+            modifier = Modifier.padding(10.dp)
+          )
+        }
 
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
           Button(
-            onClick = { isAddition = false },
+            onClick = { isAddition = false; errorText = null },
             colors = ButtonDefaults.buttonColors(
               containerColor = if (!isAddition) FigmaRed else FigmaSoftTeal,
               contentColor = if (!isAddition) FigmaWhite else FigmaInk
             ),
-            shape = RoundedCornerShape(8.dp),
-            modifier = Modifier.weight(1f)
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier
+              .weight(1f)
+              .defaultMinSize(minHeight = 48.dp)
           ) {
             Text("Reduce (-)")
           }
 
           Button(
-            onClick = { isAddition = true },
+            onClick = { isAddition = true; errorText = null },
             colors = ButtonDefaults.buttonColors(
               containerColor = if (isAddition) FigmaTeal else FigmaSoftTeal,
               contentColor = if (isAddition) FigmaWhite else FigmaInk
             ),
-            shape = RoundedCornerShape(8.dp),
-            modifier = Modifier.weight(1f)
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier
+              .weight(1f)
+              .defaultMinSize(minHeight = 48.dp)
           ) {
             Text("Add (+)")
           }
@@ -524,29 +544,21 @@ fun StockAdjustmentDialog(
 
         OutlinedTextField(
           value = piecesInput,
-          onValueChange = { piecesInput = it },
-          label = { Text("Quantity (Pieces)") },
+          onValueChange = { piecesInput = it; errorText = null },
+          label = { Text("Quantity (Pieces) *") },
+          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+          singleLine = true,
           modifier = Modifier.fillMaxWidth()
         )
 
         OutlinedTextField(
           value = reasonInput,
-          onValueChange = { reasonInput = it },
-          label = { Text("Reason (e.g. damaged, wastage, physical count)") },
+          onValueChange = { reasonInput = it; errorText = null },
+          label = { Text("Reason (e.g. damaged, physical count) *") },
           modifier = Modifier.fillMaxWidth()
         )
 
-        errorText?.let { err ->
-          Surface(
-            color = FigmaRed.copy(alpha = 0.08f),
-            shape = RoundedCornerShape(8.dp),
-            modifier = Modifier
-              .fillMaxWidth()
-              .border(1.dp, FigmaRed.copy(alpha = 0.3f), RoundedCornerShape(8.dp))
-          ) {
-            Text(text = err, color = FigmaRed, fontSize = 12.sp, modifier = Modifier.padding(8.dp))
-          }
-        }
+        FormErrorBanner(errorMessage = errorText, testTagValue = "stock_adjustment_error")
       }
     },
     confirmButton = {
@@ -574,13 +586,17 @@ fun StockAdjustmentDialog(
           }
         },
         enabled = !isAdjusting,
-        colors = ButtonDefaults.buttonColors(containerColor = FigmaTeal, contentColor = FigmaWhite)
+        colors = ButtonDefaults.buttonColors(containerColor = FigmaTeal, contentColor = FigmaWhite),
+        modifier = Modifier.defaultMinSize(minHeight = 48.dp)
       ) {
         Text(if (isAdjusting) "Applying..." else "Apply Adjustment")
       }
     },
     dismissButton = {
-      TextButton(onClick = onDismiss) {
+      TextButton(
+        onClick = onDismiss,
+        modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+      ) {
         Text("Cancel", color = FigmaMuted)
       }
     }

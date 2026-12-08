@@ -88,6 +88,8 @@ import com.example.domain.model.PaymentStatus
 import com.example.domain.model.ProductBatch
 import com.example.domain.model.PurchaseInvoice
 import com.example.domain.model.SalesInvoice
+import com.example.ui.components.EntitySearchSelectorDialog
+import com.example.ui.components.SearchPickerOption
 import com.example.domain.model.Supplier
 import com.example.service.ExportFormat
 import com.example.service.ExportResult
@@ -953,67 +955,69 @@ private fun PartySelectorDropdown(
   onSelect: (Long?) -> Unit,
   testTag: String
 ) {
-  var expanded by remember { mutableStateOf(false) }
+  var showPicker by remember { mutableStateOf(false) }
 
-  Box(modifier = Modifier.fillMaxWidth()) {
-    Surface(
-      shape = RoundedCornerShape(8.dp),
-      color = FigmaBackground,
+  Surface(
+    shape = RoundedCornerShape(8.dp),
+    color = FigmaBackground,
+    modifier = Modifier
+      .fillMaxWidth()
+      .defaultMinSize(minHeight = 48.dp)
+      .border(1.dp, FigmaLine, RoundedCornerShape(8.dp))
+      .clickable { showPicker = true }
+      .testTag(testTag)
+  ) {
+    Row(
       modifier = Modifier
         .fillMaxWidth()
-        .defaultMinSize(minHeight = 48.dp)
-        .border(1.dp, FigmaLine, RoundedCornerShape(8.dp))
-        .clickable { expanded = true }
-        .testTag(testTag)
+        .padding(horizontal = 12.dp, vertical = 10.dp),
+      horizontalArrangement = Arrangement.SpaceBetween,
+      verticalAlignment = Alignment.CenterVertically
     ) {
       Row(
-        modifier = Modifier
-          .fillMaxWidth()
-          .padding(horizontal = 12.dp, vertical = 10.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
+        modifier = Modifier.weight(1f),
         verticalAlignment = Alignment.CenterVertically
       ) {
-        Row(
-          modifier = Modifier.weight(1f),
-          verticalAlignment = Alignment.CenterVertically
-        ) {
-          Icon(Icons.Default.AccountBalance, contentDescription = null, tint = FigmaTeal, modifier = Modifier.size(16.dp))
-          Spacer(modifier = Modifier.width(8.dp))
-          Text(
-            text = selectedLabel,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = FigmaInk,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-          )
-        }
-        Icon(Icons.Default.ArrowDropDown, contentDescription = "Select Account", tint = FigmaMuted)
-      }
-    }
-
-    DropdownMenu(
-      expanded = expanded,
-      onDismissRequest = { expanded = false },
-      modifier = Modifier.background(FigmaWhite)
-    ) {
-      DropdownMenuItem(
-        text = { Text(allOptionLabel, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = FigmaNavy) },
-        onClick = {
-          onSelect(null)
-          expanded = false
-        }
-      )
-      HorizontalDivider(color = FigmaLine)
-      items.forEach { (id, name) ->
-        DropdownMenuItem(
-          text = { Text(name, fontSize = 13.sp, color = FigmaInk) },
-          onClick = {
-            onSelect(id)
-            expanded = false
-          }
+        Icon(Icons.Default.AccountBalance, contentDescription = null, tint = FigmaTeal, modifier = Modifier.size(16.dp))
+        Spacer(modifier = Modifier.width(8.dp))
+        Text(
+          text = selectedLabel,
+          fontSize = 12.sp,
+          fontWeight = FontWeight.SemiBold,
+          color = FigmaInk,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis
         )
       }
+      Icon(Icons.Default.ArrowDropDown, contentDescription = "Select Account", tint = FigmaMuted)
     }
+  }
+
+  if (showPicker) {
+    val allOpt = SearchPickerOption<Long?>(
+      item = null,
+      id = -1L,
+      title = allOptionLabel,
+      subtitle = "Combined statement across all accounts"
+    )
+    val selectedId = items.find { it.second == selectedLabel }?.first ?: -1L
+    EntitySearchSelectorDialog(
+      title = "Select Account Statement",
+      options = listOf(allOpt) + items.map { (id, name) ->
+        SearchPickerOption<Long?>(
+          item = id,
+          id = id,
+          title = name
+        )
+      },
+      selectedId = selectedId,
+      searchTag = "${testTag}_search",
+      itemTagPrefix = "${testTag}_option",
+      onDismiss = { showPicker = false },
+      onSelect = { id ->
+        onSelect(id)
+        showPicker = false
+      }
+    )
   }
 }

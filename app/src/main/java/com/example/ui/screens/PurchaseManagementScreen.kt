@@ -1319,6 +1319,7 @@ fun CreatePurchaseInvoiceDialog(
   }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun RecordSupplierPaymentDialog(
   supplier: Supplier,
@@ -1350,7 +1351,9 @@ fun RecordSupplierPaymentDialog(
   ) -> Unit
 ) {
   var selectedSupId by remember { mutableStateOf(supplier.id) }
+  var showSupplierPicker by remember { mutableStateOf(false) }
   var amountInput by remember { mutableStateOf("") }
+  var paymentDate by remember { mutableStateOf(System.currentTimeMillis()) }
   var selectedMethod by remember { mutableStateOf(PaymentMethod.UPI) }
   var notes by remember { mutableStateOf("") }
   var useManualAllocation by remember { mutableStateOf(false) }
@@ -1374,6 +1377,7 @@ fun RecordSupplierPaymentDialog(
       }
       .sortedWith(compareBy<PurchaseInvoice> { it.invoiceDate }.thenBy { it.id })
   }
+  val hasOpenDuesForAdvance = unpaidBills.isNotEmpty() || currentOpeningDue > 0L
 
   fun parseManualAllocationsOrError(): Triple<Long, Map<Long, Long>, String?> {
     if (!useManualAllocation) return Triple(0L, emptyMap(), null)
@@ -1402,353 +1406,338 @@ fun RecordSupplierPaymentDialog(
     return Triple(obPaise, map, null)
   }
 
-  AlertDialog(
-    onDismissRequest = onDismiss,
-    properties = DialogProperties(usePlatformDefaultWidth = false),
-    modifier = Modifier
-      .fillMaxWidth(0.95f)
-      .widthIn(max = 540.dp),
-    title = { Text("Record Supplier Payment", fontWeight = FontWeight.Bold, color = FigmaInk) },
-    text = {
-      Column(
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+  FullScreenFormModal(
+    title = "Record Supplier Payment",
+    subtitle = currentSup.name,
+    primaryButtonText = if (isSubmitting || submitInFlight) "Saving..." else "Record Payment",
+    primaryEnabled = !isSubmitting && !submitInFlight,
+    primaryTestTag = "confirm_supplier_payment_btn",
+    modalTestTag = "record_supplier_payment_modal",
+    onDismiss = onDismiss,
+    onPrimaryClick = {
+      if (isSubmitting || submitInFlight) return@FullScreenFormModal
+      val paise = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(amountInput)
+      if (paise == null || paise <= 0L) {
+        errorText = "Please enter a valid positive payment amount"
+        return@FullScreenFormModal
+      }
+      val (obP, mapP, parseErr) = parseManualAllocationsOrError()
+      if (parseErr != null) {
+        errorText = parseErr
+        return@FullScreenFormModal
+      }
+      if (useManualAllocation && (obP + mapP.values.sum()) > paise) {
+        errorText = "Manual bill allocations exceed payment amount."
+        return@FullScreenFormModal
+      }
+      errorText = null
+      submitInFlight = true
+      onSubmit(
+        selectedSupId,
+        paise,
+        paymentDate,
+        selectedMethod,
+        notes,
+        operationRef,
+        useManualAllocation,
+        mapP,
+        obP
+      ) { err ->
+        submitInFlight = false
+        errorText = err
+      }
+    }
+  ) {
+    FormSectionCard(
+      title = "Supplier & Payable Balance",
+      badgeText = if (currentDue < 0L) "Adv ${SubledgerCalculationEngine.formatPaise(kotlin.math.abs(currentDue))}" else "Due ${SubledgerCalculationEngine.formatPaise(currentDue)}",
+      badgeColor = if (currentDue > 0L) FigmaRed else FigmaTeal
+    ) {
+      EntitySearchSelectorField(
+        label = "Supplier",
+        selectedTitle = currentSup.name,
+        selectedSubtitle = buildString {
+          append("Net Payable: ")
+          append(if (currentDue < 0L) "Adv ${SubledgerCalculationEngine.formatPaise(kotlin.math.abs(currentDue))}" else SubledgerCalculationEngine.formatPaise(currentDue))
+          if (currentAdvance > 0L) {
+            append(" • Advance: ${SubledgerCalculationEngine.formatPaise(currentAdvance)}")
+          }
+        },
+        buttonTestTag = "supplier_payment_party_selector",
+        onClick = { showSupplierPicker = true }
+      )
+
+      if (currentAdvance > 0L && hasOpenDuesForAdvance) {
+        OutlinedButton(
+          onClick = {
+            if (submitInFlight || isSubmitting) return@OutlinedButton
+            val (obP, mapP, parseErr) = parseManualAllocationsOrError()
+            if (parseErr != null) {
+              errorText = parseErr
+              return@OutlinedButton
+            }
+            submitInFlight = true
+            onApplyAdvance(selectedSupId, useManualAllocation, mapP, obP) { err ->
+              submitInFlight = false
+              errorText = err
+            }
+          },
+          enabled = !isSubmitting && !submitInFlight,
+          shape = RoundedCornerShape(10.dp),
+          modifier = Modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = 48.dp)
+            .testTag("supplier_apply_advance_btn")
+        ) {
+          Text(
+            text = if (useManualAllocation) {
+              "Apply Existing Advance (${SubledgerCalculationEngine.formatPaise(currentAdvance)}) Manually"
+            } else {
+              "Apply Existing Advance (${SubledgerCalculationEngine.formatPaise(currentAdvance)})"
+            },
+            fontSize = 12.sp,
+            color = FigmaTeal,
+            fontWeight = FontWeight.SemiBold
+          )
+        }
+      }
+    }
+
+    FormSectionCard(title = "Payment Amount & Date") {
+      OutlinedTextField(
+        value = amountInput,
+        onValueChange = { amountInput = it; errorText = null },
+        label = { Text("Payment Amount (₹)") },
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+        singleLine = true,
+        shape = RoundedCornerShape(10.dp),
         modifier = Modifier
           .fillMaxWidth()
-          .verticalScroll(rememberScrollState())
-      ) {
-        Text(text = "Select Supplier:", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = FigmaInk)
-        allSuppliers.forEach { sup ->
-          Row(
-            modifier = Modifier
-              .fillMaxWidth()
-              .clickable { selectedSupId = sup.id; errorText = null }
-              .background(if (selectedSupId == sup.id) FigmaSoftTeal else FigmaWhite, RoundedCornerShape(6.dp))
-              .padding(8.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-          ) {
-            Text(
-              text = sup.name,
-              fontWeight = if (selectedSupId == sup.id) FontWeight.Bold else FontWeight.Normal,
-              fontSize = 13.sp,
-              color = FigmaInk
-            )
-            val bal = supplierBalances[sup.id] ?: 0L
-            Text(
-              text = if (bal < 0L) "Adv ${SubledgerCalculationEngine.formatPaise(kotlin.math.abs(bal))}" else SubledgerCalculationEngine.formatPaise(bal),
-              fontSize = 12.sp,
-              fontWeight = FontWeight.SemiBold,
-              color = if (bal > 0L) FigmaRed else FigmaTeal
-            )
-          }
-        }
+          .testTag("supplier_payment_amount_input")
+      )
 
+      val parsedAmt = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(amountInput, allowNegative = false, allowEmptyAsZero = true) ?: 0L
+      if (parsedAmt > currentDue.coerceAtLeast(0L) && parsedAmt > 0L) {
+        val excess = parsedAmt - currentDue.coerceAtLeast(0L)
         Surface(
           shape = RoundedCornerShape(8.dp),
           color = FigmaSoftTeal,
+          modifier = Modifier.fillMaxWidth()
+        ) {
+          Text(
+            text = "Excess ${SubledgerCalculationEngine.formatPaise(excess)} above payables will be recorded as Supplier Advance.",
+            fontSize = 12.sp,
+            color = FigmaTeal,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.padding(10.dp)
+          )
+        }
+      }
+
+      IceTrackDatePickerField(
+        label = "Payment Date",
+        dateMillis = paymentDate,
+        onDateSelected = { paymentDate = it },
+        modifier = Modifier.fillMaxWidth(),
+        testTagValue = "supplier_payment_date_field"
+      )
+    }
+
+    FormSectionCard(
+      title = "Allocation Strategy",
+      subtitle = "Auto FIFO clears oldest bills first, or pick exact bills below"
+    ) {
+      Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+        FilterChip(
+          selected = !useManualAllocation,
+          onClick = { useManualAllocation = false; errorText = null },
+          label = { Text("Auto FIFO (Default)", fontSize = 12.sp) },
+          colors = FilterChipDefaults.filterChipColors(
+            selectedContainerColor = FigmaSoftTeal,
+            selectedLabelColor = FigmaTeal
+          ),
+          modifier = Modifier
+            .weight(1f)
+            .defaultMinSize(minHeight = 48.dp)
+            .testTag("supplier_alloc_mode_fifo")
+        )
+        FilterChip(
+          selected = useManualAllocation,
+          onClick = { useManualAllocation = true; errorText = null },
+          label = { Text("Manual Bill", fontSize = 12.sp) },
+          colors = FilterChipDefaults.filterChipColors(
+            selectedContainerColor = FigmaSoftTeal,
+            selectedLabelColor = FigmaTeal
+          ),
+          modifier = Modifier
+            .weight(1f)
+            .defaultMinSize(minHeight = 48.dp)
+            .testTag("supplier_alloc_mode_manual")
+        )
+      }
+
+      if (useManualAllocation) {
+        val parsedAmt = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(amountInput, allowNegative = false, allowEmptyAsZero = true) ?: 0L
+        val (obP, mapP, _) = parseManualAllocationsOrError()
+        val manualSum = obP + mapP.values.sum()
+
+        Surface(
+          shape = RoundedCornerShape(10.dp),
+          color = FigmaBackground,
           modifier = Modifier
             .fillMaxWidth()
-            .border(1.dp, FigmaLine, RoundedCornerShape(8.dp))
+            .border(1.dp, FigmaLine, RoundedCornerShape(10.dp))
         ) {
-          Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(
-              text = "${currentSup.name} · Net Payable: ${SubledgerCalculationEngine.formatPaise(currentDue.coerceAtLeast(0L))}",
-              fontSize = 12.sp,
-              fontWeight = FontWeight.SemiBold,
-              color = FigmaInk
-            )
-            if (currentAdvance > 0L) {
-              Text(
-                text = "Available Advance Paid: ${SubledgerCalculationEngine.formatPaise(currentAdvance)}",
-                fontSize = 11.sp,
-                color = FigmaTeal,
-                fontWeight = FontWeight.Bold
-              )
-            }
-          }
-        }
-
-        Text(text = "Allocation Strategy:", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = FigmaInk)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-          FilterChip(
-            selected = !useManualAllocation,
-            onClick = { useManualAllocation = false; errorText = null },
-            label = { Text("Auto FIFO (Default)", fontSize = 12.sp) },
-            colors = FilterChipDefaults.filterChipColors(
-              selectedContainerColor = FigmaSoftTeal,
-              selectedLabelColor = FigmaTeal
-            ),
-            modifier = Modifier
-              .weight(1f)
-              .defaultMinSize(minHeight = 48.dp)
-              .testTag("supplier_alloc_mode_fifo")
-          )
-          FilterChip(
-            selected = useManualAllocation,
-            onClick = { useManualAllocation = true; errorText = null },
-            label = { Text("Manual Bill", fontSize = 12.sp) },
-            colors = FilterChipDefaults.filterChipColors(
-              selectedContainerColor = FigmaSoftTeal,
-              selectedLabelColor = FigmaTeal
-            ),
-            modifier = Modifier
-              .weight(1f)
-              .defaultMinSize(minHeight = 48.dp)
-              .testTag("supplier_alloc_mode_manual")
-          )
-        }
-
-        if (useManualAllocation) {
-          Surface(
-            shape = RoundedCornerShape(8.dp),
-            color = FigmaBackground,
-            modifier = Modifier
-              .fillMaxWidth()
-              .border(1.dp, FigmaLine, RoundedCornerShape(8.dp))
+          Column(
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(10.dp)
           ) {
-            Column(
-              verticalArrangement = Arrangement.spacedBy(8.dp),
-              modifier = Modifier.padding(10.dp)
-            ) {
+            Text(
+              text = "Specify exact amounts to allocate to purchase bills (leftover becomes Advance Credit):",
+              fontSize = 12.sp,
+              color = FigmaMuted
+            )
+            if (currentOpeningDue > 0L) {
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+              ) {
+                Column(modifier = Modifier.weight(1f)) {
+                  Text("Opening Balance", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = FigmaInk)
+                  Text("Due: ${SubledgerCalculationEngine.formatPaise(currentOpeningDue)}", fontSize = 11.sp, color = FigmaMuted)
+                }
+                TextButton(
+                  onClick = { manualObInput = SubledgerCalculationEngine.formatPaiseForInput(currentOpeningDue) },
+                  modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                ) {
+                  Text("Full", fontSize = 12.sp, color = FigmaTeal)
+                }
+                OutlinedTextField(
+                  value = manualObInput,
+                  onValueChange = { manualObInput = it; errorText = null },
+                  label = { Text("₹", fontSize = 11.sp) },
+                  keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                  singleLine = true,
+                  modifier = Modifier
+                    .width(108.dp)
+                    .testTag("supplier_manual_alloc_opening")
+                )
+              }
+            }
+            if (unpaidBills.isEmpty() && currentOpeningDue <= 0L) {
               Text(
-                text = "Specify exact amounts to allocate to purchase bills (leftover becomes Advance Credit):",
-                fontSize = 11.sp,
-                color = FigmaMuted
+                text = "No unpaid purchase bills or opening dues found. Entire payment will be stored as Supplier Advance.",
+                fontSize = 12.sp,
+                color = FigmaTeal
               )
-              if (currentOpeningDue > 0L) {
+            } else {
+              unpaidBills.forEach { inv ->
                 Row(
                   modifier = Modifier.fillMaxWidth(),
                   horizontalArrangement = Arrangement.SpaceBetween,
                   verticalAlignment = Alignment.CenterVertically
                 ) {
                   Column(modifier = Modifier.weight(1f)) {
-                    Text("Opening Balance", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = FigmaInk)
-                    Text("Due: ${SubledgerCalculationEngine.formatPaise(currentOpeningDue)}", fontSize = 11.sp, color = FigmaMuted)
+                    Text(inv.invoiceNumber, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = FigmaInk)
+                    Text(
+                      "${SubledgerCalculationEngine.formatDate(inv.invoiceDate)} • Due ${SubledgerCalculationEngine.formatPaise(inv.balanceDuePaise)}",
+                      fontSize = 11.sp,
+                      color = FigmaMuted
+                    )
                   }
                   TextButton(
-                    onClick = { manualObInput = SubledgerCalculationEngine.formatPaiseForInput(currentOpeningDue) },
-                    modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                    onClick = {
+                      manualInvInputs = manualInvInputs + (inv.id to SubledgerCalculationEngine.formatPaiseForInput(inv.balanceDuePaise))
+                    },
+                    modifier = Modifier
+                      .defaultMinSize(minHeight = 48.dp)
+                      .testTag("supplier_manual_fill_inv_${inv.id}")
                   ) {
-                    Text("Full", fontSize = 11.sp, color = FigmaTeal)
+                    Text("Full", fontSize = 12.sp, color = FigmaTeal)
                   }
                   OutlinedTextField(
-                    value = manualObInput,
-                    onValueChange = { manualObInput = it; errorText = null },
+                    value = manualInvInputs[inv.id] ?: "",
+                    onValueChange = { txt ->
+                      manualInvInputs = manualInvInputs + (inv.id to txt)
+                      errorText = null
+                    },
                     label = { Text("₹", fontSize = 11.sp) },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     singleLine = true,
                     modifier = Modifier
-                      .width(105.dp)
-                      .testTag("supplier_manual_alloc_opening")
+                      .width(108.dp)
+                      .testTag("supplier_manual_alloc_inv_${inv.id}")
                   )
                 }
               }
-              if (unpaidBills.isEmpty() && currentOpeningDue <= 0L) {
-                Text(
-                  text = "No unpaid purchase bills or opening dues found. Entire payment will be stored as Supplier Advance.",
-                  fontSize = 11.sp,
-                  color = FigmaTeal
-                )
-              } else {
-                unpaidBills.forEach { inv ->
-                  Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                  ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                      Text(inv.invoiceNumber, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = FigmaInk)
-                      Text(
-                        "${SubledgerCalculationEngine.formatDate(inv.invoiceDate)} • Due ${SubledgerCalculationEngine.formatPaise(inv.balanceDuePaise)}",
-                        fontSize = 11.sp,
-                        color = FigmaMuted
-                      )
-                    }
-                    TextButton(
-                      onClick = {
-                        manualInvInputs = manualInvInputs + (inv.id to SubledgerCalculationEngine.formatPaiseForInput(inv.balanceDuePaise))
-                      },
-                      modifier = Modifier
-                        .defaultMinSize(minHeight = 48.dp)
-                        .testTag("supplier_manual_fill_inv_${inv.id}")
-                    ) {
-                      Text("Full", fontSize = 11.sp, color = FigmaTeal)
-                    }
-                    OutlinedTextField(
-                      value = manualInvInputs[inv.id] ?: "",
-                      onValueChange = { txt ->
-                        manualInvInputs = manualInvInputs + (inv.id to txt)
-                        errorText = null
-                      },
-                      label = { Text("₹", fontSize = 11.sp) },
-                      singleLine = true,
-                      modifier = Modifier
-                        .width(105.dp)
-                        .testTag("supplier_manual_alloc_inv_${inv.id}")
-                    )
-                  }
-                }
-              }
             }
-          }
-        }
-
-        if (currentAdvance > 0L && currentDue > 0L) {
-          OutlinedButton(
-            onClick = {
-              if (submitInFlight || isSubmitting) return@OutlinedButton
-              val (obP, mapP, parseErr) = parseManualAllocationsOrError()
-              if (parseErr != null) {
-                errorText = parseErr
-                return@OutlinedButton
-              }
-              submitInFlight = true
-              onApplyAdvance(selectedSupId, useManualAllocation, mapP, obP) { err ->
-                submitInFlight = false
-                errorText = err
-              }
-            },
-            enabled = !isSubmitting && !submitInFlight,
-            shape = RoundedCornerShape(8.dp),
-            modifier = Modifier
-              .fillMaxWidth()
-              .defaultMinSize(minHeight = 48.dp)
-              .testTag("supplier_apply_advance_btn")
-          ) {
             Text(
-              text = if (useManualAllocation) {
-                "Apply Existing Advance (${SubledgerCalculationEngine.formatPaise(currentAdvance)}) Manually"
-              } else {
-                "Apply Existing Advance (${SubledgerCalculationEngine.formatPaise(currentAdvance)})"
-              },
+              text = "Manual allocated: ${SubledgerCalculationEngine.formatPaise(manualSum)} of ${SubledgerCalculationEngine.formatPaise(parsedAmt)}",
               fontSize = 12.sp,
-              color = FigmaTeal,
+              color = if (parsedAmt in 1 until manualSum) FigmaRed else FigmaTeal,
               fontWeight = FontWeight.SemiBold
             )
           }
         }
-
-        OutlinedTextField(
-          value = amountInput,
-          onValueChange = { amountInput = it; errorText = null },
-          label = { Text("Payment Amount (₹)") },
-          modifier = Modifier
-            .fillMaxWidth()
-            .testTag("supplier_payment_amount_input")
-        )
-
-        val parsedAmt = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(amountInput, allowNegative = false, allowEmptyAsZero = true) ?: 0L
-        if (useManualAllocation) {
-          val (obP, mapP, _) = parseManualAllocationsOrError()
-          val manualSum = obP + mapP.values.sum()
-          Text(
-            text = "Manual allocated: ${SubledgerCalculationEngine.formatPaise(manualSum)} of ${SubledgerCalculationEngine.formatPaise(parsedAmt)}",
-            fontSize = 11.sp,
-            color = if (parsedAmt in 1 until manualSum) FigmaRed else FigmaTeal,
-            fontWeight = FontWeight.Medium
-          )
-        }
-        if (parsedAmt > currentDue.coerceAtLeast(0L) && parsedAmt > 0L) {
-          val excess = parsedAmt - currentDue.coerceAtLeast(0L)
-          Text(
-            text = "Excess ${SubledgerCalculationEngine.formatPaise(excess)} above payables will be recorded as Supplier Advance.",
-            fontSize = 11.sp,
-            color = FigmaTeal,
-            fontWeight = FontWeight.Medium
-          )
-        }
-
-        Text(text = "Payment Method:", fontSize = 12.sp, color = FigmaMuted)
-        @OptIn(ExperimentalLayoutApi::class)
-        FlowRow(
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
-          verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-          PaymentMethod.values().forEach { method ->
-            Surface(
-              shape = RoundedCornerShape(8.dp),
-              color = if (selectedMethod == method) FigmaTeal else FigmaWhite,
-              modifier = Modifier
-                .border(1.dp, if (selectedMethod == method) FigmaTeal else FigmaLine, RoundedCornerShape(8.dp))
-                .clickable { selectedMethod = method }
-                .testTag("supplier_payment_method_${method.name}")
-                .padding(horizontal = 10.dp, vertical = 6.dp)
-            ) {
-              Text(
-                text = method.displayName,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = if (selectedMethod == method) FigmaWhite else FigmaInk
-              )
-            }
-          }
-        }
-
-        OutlinedTextField(
-          value = notes,
-          onValueChange = { notes = it },
-          label = { Text("Reference / Notes (e.g. UPI Ref, Cheque No.)") },
-          modifier = Modifier.fillMaxWidth()
-        )
-
-        errorText?.let { err ->
-          Surface(
-            color = FigmaRed.copy(alpha = 0.08f),
-            shape = RoundedCornerShape(8.dp),
-            modifier = Modifier
-              .fillMaxWidth()
-              .border(1.dp, FigmaRed.copy(alpha = 0.3f), RoundedCornerShape(8.dp))
-          ) {
-            Text(text = err, color = FigmaRed, fontSize = 12.sp, modifier = Modifier.padding(8.dp))
-          }
-        }
       }
-    },
-    confirmButton = {
-      Button(
-        onClick = {
-          if (isSubmitting || submitInFlight) return@Button
-          val paise = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(amountInput)
-          if (paise == null || paise <= 0L) {
-            errorText = "Please enter a valid positive payment amount"
-            return@Button
-          }
-          val (obP, mapP, parseErr) = parseManualAllocationsOrError()
-          if (parseErr != null) {
-            errorText = parseErr
-            return@Button
-          }
-          if (useManualAllocation && (obP + mapP.values.sum()) > paise) {
-            errorText = "Manual bill allocations exceed payment amount."
-            return@Button
-          }
-          errorText = null
-          submitInFlight = true
-          onSubmit(
-            selectedSupId,
-            paise,
-            System.currentTimeMillis(),
-            selectedMethod,
-            notes,
-            operationRef,
-            useManualAllocation,
-            mapP,
-            obP
-          ) { err ->
-            submitInFlight = false
-            errorText = err
-          }
-        },
-        enabled = !isSubmitting && !submitInFlight,
-        colors = ButtonDefaults.buttonColors(containerColor = FigmaTeal, contentColor = FigmaWhite),
-        modifier = Modifier
-          .defaultMinSize(minHeight = 48.dp)
-          .testTag("confirm_supplier_payment_btn")
-      ) {
-        Text(if (isSubmitting || submitInFlight) "Saving..." else "Record Payment")
-      }
-    },
-    dismissButton = {
-      TextButton(onClick = onDismiss) { Text("Cancel", color = FigmaMuted) }
     }
-  )
+
+    FormSectionCard(title = "Payment Method & Notes") {
+      FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+      ) {
+        PaymentMethod.values().forEach { method ->
+          FilterChip(
+            selected = selectedMethod == method,
+            onClick = { selectedMethod = method },
+            label = { Text(method.displayName, fontSize = 12.sp) },
+            colors = FilterChipDefaults.filterChipColors(
+              selectedContainerColor = FigmaSoftTeal,
+              selectedLabelColor = FigmaTeal
+            ),
+            modifier = Modifier
+              .defaultMinSize(minHeight = 48.dp)
+              .testTag("supplier_payment_method_${method.name}")
+          )
+        }
+      }
+
+      OutlinedTextField(
+        value = notes,
+        onValueChange = { notes = it },
+        label = { Text("Reference / Notes (e.g. UPI Ref, Cheque No.)") },
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier.fillMaxWidth()
+      )
+    }
+
+    FormErrorBanner(errorMessage = errorText, testTagValue = "supplier_payment_error")
+  }
+
+  if (showSupplierPicker) {
+    EntitySearchSelectorDialog(
+      title = "Select Supplier",
+      options = allSuppliers.map { sup ->
+        val bal = supplierBalances[sup.id] ?: 0L
+        SearchPickerOption(
+          item = sup,
+          id = sup.id,
+          title = sup.name,
+          subtitle = sup.phoneNumber,
+          badge = if (bal < 0L) "Adv ${SubledgerCalculationEngine.formatPaise(kotlin.math.abs(bal))}" else SubledgerCalculationEngine.formatPaise(bal)
+        )
+      },
+      selectedId = selectedSupId,
+      searchTag = "supplier_payment_party_search",
+      itemTagPrefix = "supplier_payment_party_option",
+      onDismiss = { showSupplierPicker = false },
+      onSelect = { sup ->
+        selectedSupId = sup.id
+        errorText = null
+        showSupplierPicker = false
+      }
+    )
+  }
 }

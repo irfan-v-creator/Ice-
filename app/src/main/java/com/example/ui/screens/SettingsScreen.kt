@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccessTime
@@ -35,6 +36,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -51,6 +53,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.ui.theme.FigmaAmber
@@ -109,10 +112,16 @@ fun SettingsScreen(
     unfocusedTextColor = FigmaInk
   )
 
+  Scaffold(
+    containerColor = FigmaBackground,
+    snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+    modifier = modifier.fillMaxSize()
+  ) { padding ->
   Column(
-    modifier = modifier
+    modifier = Modifier
       .fillMaxSize()
       .background(FigmaBackground)
+      .padding(padding)
       .verticalScroll(scrollState)
       .padding(horizontal = 24.dp, vertical = 16.dp)
       .testTag("settings_screen"),
@@ -159,6 +168,8 @@ fun SettingsScreen(
           value = state.contactPhone,
           onValueChange = viewModel::updatePhone,
           label = { Text("Business Phone Number") },
+          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+          singleLine = true,
           colors = textFieldColors,
           modifier = Modifier.fillMaxWidth()
         )
@@ -175,6 +186,7 @@ fun SettingsScreen(
           value = state.fssaiNumber,
           onValueChange = viewModel::updateFssai,
           label = { Text("FSSAI License / Registration No.") },
+          singleLine = true,
           colors = textFieldColors,
           modifier = Modifier.fillMaxWidth()
         )
@@ -191,6 +203,7 @@ fun SettingsScreen(
           shape = RoundedCornerShape(12.dp),
           modifier = Modifier
             .fillMaxWidth()
+            .defaultMinSize(minHeight = 48.dp)
             .testTag("save_profile_btn")
         ) {
           Icon(Icons.Default.Save, contentDescription = null)
@@ -395,8 +408,7 @@ fun SettingsScreen(
         }
       }
     }
-
-    SnackbarHost(hostState = snackbarHostState)
+  }
   }
 
   state.pendingRestoreValidation?.let { preview ->

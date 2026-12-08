@@ -367,7 +367,15 @@ fun SubledgerScreen(
             selectedCustomerObj?.let { showReceiveCustomerPaymentDialog = it }
           },
           applyAdvanceTestTag = "statement_apply_advance_btn",
-          onApplyAdvance = if (salesViewModel != null && partyAvailableAdvance > 0L && customerBalance > 0L) {
+          onApplyAdvance = if (
+            salesViewModel != null &&
+            partyAvailableAdvance > 0L &&
+            (
+              partySalesInvoices.any { it.invoiceStatus == InvoiceStatus.ACTIVE && it.paymentStatus != PaymentStatus.PAID && it.balanceDuePaise > 0L } ||
+                customerBalance > 0L ||
+                (openingNet > 0L && customerBalance + partyAvailableAdvance > 0L)
+              )
+          ) {
             {
               salesViewModel.applyCustomerAdvance(
                 customerId = filteredCustomerId,
@@ -464,7 +472,15 @@ fun SubledgerScreen(
             selectedSupplierObj?.let { showRecordSupplierPaymentDialog = it }
           },
           applyAdvanceTestTag = "statement_apply_supplier_advance_btn",
-          onApplyAdvance = if (purchaseViewModel != null && partyAvailableAdvance > 0L && supplierBalance > 0L) {
+          onApplyAdvance = if (
+            purchaseViewModel != null &&
+            partyAvailableAdvance > 0L &&
+            (
+              partyPurchaseInvoices.any { it.invoiceStatus == InvoiceStatus.ACTIVE && it.paymentStatus != PaymentStatus.PAID && it.balanceDuePaise > 0L } ||
+                supplierBalance > 0L ||
+                (openingNet > 0L && supplierBalance + partyAvailableAdvance > 0L)
+              )
+          ) {
             {
               purchaseViewModel.applySupplierAdvance(
                 supplierId = filteredSupplierId,
@@ -708,12 +724,13 @@ fun SubledgerScreen(
             color = FigmaInk
           )
           Text("If part of this payment became Advance Credit that was later used:", fontSize = 11.sp, color = FigmaMuted)
-          FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+          FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             AdvanceReversalStrategy.values().forEach { strategy ->
               FilterChip(
                 selected = reverseStrategy == strategy,
                 onClick = { reverseStrategy = strategy },
-                label = { Text(strategy.displayName, fontSize = 10.sp) }
+                label = { Text(strategy.displayName, fontSize = 12.sp) },
+                modifier = Modifier.defaultMinSize(minHeight = 48.dp)
               )
             }
           }

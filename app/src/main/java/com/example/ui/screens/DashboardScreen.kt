@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -339,7 +340,7 @@ fun DashboardScreen(
         shape = RoundedCornerShape(12.dp),
         modifier = Modifier
           .weight(1f)
-          .height(44.dp)
+          .defaultMinSize(minHeight = 48.dp)
           .testTag("quick_add_product_btn")
       ) {
         Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -353,7 +354,7 @@ fun DashboardScreen(
         colors = ButtonDefaults.outlinedButtonColors(contentColor = FigmaInk),
         modifier = Modifier
           .weight(1f)
-          .height(44.dp)
+          .defaultMinSize(minHeight = 48.dp)
           .border(1.dp, FigmaLine, RoundedCornerShape(12.dp))
           .testTag("quick_add_customer_btn")
       ) {
@@ -368,7 +369,7 @@ fun DashboardScreen(
         colors = ButtonDefaults.outlinedButtonColors(contentColor = FigmaInk),
         modifier = Modifier
           .weight(1f)
-          .height(44.dp)
+          .defaultMinSize(minHeight = 48.dp)
           .border(1.dp, FigmaLine, RoundedCornerShape(12.dp))
           .testTag("quick_add_supplier_btn")
       ) {

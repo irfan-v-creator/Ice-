@@ -77,7 +77,14 @@ import com.example.domain.model.ProductUnit
 import com.example.domain.model.ReturnCondition
 import com.example.domain.model.ReturnSettlementType
 import com.example.domain.model.SalesInvoiceDetail
+import androidx.compose.material3.FilterChipDefaults
 import com.example.domain.model.UnitType
+import com.example.ui.components.EntitySearchSelectorDialog
+import com.example.ui.components.EntitySearchSelectorField
+import com.example.ui.components.FormErrorBanner
+import com.example.ui.components.FormSectionCard
+import com.example.ui.components.FullScreenFormModal
+import com.example.ui.components.SearchPickerOption
 import com.example.ui.theme.FigmaAmber
 import com.example.ui.theme.FigmaInk
 import com.example.ui.theme.FigmaLine
@@ -481,6 +488,8 @@ fun EditSalesInvoiceDialog(
   val inv = detail.invoice
   val scope = rememberCoroutineScope()
   var selectedCustomerId by remember { mutableStateOf(inv.customerId) }
+  var showCustomerPicker by remember { mutableStateOf(false) }
+  var showAddProductPicker by remember { mutableStateOf(false) }
   var partyNameSnapshot by remember { mutableStateOf(inv.partyNameSnapshot.ifBlank { detail.customer?.shopName.orEmpty() }) }
   var partyPhoneSnapshot by remember { mutableStateOf(inv.partyPhoneSnapshot.ifBlank { detail.customer?.phoneNumber.orEmpty() }) }
   var partyAddressSnapshot by remember { mutableStateOf(inv.partyAddressSnapshot.ifBlank { detail.customer?.address.orEmpty() }) }
@@ -565,333 +574,392 @@ fun EditSalesInvoiceDialog(
     }
   }
 
-  AlertDialog(
-    onDismissRequest = onDismiss,
-    properties = DialogProperties(usePlatformDefaultWidth = false),
-    modifier = Modifier
-      .fillMaxWidth(0.95f)
-      .widthIn(max = 560.dp)
-      .testTag("edit_sales_dialog"),
-    title = { Text("Edit Sales Invoice #${inv.invoiceNumber}", fontWeight = FontWeight.Bold, color = FigmaInk) },
-    text = {
-      Column(
-        modifier = Modifier
-          .fillMaxWidth()
-          .verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-      ) {
-        Text(text = "Customer Account (Mode B Transfer or Keep):", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = FigmaInk)
-        customers.forEach { cust ->
-          Row(
-            modifier = Modifier
-              .fillMaxWidth()
-              .clickable {
-                selectedCustomerId = cust.id
-                partyNameSnapshot = cust.shopName
-                partyPhoneSnapshot = cust.phoneNumber
-                partyAddressSnapshot = cust.address
-                onClearExternalError()
-              }
-              .background(if (selectedCustomerId == cust.id) FigmaSoftTeal else FigmaWhite, RoundedCornerShape(6.dp))
-              .padding(6.dp)
-          ) {
-            Text(
-              text = cust.shopName,
-              fontWeight = if (selectedCustomerId == cust.id) FontWeight.Bold else FontWeight.Normal,
-              fontSize = 12.sp,
-              color = FigmaInk
-            )
-          }
+  val currentCustomer = customers.find { it.id == selectedCustomerId }
+
+  FullScreenFormModal(
+    title = "Edit Sales Invoice #${inv.invoiceNumber}",
+    subtitle = currentCustomer?.shopName ?: partyNameSnapshot,
+    primaryButtonText = if (isSubmitting) "Updating..." else "Save Changes",
+    primaryEnabled = !isSubmitting,
+    primaryTestTag = "confirm_edit_sales_btn",
+    modalTestTag = "edit_sales_dialog",
+    onDismiss = onDismiss,
+    onPrimaryClick = {
+      if (editReason.isBlank()) {
+        localError = "Mandatory edit reason is required."
+        return@FullScreenFormModal
+      }
+      val reqLines = mutableListOf<InvoiceLifecycleRepository.EditSalesLineRequest>()
+      for (l in editLines) {
+        val pcs = computeLinePieces(l)
+        val rate = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(l.pricePerPieceText, allowNegative = false, allowEmptyAsZero = false)
+        val disc = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(l.itemDiscountText, allowNegative = false, allowEmptyAsZero = true) ?: 0L
+        if (pcs <= 0 || rate == null || rate < 0L) {
+          localError = "Each line item must have positive quantity and valid rate."
+          return@FullScreenFormModal
         }
-
-        Text(text = "Party Billing Snapshot (Mode A Invoice Print Details):", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = FigmaNavy)
-        OutlinedTextField(value = partyNameSnapshot, onValueChange = { partyNameSnapshot = it }, label = { Text("Billed Party Name") }, modifier = Modifier.fillMaxWidth())
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-          OutlinedTextField(value = partyPhoneSnapshot, onValueChange = { partyPhoneSnapshot = it }, label = { Text("Phone") }, modifier = Modifier.weight(1f))
-          OutlinedTextField(value = partyAddressSnapshot, onValueChange = { partyAddressSnapshot = it }, label = { Text("Address") }, modifier = Modifier.weight(1f))
+        reqLines.add(
+          InvoiceLifecycleRepository.EditSalesLineRequest(
+            productId = l.productId,
+            productNameSnapshot = l.productName,
+            quantityPieces = pcs,
+            unitPricePaise = rate,
+            unitType = l.unitType,
+            unitQuantity = l.unitQuantityText.trim().toIntOrNull() ?: pcs,
+            unitRatePaise = rate,
+            itemDiscountPaise = disc
+          )
+        )
+      }
+      val advRetention = if (excessPaidPaise > 0L) {
+        val parsed = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(advanceRetentionText, allowNegative = false, allowEmptyAsZero = true)
+        if (parsed == null || parsed > excessPaidPaise) {
+          localError = "Advance retention must be between ₹0.00 and ${SubledgerCalculationEngine.formatPaise(excessPaidPaise)}."
+          return@FullScreenFormModal
         }
+        parsed
+      } else null
 
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-          IceTrackDatePickerField("Invoice Date", invoiceDate, { invoiceDate = it }, Modifier.weight(1f))
-          IceTrackDatePickerField("Due Date", dueDate, { dueDate = it }, Modifier.weight(1f))
-        }
+      val req = InvoiceLifecycleRepository.EditSalesInvoiceRequest(
+        invoiceId = inv.id,
+        expectedRevisionVersion = inv.revisionVersion,
+        customerId = selectedCustomerId,
+        partyNameSnapshot = partyNameSnapshot,
+        partyPhoneSnapshot = partyPhoneSnapshot,
+        partyAddressSnapshot = partyAddressSnapshot,
+        invoiceDate = invoiceDate,
+        dueDate = dueDate,
+        discountType = discountType,
+        discountValueRaw = discRaw,
+        additionalChargesPaise = chargesPaise,
+        paymentMethod = paymentMethod,
+        notes = notes,
+        lines = reqLines,
+        requestedAdvanceRetentionPaise = advRetention,
+        refundPaymentMethod = refundPaymentMethod,
+        reason = editReason
+      )
+      localError = null
+      onSubmit(req) { localError = it }
+    }
+  ) {
+    FormSectionCard(title = "Customer Account & Billing Snapshot") {
+      EntitySearchSelectorField(
+        label = "Customer Account (Mode B Transfer or Keep)",
+        selectedTitle = currentCustomer?.shopName ?: "Customer #$selectedCustomerId",
+        selectedSubtitle = currentCustomer?.phoneNumber,
+        buttonTestTag = "edit_sales_customer_selector",
+        onClick = { showCustomerPicker = true }
+      )
+      OutlinedTextField(
+        value = partyNameSnapshot,
+        onValueChange = { partyNameSnapshot = it },
+        label = { Text("Billed Party Name") },
+        singleLine = true,
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier.fillMaxWidth()
+      )
+      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedTextField(
+          value = partyPhoneSnapshot,
+          onValueChange = { partyPhoneSnapshot = it },
+          label = { Text("Phone") },
+          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+          singleLine = true,
+          shape = RoundedCornerShape(10.dp),
+          modifier = Modifier.weight(1f)
+        )
+        OutlinedTextField(
+          value = partyAddressSnapshot,
+          onValueChange = { partyAddressSnapshot = it },
+          label = { Text("Address") },
+          singleLine = true,
+          shape = RoundedCornerShape(10.dp),
+          modifier = Modifier.weight(1f)
+        )
+      }
+      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        IceTrackDatePickerField("Invoice Date", invoiceDate, { invoiceDate = it }, Modifier.weight(1f))
+        IceTrackDatePickerField("Due Date", dueDate, { dueDate = it }, Modifier.weight(1f))
+      }
+    }
 
-        HorizontalDivider(color = FigmaLine)
-        Text(text = "Line Items (${editLines.size}):", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = FigmaInk)
-
-        editLines.forEachIndexed { idx, line ->
-          val pcs = computeLinePieces(line)
-          val rate = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(line.pricePerPieceText, allowNegative = false, allowEmptyAsZero = true) ?: 0L
-          val disc = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(line.itemDiscountText, allowNegative = false, allowEmptyAsZero = true) ?: 0L
-          val netLine = (pcs.toLong() * rate - disc).coerceAtLeast(0L)
-          Surface(
-            shape = RoundedCornerShape(8.dp),
-            color = FigmaWhite,
-            modifier = Modifier
-              .fillMaxWidth()
-              .border(1.dp, FigmaLine, RoundedCornerShape(8.dp))
-          ) {
-            Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-              Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Text(text = "${line.productName} ($pcs pcs = ${SubledgerCalculationEngine.formatPaise(netLine)})", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = FigmaInk, modifier = Modifier.weight(1f))
-                if (editLines.size > 1) {
-                  IconButton(onClick = { editLines.removeAt(idx) }, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Default.Delete, contentDescription = "Remove line", tint = FigmaRed, modifier = Modifier.size(16.dp))
-                  }
+    FormSectionCard(
+      title = "Line Items",
+      badgeText = "${editLines.size} items"
+    ) {
+      editLines.forEachIndexed { idx, line ->
+        val pcs = computeLinePieces(line)
+        val rate = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(line.pricePerPieceText, allowNegative = false, allowEmptyAsZero = true) ?: 0L
+        val disc = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(line.itemDiscountText, allowNegative = false, allowEmptyAsZero = true) ?: 0L
+        val netLine = (pcs.toLong() * rate - disc).coerceAtLeast(0L)
+        Surface(
+          shape = RoundedCornerShape(10.dp),
+          color = FigmaWhite,
+          modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, FigmaLine, RoundedCornerShape(10.dp))
+        ) {
+          Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+              Text(
+                text = "${line.productName} ($pcs pcs = ${SubledgerCalculationEngine.formatPaise(netLine)})",
+                fontWeight = FontWeight.Bold,
+                fontSize = 12.sp,
+                color = FigmaInk,
+                modifier = Modifier.weight(1f)
+              )
+              if (editLines.size > 1) {
+                IconButton(
+                  onClick = { editLines.removeAt(idx) },
+                  modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                ) {
+                  Icon(Icons.Default.Delete, contentDescription = "Remove line", tint = FigmaRed, modifier = Modifier.size(18.dp))
                 }
               }
-              FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                UnitType.values().forEach { ut ->
-                  FilterChip(
-                    selected = line.unitType == ut,
-                    onClick = { editLines[idx] = line.copy(unitType = ut) },
-                    label = { Text(ut.displayName, fontSize = 11.sp) }
-                  )
-                }
-              }
-              Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                OutlinedTextField(
-                  value = line.unitQuantityText,
-                  onValueChange = { editLines[idx] = line.copy(unitQuantityText = it) },
-                  label = { Text("Qty (${line.unitType.shortName})") },
-                  keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                  modifier = Modifier.weight(1f)
-                )
-                OutlinedTextField(
-                  value = line.pricePerPieceText,
-                  onValueChange = { editLines[idx] = line.copy(pricePerPieceText = it) },
-                  label = { Text("Rate ₹/pc") },
-                  keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                  modifier = Modifier.weight(1f)
-                )
-                OutlinedTextField(
-                  value = line.itemDiscountText,
-                  onValueChange = { editLines[idx] = line.copy(itemDiscountText = it) },
-                  label = { Text("Line Disc ₹") },
-                  keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                  modifier = Modifier.weight(1f)
+            }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+              UnitType.values().forEach { ut ->
+                FilterChip(
+                  selected = line.unitType == ut,
+                  onClick = { editLines[idx] = line.copy(unitType = ut) },
+                  label = { Text(ut.displayName, fontSize = 12.sp) },
+                  colors = FilterChipDefaults.filterChipColors(selectedContainerColor = FigmaSoftTeal, selectedLabelColor = FigmaTeal),
+                  modifier = Modifier.defaultMinSize(minHeight = 48.dp)
                 )
               }
             }
-          }
-        }
-
-        if (products.isNotEmpty()) {
-          Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-            val picked = products.find { it.id == addProductId } ?: products.first()
-            OutlinedButton(
-              onClick = {
-                val curIdx = products.indexOfFirst { it.id == picked.id }
-                addProductId = products[(curIdx + 1) % products.size].id
-              },
-              modifier = Modifier.weight(1f)
-            ) {
-              Text(picked.name, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 11.sp)
-            }
-            Button(
-              onClick = {
-                scope.launch {
-                  val unit = onGetProductUnit(picked.id)
-                  unitCache[picked.id] = unit
-                  editLines.add(
-                    EditSalesLineState(
-                      productId = picked.id,
-                      productName = picked.name,
-                      unitType = UnitType.PIECE,
-                      unitQuantityText = "1",
-                      pricePerPieceText = SubledgerCalculationEngine.formatPaiseForInput(picked.defaultSellingPricePaise),
-                      itemDiscountText = "0",
-                      productUnit = unit
-                    )
-                  )
-                }
-              },
-              colors = ButtonDefaults.buttonColors(containerColor = FigmaNavy, contentColor = FigmaWhite)
-            ) {
-              Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-              Text("Add", fontSize = 11.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+              OutlinedTextField(
+                value = line.unitQuantityText,
+                onValueChange = { editLines[idx] = line.copy(unitQuantityText = it) },
+                label = { Text("Qty (${line.unitType.shortName})") },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                singleLine = true,
+                modifier = Modifier.weight(1f)
+              )
+              OutlinedTextField(
+                value = line.pricePerPieceText,
+                onValueChange = { editLines[idx] = line.copy(pricePerPieceText = it) },
+                label = { Text("Rate ₹/pc") },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                singleLine = true,
+                modifier = Modifier.weight(1f)
+              )
+              OutlinedTextField(
+                value = line.itemDiscountText,
+                onValueChange = { editLines[idx] = line.copy(itemDiscountText = it) },
+                label = { Text("Disc ₹") },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                singleLine = true,
+                modifier = Modifier.weight(1f)
+              )
             }
           }
         }
+      }
 
-        HorizontalDivider(color = FigmaLine)
-        Text(text = "Invoice Discount & Additional Charges", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = FigmaInk)
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-          DiscountType.values().forEach { dt ->
-            FilterChip(
-              selected = discountType == dt,
-              onClick = { discountType = dt },
-              label = { Text(dt.displayName, fontSize = 11.sp) }
-            )
-          }
+      if (products.isNotEmpty()) {
+        val picked = products.find { it.id == addProductId } ?: products.first()
+        EntitySearchSelectorField(
+          label = "Product to Add",
+          selectedTitle = picked.name,
+          selectedSubtitle = "Default Selling Rate: ${SubledgerCalculationEngine.formatPaise(picked.defaultSellingPricePaise)}/pc",
+          buttonTestTag = "edit_sales_add_product_selector",
+          onClick = { showAddProductPicker = true }
+        )
+        Button(
+          onClick = {
+            scope.launch {
+              val unit = onGetProductUnit(picked.id)
+              unitCache[picked.id] = unit
+              editLines.add(
+                EditSalesLineState(
+                  productId = picked.id,
+                  productName = picked.name,
+                  unitType = UnitType.PIECE,
+                  unitQuantityText = "1",
+                  pricePerPieceText = SubledgerCalculationEngine.formatPaiseForInput(picked.defaultSellingPricePaise),
+                  itemDiscountText = "0",
+                  productUnit = unit
+                )
+              )
+            }
+          },
+          colors = ButtonDefaults.buttonColors(containerColor = FigmaNavy, contentColor = FigmaWhite),
+          shape = RoundedCornerShape(10.dp),
+          modifier = Modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = 48.dp)
+        ) {
+          Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+          Spacer(modifier = Modifier.width(6.dp))
+          Text("Add ${picked.name}", fontSize = 12.sp)
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-          if (discountType != DiscountType.NONE) {
-            OutlinedTextField(
-              value = discountValueText,
-              onValueChange = { discountValueText = it },
-              label = { Text(if (discountType == DiscountType.FLAT) "Discount (₹)" else "Discount (%)") },
-              keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-              modifier = Modifier.weight(1f)
-            )
-          }
+      }
+    }
+
+    FormSectionCard(title = "Invoice Discount, Charges & Summary") {
+      FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        DiscountType.values().forEach { dt ->
+          FilterChip(
+            selected = discountType == dt,
+            onClick = { discountType = dt },
+            label = { Text(dt.displayName, fontSize = 12.sp) },
+            colors = FilterChipDefaults.filterChipColors(selectedContainerColor = FigmaSoftTeal, selectedLabelColor = FigmaTeal),
+            modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+          )
+        }
+      }
+      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (discountType != DiscountType.NONE) {
           OutlinedTextField(
-            value = additionalChargesText,
-            onValueChange = { additionalChargesText = it },
-            label = { Text("Extra Charges (₹)") },
+            value = discountValueText,
+            onValueChange = { discountValueText = it },
+            label = { Text(if (discountType == DiscountType.FLAT) "Discount (₹)" else "Discount (%)") },
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+            singleLine = true,
             modifier = Modifier.weight(1f)
           )
         }
+        OutlinedTextField(
+          value = additionalChargesText,
+          onValueChange = { additionalChargesText = it },
+          label = { Text("Extra Charges (₹)") },
+          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+          singleLine = true,
+          modifier = Modifier.weight(1f)
+        )
+      }
 
-        Surface(shape = RoundedCornerShape(8.dp), color = FigmaSoftTeal, modifier = Modifier.fillMaxWidth()) {
-          Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            DetailAmountRow("Updated Subtotal", computedTotals.subtotalPaise)
-            DetailAmountRow("Updated Discount", -computedTotals.discountAmountPaise, valueColor = FigmaAmber)
-            DetailAmountRow("Extra Charges", computedTotals.additionalChargesPaise)
-            DetailAmountRow("Updated Grand Total", computedTotals.totalAmountPaise, bold = true)
-            DetailAmountRow("Already Paid", inv.paidAmountPaise, valueColor = FigmaTeal)
-          }
+      Surface(shape = RoundedCornerShape(10.dp), color = FigmaSoftTeal, modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+          DetailAmountRow("Updated Subtotal", computedTotals.subtotalPaise)
+          DetailAmountRow("Updated Discount", -computedTotals.discountAmountPaise, valueColor = FigmaAmber)
+          DetailAmountRow("Extra Charges", computedTotals.additionalChargesPaise)
+          DetailAmountRow("Updated Grand Total", computedTotals.totalAmountPaise, bold = true)
+          DetailAmountRow("Already Paid", inv.paidAmountPaise, valueColor = FigmaTeal)
         }
+      }
 
-        if (excessPaidPaise > 0L) {
-          val advReq = (SubledgerCalculationEngine.parseRupeesToPaiseOrNull(advanceRetentionText, allowNegative = false, allowEmptyAsZero = true) ?: 0L).coerceAtMost(excessPaidPaise)
-          val refundLiability = (excessPaidPaise - advReq).coerceAtLeast(0L)
-          Surface(
-            shape = RoundedCornerShape(8.dp),
-            color = FigmaAmber.copy(alpha = 0.1f),
-            modifier = Modifier
-              .fillMaxWidth()
-              .border(1.dp, FigmaAmber, RoundedCornerShape(8.dp))
-          ) {
-            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-              Text(
-                text = "Overpayment Split (${SubledgerCalculationEngine.formatPaise(excessPaidPaise)} excess)",
-                fontWeight = FontWeight.Bold,
-                fontSize = 12.sp,
-                color = FigmaInk
-              )
-              OutlinedTextField(
-                value = advanceRetentionText,
-                onValueChange = { advanceRetentionText = it },
-                label = { Text("Retain as Customer Advance (₹)") },
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                modifier = Modifier
-                  .fillMaxWidth()
-                  .testTag("sales_excess_advance_input")
-              )
-              Text(
-                text = "Recorded Refund Payout Liability: ${SubledgerCalculationEngine.formatPaise(refundLiability)}",
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = FigmaRed
-              )
-              if (refundLiability > 0L) {
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                  PaymentMethod.values().forEach { pm ->
-                    FilterChip(
-                      selected = refundPaymentMethod == pm,
-                      onClick = { refundPaymentMethod = pm },
-                      label = { Text(pm.displayName, fontSize = 10.sp) }
-                    )
-                  }
+      if (excessPaidPaise > 0L) {
+        val advReq = (SubledgerCalculationEngine.parseRupeesToPaiseOrNull(advanceRetentionText, allowNegative = false, allowEmptyAsZero = true) ?: 0L).coerceAtMost(excessPaidPaise)
+        val refundLiability = (excessPaidPaise - advReq).coerceAtLeast(0L)
+        Surface(
+          shape = RoundedCornerShape(10.dp),
+          color = FigmaAmber.copy(alpha = 0.1f),
+          modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, FigmaAmber, RoundedCornerShape(10.dp))
+        ) {
+          Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+              text = "Overpayment Split (${SubledgerCalculationEngine.formatPaise(excessPaidPaise)} excess)",
+              fontWeight = FontWeight.Bold,
+              fontSize = 12.sp,
+              color = FigmaInk
+            )
+            OutlinedTextField(
+              value = advanceRetentionText,
+              onValueChange = { advanceRetentionText = it },
+              label = { Text("Retain as Customer Advance (₹)") },
+              keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+              singleLine = true,
+              modifier = Modifier
+                .fillMaxWidth()
+                .testTag("sales_excess_advance_input")
+            )
+            Text(
+              text = "Recorded Refund Payout Liability: ${SubledgerCalculationEngine.formatPaise(refundLiability)}",
+              fontSize = 12.sp,
+              fontWeight = FontWeight.SemiBold,
+              color = FigmaRed
+            )
+            if (refundLiability > 0L) {
+              FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                PaymentMethod.values().forEach { pm ->
+                  FilterChip(
+                    selected = refundPaymentMethod == pm,
+                    onClick = { refundPaymentMethod = pm },
+                    label = { Text(pm.displayName, fontSize = 12.sp) },
+                    modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                  )
                 }
               }
             }
           }
         }
-
-        OutlinedTextField(
-          value = notes,
-          onValueChange = { notes = it },
-          label = { Text("Invoice Notes") },
-          modifier = Modifier.fillMaxWidth()
-        )
-        OutlinedTextField(
-          value = editReason,
-          onValueChange = {
-            editReason = it
-            localError = null
-          },
-          label = { Text("Mandatory Edit Reason *") },
-          modifier = Modifier
-            .fillMaxWidth()
-            .testTag("sales_edit_reason_input")
-        )
-        InvoiceErrorBanner(localError ?: externalError, "sales_edit_error")
       }
-    },
-    confirmButton = {
-      Button(
-        onClick = {
-          if (editReason.isBlank()) {
-            localError = "Mandatory edit reason is required."
-            return@Button
-          }
-          val reqLines = mutableListOf<InvoiceLifecycleRepository.EditSalesLineRequest>()
-          for (l in editLines) {
-            val pcs = computeLinePieces(l)
-            val rate = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(l.pricePerPieceText, allowNegative = false, allowEmptyAsZero = false)
-            val disc = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(l.itemDiscountText, allowNegative = false, allowEmptyAsZero = true) ?: 0L
-            if (pcs <= 0 || rate == null || rate < 0L) {
-              localError = "Each line item must have positive quantity and valid rate."
-              return@Button
-            }
-            reqLines.add(
-              InvoiceLifecycleRepository.EditSalesLineRequest(
-                productId = l.productId,
-                productNameSnapshot = l.productName,
-                quantityPieces = pcs,
-                unitPricePaise = rate,
-                unitType = l.unitType,
-                unitQuantity = l.unitQuantityText.trim().toIntOrNull() ?: pcs,
-                unitRatePaise = rate,
-                itemDiscountPaise = disc
-              )
-            )
-          }
-          val advRetention = if (excessPaidPaise > 0L) {
-            val parsed = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(advanceRetentionText, allowNegative = false, allowEmptyAsZero = true)
-            if (parsed == null || parsed > excessPaidPaise) {
-              localError = "Advance retention must be between ₹0.00 and ${SubledgerCalculationEngine.formatPaise(excessPaidPaise)}."
-              return@Button
-            }
-            parsed
-          } else null
-
-          val req = InvoiceLifecycleRepository.EditSalesInvoiceRequest(
-            invoiceId = inv.id,
-            expectedRevisionVersion = inv.revisionVersion,
-            customerId = selectedCustomerId,
-            partyNameSnapshot = partyNameSnapshot,
-            partyPhoneSnapshot = partyPhoneSnapshot,
-            partyAddressSnapshot = partyAddressSnapshot,
-            invoiceDate = invoiceDate,
-            dueDate = dueDate,
-            discountType = discountType,
-            discountValueRaw = discRaw,
-            additionalChargesPaise = chargesPaise,
-            paymentMethod = paymentMethod,
-            notes = notes,
-            lines = reqLines,
-            requestedAdvanceRetentionPaise = advRetention,
-            refundPaymentMethod = refundPaymentMethod,
-            reason = editReason
-          )
-          localError = null
-          onSubmit(req) { localError = it }
-        },
-        enabled = !isSubmitting,
-        colors = ButtonDefaults.buttonColors(containerColor = FigmaTeal, contentColor = FigmaWhite),
-        modifier = Modifier.testTag("confirm_edit_sales_btn")
-      ) {
-        Text(if (isSubmitting) "Updating..." else "Save Changes")
-      }
-    },
-    dismissButton = {
-      TextButton(onClick = onDismiss) { Text("Cancel", color = FigmaMuted) }
     }
-  )
+
+    FormSectionCard(title = "Audit Reason & Notes") {
+      OutlinedTextField(
+        value = notes,
+        onValueChange = { notes = it },
+        label = { Text("Invoice Notes") },
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier.fillMaxWidth()
+      )
+      OutlinedTextField(
+        value = editReason,
+        onValueChange = {
+          editReason = it
+          localError = null
+        },
+        label = { Text("Mandatory Edit Reason *") },
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier
+          .fillMaxWidth()
+          .testTag("sales_edit_reason_input")
+      )
+    }
+
+    FormErrorBanner(errorMessage = localError ?: externalError, testTagValue = "sales_edit_error")
+  }
+
+  if (showCustomerPicker) {
+    EntitySearchSelectorDialog(
+      title = "Select Customer Account",
+      options = customers.map { cust ->
+        SearchPickerOption(item = cust, id = cust.id, title = cust.shopName, subtitle = cust.phoneNumber)
+      },
+      selectedId = selectedCustomerId,
+      searchTag = "edit_sales_customer_search",
+      itemTagPrefix = "edit_sales_customer_option",
+      onDismiss = { showCustomerPicker = false },
+      onSelect = { cust ->
+        selectedCustomerId = cust.id
+        partyNameSnapshot = cust.shopName
+        partyPhoneSnapshot = cust.phoneNumber
+        partyAddressSnapshot = cust.address
+        onClearExternalError()
+        showCustomerPicker = false
+      }
+    )
+  }
+
+  if (showAddProductPicker) {
+    EntitySearchSelectorDialog(
+      title = "Select Product",
+      options = products.map { prod ->
+        SearchPickerOption(
+          item = prod,
+          id = prod.id,
+          title = prod.name,
+          subtitle = prod.category,
+          badge = "${SubledgerCalculationEngine.formatPaise(prod.defaultSellingPricePaise)}/pc"
+        )
+      },
+      selectedId = addProductId,
+      searchTag = "edit_sales_product_search",
+      itemTagPrefix = "edit_sales_product_option",
+      onDismiss = { showAddProductPicker = false },
+      onSelect = { prod ->
+        addProductId = prod.id
+        showAddProductPicker = false
+      }
+    )
+  }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -910,125 +978,127 @@ fun SalesReturnDialog(
   var notes by remember { mutableStateOf("") }
   var error by remember { mutableStateOf<String?>(null) }
 
-  AlertDialog(
-    onDismissRequest = onDismiss,
-    properties = DialogProperties(usePlatformDefaultWidth = false),
-    modifier = Modifier
-      .fillMaxWidth(0.94f)
-      .widthIn(max = 540.dp)
-      .testTag("sales_return_dialog"),
-    title = { Text("Sales Return • #${detail.invoice.invoiceNumber}", fontWeight = FontWeight.Bold, color = FigmaInk) },
-    text = {
-      Column(
-        modifier = Modifier
-          .fillMaxWidth()
-          .verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-      ) {
-        detail.items.forEach { item ->
-          val prevRet = detail.returnedQtyByProductId[item.productId] ?: 0
-          val remaining = (item.quantityPieces - prevRet).coerceAtLeast(0)
-          val cond = condByItemId[item.id] ?: ReturnCondition.RESELLABLE
-          Surface(
-            shape = RoundedCornerShape(8.dp),
-            color = FigmaWhite,
-            modifier = Modifier
-              .fillMaxWidth()
-              .border(1.dp, FigmaLine, RoundedCornerShape(8.dp))
-          ) {
-            Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-              Text(
-                text = "${item.productNameSnapshot.ifBlank { "Product #${item.productId}" }} (Max returnable: $remaining pcs)",
-                fontWeight = FontWeight.SemiBold,
-                fontSize = 12.sp,
-                color = FigmaInk
-              )
-              OutlinedTextField(
-                value = qtyByItemId[item.id] ?: "",
-                onValueChange = { qtyByItemId[item.id] = it },
-                label = { Text("Return Pieces (0 to $remaining)") },
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                modifier = Modifier.fillMaxWidth()
-              )
-              FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                ReturnCondition.values().forEach { rc ->
-                  FilterChip(
-                    selected = cond == rc,
-                    onClick = { condByItemId[item.id] = rc },
-                    label = { Text(rc.displayName, fontSize = 10.sp) }
-                  )
-                }
+  FullScreenFormModal(
+    title = "Sales Return • #${detail.invoice.invoiceNumber}",
+    subtitle = detail.customer?.shopName ?: detail.invoice.partyNameSnapshot,
+    primaryButtonText = if (isSubmitting) "Processing..." else "Confirm Return",
+    primaryEnabled = !isSubmitting,
+    primaryTestTag = "confirm_sales_return_btn",
+    modalTestTag = "sales_return_dialog",
+    onDismiss = onDismiss,
+    onPrimaryClick = {
+      if (reason.isBlank()) {
+        error = "Return reason is mandatory."
+        return@FullScreenFormModal
+      }
+      val lines = detail.items.mapNotNull { item ->
+        val q = qtyByItemId[item.id]?.trim()?.toIntOrNull() ?: 0
+        if (q > 0) {
+          ReturnRepository.RequestedSalesReturnLine(
+            salesInvoiceItemId = item.id,
+            quantityPieces = q,
+            condition = condByItemId[item.id] ?: ReturnCondition.RESELLABLE
+          )
+        } else null
+      }
+      if (lines.isEmpty()) {
+        error = "Enter a positive return quantity for at least one item."
+        return@FullScreenFormModal
+      }
+      onSubmit(lines, settlement, refundMethod, reason, notes) { error = it }
+    }
+  ) {
+    FormSectionCard(title = "Items to Return", badgeText = "${detail.items.size} items") {
+      detail.items.forEach { item ->
+        val prevRet = detail.returnedQtyByProductId[item.productId] ?: 0
+        val remaining = (item.quantityPieces - prevRet).coerceAtLeast(0)
+        val cond = condByItemId[item.id] ?: ReturnCondition.RESELLABLE
+        Surface(
+          shape = RoundedCornerShape(10.dp),
+          color = FigmaWhite,
+          modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, FigmaLine, RoundedCornerShape(10.dp))
+        ) {
+          Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+              text = "${item.productNameSnapshot.ifBlank { "Product #${item.productId}" }} (Max returnable: $remaining pcs)",
+              fontWeight = FontWeight.SemiBold,
+              fontSize = 13.sp,
+              color = FigmaInk
+            )
+            OutlinedTextField(
+              value = qtyByItemId[item.id] ?: "",
+              onValueChange = { qtyByItemId[item.id] = it; error = null },
+              label = { Text("Return Pieces (0 to $remaining)") },
+              keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+              singleLine = true,
+              modifier = Modifier.fillMaxWidth()
+            )
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+              ReturnCondition.values().forEach { rc ->
+                FilterChip(
+                  selected = cond == rc,
+                  onClick = { condByItemId[item.id] = rc },
+                  label = { Text(rc.displayName, fontSize = 12.sp) },
+                  colors = FilterChipDefaults.filterChipColors(selectedContainerColor = FigmaSoftTeal, selectedLabelColor = FigmaTeal),
+                  modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                )
               }
             }
           }
         }
+      }
+    }
 
-        Text(text = "Settlement Mode:", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = FigmaInk)
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-          listOf(ReturnSettlementType.CREDIT_NOTE, ReturnSettlementType.ADVANCE, ReturnSettlementType.CASH_REFUND).forEach { st ->
+    FormSectionCard(title = "Settlement Mode") {
+      FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        listOf(ReturnSettlementType.CREDIT_NOTE, ReturnSettlementType.ADVANCE, ReturnSettlementType.CASH_REFUND).forEach { st ->
+          FilterChip(
+            selected = settlement == st,
+            onClick = { settlement = st },
+            label = { Text(st.displayName, fontSize = 12.sp) },
+            colors = FilterChipDefaults.filterChipColors(selectedContainerColor = FigmaSoftTeal, selectedLabelColor = FigmaTeal),
+            modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+          )
+        }
+      }
+      if (settlement == ReturnSettlementType.CASH_REFUND) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+          PaymentMethod.values().forEach { pm ->
             FilterChip(
-              selected = settlement == st,
-              onClick = { settlement = st },
-              label = { Text(st.displayName, fontSize = 11.sp) }
+              selected = refundMethod == pm,
+              onClick = { refundMethod = pm },
+              label = { Text(pm.displayName, fontSize = 12.sp) },
+              colors = FilterChipDefaults.filterChipColors(selectedContainerColor = FigmaSoftTeal, selectedLabelColor = FigmaTeal),
+              modifier = Modifier.defaultMinSize(minHeight = 48.dp)
             )
           }
         }
-        if (settlement == ReturnSettlementType.CASH_REFUND) {
-          FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            PaymentMethod.values().forEach { pm ->
-              FilterChip(
-                selected = refundMethod == pm,
-                onClick = { refundMethod = pm },
-                label = { Text(pm.displayName, fontSize = 10.sp) }
-              )
-            }
-          }
-        }
+      }
+    }
 
-        OutlinedTextField(
-          value = reason,
-          onValueChange = { reason = it; error = null },
-          label = { Text("Mandatory Return Reason *") },
-          modifier = Modifier
-            .fillMaxWidth()
-            .testTag("sales_return_reason_input")
-        )
-        OutlinedTextField(value = notes, onValueChange = { notes = it }, label = { Text("Notes (Optional)") }, modifier = Modifier.fillMaxWidth())
-        InvoiceErrorBanner(error, "sales_return_error")
-      }
-    },
-    confirmButton = {
-      Button(
-        onClick = {
-          if (reason.isBlank()) {
-            error = "Return reason is mandatory."
-            return@Button
-          }
-          val lines = detail.items.mapNotNull { item ->
-            val q = qtyByItemId[item.id]?.trim()?.toIntOrNull() ?: 0
-            if (q > 0) {
-              ReturnRepository.RequestedSalesReturnLine(
-                salesInvoiceItemId = item.id,
-                quantityPieces = q,
-                condition = condByItemId[item.id] ?: ReturnCondition.RESELLABLE
-              )
-            } else null
-          }
-          if (lines.isEmpty()) {
-            error = "Enter a positive return quantity for at least one item."
-            return@Button
-          }
-          onSubmit(lines, settlement, refundMethod, reason, notes) { error = it }
-        },
-        enabled = !isSubmitting,
-        colors = ButtonDefaults.buttonColors(containerColor = FigmaTeal, contentColor = FigmaWhite),
-        modifier = Modifier.testTag("confirm_sales_return_btn")
-      ) {
-        Text(if (isSubmitting) "Processing..." else "Confirm Return")
-      }
-    },
-    dismissButton = { TextButton(onClick = onDismiss) { Text("Close", color = FigmaMuted) } }
-  )
+    FormSectionCard(title = "Return Reason & Notes") {
+      OutlinedTextField(
+        value = reason,
+        onValueChange = { reason = it; error = null },
+        label = { Text("Mandatory Return Reason *") },
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier
+          .fillMaxWidth()
+          .testTag("sales_return_reason_input")
+      )
+      OutlinedTextField(
+        value = notes,
+        onValueChange = { notes = it },
+        label = { Text("Notes (Optional)") },
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier.fillMaxWidth()
+      )
+    }
+
+    FormErrorBanner(errorMessage = error, testTagValue = "sales_return_error")
+  }
 }
 
 @Composable
@@ -1046,6 +1116,7 @@ fun CancelInvoiceDialog(
 
   AlertDialog(
     onDismissRequest = onDismiss,
+    containerColor = FigmaWhite,
     title = { Text("Cancel #$invoiceNumber?", fontWeight = FontWeight.Bold, color = FigmaRed) },
     text = {
       Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1063,12 +1134,14 @@ fun CancelInvoiceDialog(
           )
           InvoiceCancellationPaymentMode.values().forEach { opt ->
             Row(
+              verticalAlignment = Alignment.CenterVertically,
               modifier = Modifier
                 .fillMaxWidth()
+                .defaultMinSize(minHeight = 48.dp)
                 .clickable { mode = opt }
                 .background(if (mode == opt) FigmaSoftTeal else FigmaWhite, RoundedCornerShape(8.dp))
                 .border(1.dp, if (mode == opt) FigmaTeal else FigmaLine, RoundedCornerShape(8.dp))
-                .padding(10.dp)
+                .padding(horizontal = 12.dp, vertical = 10.dp)
             ) {
               Text(text = opt.displayName, fontSize = 12.sp, fontWeight = if (mode == opt) FontWeight.Bold else FontWeight.Normal, color = FigmaInk)
             }
@@ -1082,7 +1155,7 @@ fun CancelInvoiceDialog(
             .fillMaxWidth()
             .testTag("cancel_invoice_reason_input")
         )
-        InvoiceErrorBanner(error, "cancel_invoice_error")
+        FormErrorBanner(errorMessage = error, testTagValue = "cancel_invoice_error")
       }
     },
     confirmButton = {
@@ -1096,11 +1169,18 @@ fun CancelInvoiceDialog(
         },
         enabled = !isSubmitting,
         colors = ButtonDefaults.buttonColors(containerColor = FigmaRed, contentColor = FigmaWhite),
-        modifier = Modifier.testTag("confirm_cancel_invoice_btn")
+        modifier = Modifier
+          .defaultMinSize(minHeight = 48.dp)
+          .testTag("confirm_cancel_invoice_btn")
       ) {
         Text(if (isSubmitting) "Cancelling..." else "Cancel Invoice")
       }
     },
-    dismissButton = { TextButton(onClick = onDismiss) { Text("Keep Active", color = FigmaMuted) } }
+    dismissButton = {
+      TextButton(
+        onClick = onDismiss,
+        modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+      ) { Text("Keep Active", color = FigmaMuted) }
+    }
   )
 }

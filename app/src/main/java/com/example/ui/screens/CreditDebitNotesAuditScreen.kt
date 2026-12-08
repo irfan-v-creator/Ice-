@@ -79,7 +79,14 @@ import com.example.domain.model.RefundExecutionStatus
 import com.example.domain.model.RefundRecord
 import com.example.domain.model.SalesInvoice
 import com.example.domain.model.Supplier
+import androidx.compose.material3.FilterChipDefaults
 import com.example.ui.components.EmptyStateView
+import com.example.ui.components.EntitySearchSelectorDialog
+import com.example.ui.components.EntitySearchSelectorField
+import com.example.ui.components.FormErrorBanner
+import com.example.ui.components.FormSectionCard
+import com.example.ui.components.FullScreenFormModal
+import com.example.ui.components.SearchPickerOption
 import com.example.ui.theme.FigmaAmber
 import com.example.ui.theme.FigmaBackground
 import com.example.ui.theme.FigmaInk
@@ -477,7 +484,9 @@ private fun AuditTabList(
         FilterChip(
           selected = selectedFilter == opType,
           onClick = { onSelectFilter(opType) },
-          label = { Text(label, fontSize = 11.sp) }
+          label = { Text(label, fontSize = 12.sp) },
+          colors = FilterChipDefaults.filterChipColors(selectedContainerColor = FigmaSoftTeal, selectedLabelColor = FigmaTeal),
+          modifier = Modifier.defaultMinSize(minHeight = 48.dp)
         )
       }
     }
@@ -513,13 +522,13 @@ private fun AuditTabList(
                 Surface(shape = RoundedCornerShape(4.dp), color = FigmaSoftTeal) {
                   Text(
                     text = log.operationType.displayName,
-                    fontSize = 10.sp,
+                    fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
                     color = FigmaTeal,
                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                   )
                 }
-                Text(SubledgerCalculationEngine.formatDate(log.createdAt), fontSize = 10.sp, color = FigmaMuted)
+                Text(SubledgerCalculationEngine.formatDate(log.createdAt), fontSize = 11.sp, color = FigmaMuted)
               }
               Text(
                 text = "${log.operationReference.ifBlank { "${log.entityType} #${log.entityId}" }}${partyLabel?.let { " • $it" } ?: ""}",
@@ -527,11 +536,11 @@ private fun AuditTabList(
                 fontSize = 12.sp,
                 color = FigmaInk
               )
-              Text("Reason: ${log.reason}", fontSize = 11.sp, color = FigmaInk)
+              Text("Reason: ${log.reason}", fontSize = 12.sp, color = FigmaInk)
               if (log.beforeJson.isNotBlank() || log.afterJson.isNotBlank()) {
                 Text(
                   text = "Snapshot: ${log.afterJson.ifBlank { log.beforeJson }}",
-                  fontSize = 10.sp,
+                  fontSize = 11.sp,
                   color = FigmaMuted,
                   maxLines = 2,
                   overflow = TextOverflow.Ellipsis
@@ -560,6 +569,8 @@ private fun CreateCreditDebitNoteDialog(
       else state.suppliers.firstOrNull()?.id ?: 0L
     )
   }
+  var showPartyPicker by remember { mutableStateOf(false) }
+  var showInvoicePicker by remember { mutableStateOf(false) }
   var linkedInvoiceId by remember(partyType, selectedPartyId) { mutableStateOf<Long?>(null) }
   var amountText by remember { mutableStateOf("") }
   var applyToDues by remember { mutableStateOf(true) }
@@ -567,118 +578,195 @@ private fun CreateCreditDebitNoteDialog(
   var notes by remember { mutableStateOf("") }
   var error by remember { mutableStateOf<String?>(null) }
 
-  AlertDialog(
-    onDismissRequest = onDismiss,
-    properties = DialogProperties(usePlatformDefaultWidth = false),
-    modifier = Modifier
-      .fillMaxWidth(0.94f)
-      .widthIn(max = 520.dp)
-      .testTag("create_note_dialog"),
-    title = { Text("Issue Credit / Debit Note", fontWeight = FontWeight.Bold, color = FigmaInk) },
-    text = {
-      Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-          FilterChip(selected = partyType == PartyType.CUSTOMER, onClick = { partyType = PartyType.CUSTOMER }, label = { Text("Customer") })
-          FilterChip(selected = partyType == PartyType.SUPPLIER, onClick = { partyType = PartyType.SUPPLIER }, label = { Text("Supplier") })
-          FilterChip(selected = noteType == CreditDebitNoteType.CREDIT_NOTE, onClick = { noteType = CreditDebitNoteType.CREDIT_NOTE }, label = { Text("Credit Note") })
-          FilterChip(selected = noteType == CreditDebitNoteType.DEBIT_NOTE, onClick = { noteType = CreditDebitNoteType.DEBIT_NOTE }, label = { Text("Debit Note") })
-        }
-        Text("Select ${if (partyType == PartyType.CUSTOMER) "Shop" else "Supplier"}:", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = FigmaInk)
-        if (partyType == PartyType.CUSTOMER) {
-          state.customers.forEach { c ->
-            Text(
-              text = c.shopName,
-              fontSize = 12.sp,
-              fontWeight = if (selectedPartyId == c.id) FontWeight.Bold else FontWeight.Normal,
-              modifier = Modifier
-                .fillMaxWidth()
-                .background(if (selectedPartyId == c.id) FigmaSoftTeal else FigmaWhite, RoundedCornerShape(6.dp))
-                .clickable { selectedPartyId = c.id }
-                .padding(8.dp)
-            )
-          }
-        } else {
-          state.suppliers.forEach { s ->
-            Text(
-              text = s.name,
-              fontSize = 12.sp,
-              fontWeight = if (selectedPartyId == s.id) FontWeight.Bold else FontWeight.Normal,
-              modifier = Modifier
-                .fillMaxWidth()
-                .background(if (selectedPartyId == s.id) FigmaSoftTeal else FigmaWhite, RoundedCornerShape(6.dp))
-                .clickable { selectedPartyId = s.id }
-                .padding(8.dp)
-            )
-          }
-        }
+  val partyOptions = remember(partyType, state.customers, state.suppliers) {
+    if (partyType == PartyType.CUSTOMER) {
+      state.customers.map { SearchPickerOption(item = it.id, id = it.id, title = it.shopName, subtitle = it.phoneNumber) }
+    } else {
+      state.suppliers.map { SearchPickerOption(item = it.id, id = it.id, title = it.name, subtitle = it.phoneNumber) }
+    }
+  }
+  val selectedPartyLabel = partyOptions.find { it.id == selectedPartyId }?.title
+    ?: if (partyType == PartyType.CUSTOMER) "Select Retail Shop" else "Select Supplier"
 
-        val matchingInvoices = if (partyType == PartyType.CUSTOMER) {
-          state.salesInvoices.filter { it.customerId == selectedPartyId }.map { it.id to "#${it.invoiceNumber} (${SubledgerCalculationEngine.formatPaise(it.totalAmountPaise)})" }
-        } else {
-          state.purchaseInvoices.filter { it.supplierId == selectedPartyId }.map { it.id to "#${it.invoiceNumber} (${SubledgerCalculationEngine.formatPaise(it.totalAmountPaise)})" }
-        }
-        if (matchingInvoices.isNotEmpty()) {
-          Text("Link Invoice (Optional):", fontSize = 11.sp, color = FigmaMuted)
-          LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            item {
-              FilterChip(selected = linkedInvoiceId == null, onClick = { linkedInvoiceId = null }, label = { Text("None", fontSize = 10.sp) })
-            }
-            items(matchingInvoices) { (id, label) ->
-              FilterChip(selected = linkedInvoiceId == id, onClick = { linkedInvoiceId = id }, label = { Text(label, fontSize = 10.sp) })
-            }
-          }
-        }
-
-        OutlinedTextField(
-          value = amountText,
-          onValueChange = { amountText = it; error = null },
-          label = { Text("Amount (₹) *") },
-          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-          modifier = Modifier
-            .fillMaxWidth()
-            .testTag("note_amount_input")
+  val matchingInvoices = remember(partyType, selectedPartyId, state.salesInvoices, state.purchaseInvoices) {
+    if (partyType == PartyType.CUSTOMER) {
+      state.salesInvoices.filter { it.customerId == selectedPartyId }.map {
+        SearchPickerOption<Long?>(
+          item = it.id,
+          id = it.id,
+          title = "#${it.invoiceNumber}",
+          subtitle = SubledgerCalculationEngine.formatDate(it.invoiceDate),
+          badge = SubledgerCalculationEngine.formatPaise(it.totalAmountPaise)
         )
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { applyToDues = !applyToDues }) {
-          Checkbox(checked = applyToDues, onCheckedChange = { applyToDues = it })
-          Text("Auto-apply against open invoice dues if reducing balance", fontSize = 12.sp, color = FigmaInk)
-        }
-        OutlinedTextField(
-          value = reason,
-          onValueChange = { reason = it; error = null },
-          label = { Text("Mandatory Reason *") },
-          modifier = Modifier
-            .fillMaxWidth()
-            .testTag("note_reason_input")
-        )
-        OutlinedTextField(value = notes, onValueChange = { notes = it }, label = { Text("Notes (Optional)") }, modifier = Modifier.fillMaxWidth())
-        InvoiceErrorBanner(error, "create_note_error")
       }
-    },
-    confirmButton = {
-      Button(
-        onClick = {
-          val paise = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(amountText)
-          if (selectedPartyId == 0L || paise == null || paise <= 0L) {
-            error = "Select a valid party and positive amount."
-            return@Button
-          }
-          if (reason.isBlank()) {
-            error = "Mandatory reason is required."
-            return@Button
-          }
-          onSubmit(noteType, partyType, selectedPartyId, paise, linkedInvoiceId, reason, notes, applyToDues) { error = it }
-        },
-        enabled = !state.isSubmitting,
-        colors = ButtonDefaults.buttonColors(containerColor = FigmaTeal, contentColor = FigmaWhite),
+    } else {
+      state.purchaseInvoices.filter { it.supplierId == selectedPartyId }.map {
+        SearchPickerOption<Long?>(
+          item = it.id,
+          id = it.id,
+          title = "#${it.invoiceNumber}",
+          subtitle = SubledgerCalculationEngine.formatDate(it.invoiceDate),
+          badge = SubledgerCalculationEngine.formatPaise(it.totalAmountPaise)
+        )
+      }
+    }
+  }
+  val selectedInvoiceLabel = matchingInvoices.find { it.id == linkedInvoiceId }?.let { "${it.title} (${it.badge})" } ?: "None (Account Level)"
+
+  FullScreenFormModal(
+    title = "Issue Credit / Debit Note",
+    subtitle = "${partyType.name.lowercase().replaceFirstChar { it.uppercase() }} • ${noteType.displayName}",
+    primaryButtonText = if (state.isSubmitting) "Saving..." else "Issue Note",
+    primaryEnabled = !state.isSubmitting,
+    primaryTestTag = "submit_note_btn",
+    modalTestTag = "create_note_dialog",
+    onDismiss = onDismiss,
+    onPrimaryClick = {
+      val paise = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(amountText)
+      if (selectedPartyId == 0L || paise == null || paise <= 0L) {
+        error = "Select a valid party and positive amount."
+        return@FullScreenFormModal
+      }
+      if (reason.isBlank()) {
+        error = "Mandatory reason is required."
+        return@FullScreenFormModal
+      }
+      onSubmit(noteType, partyType, selectedPartyId, paise, linkedInvoiceId, reason, notes, applyToDues) { error = it }
+    }
+  ) {
+    FormSectionCard(title = "Note Type & Party Selection") {
+      FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        FilterChip(
+          selected = partyType == PartyType.CUSTOMER,
+          onClick = { partyType = PartyType.CUSTOMER; error = null },
+          label = { Text("Customer", fontSize = 12.sp) },
+          colors = FilterChipDefaults.filterChipColors(selectedContainerColor = FigmaSoftTeal, selectedLabelColor = FigmaTeal),
+          modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+        )
+        FilterChip(
+          selected = partyType == PartyType.SUPPLIER,
+          onClick = { partyType = PartyType.SUPPLIER; error = null },
+          label = { Text("Supplier", fontSize = 12.sp) },
+          colors = FilterChipDefaults.filterChipColors(selectedContainerColor = FigmaSoftTeal, selectedLabelColor = FigmaTeal),
+          modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+        )
+        FilterChip(
+          selected = noteType == CreditDebitNoteType.CREDIT_NOTE,
+          onClick = { noteType = CreditDebitNoteType.CREDIT_NOTE },
+          label = { Text("Credit Note", fontSize = 12.sp) },
+          colors = FilterChipDefaults.filterChipColors(selectedContainerColor = FigmaSoftTeal, selectedLabelColor = FigmaTeal),
+          modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+        )
+        FilterChip(
+          selected = noteType == CreditDebitNoteType.DEBIT_NOTE,
+          onClick = { noteType = CreditDebitNoteType.DEBIT_NOTE },
+          label = { Text("Debit Note", fontSize = 12.sp) },
+          colors = FilterChipDefaults.filterChipColors(selectedContainerColor = FigmaSoftTeal, selectedLabelColor = FigmaTeal),
+          modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+        )
+      }
+
+      EntitySearchSelectorField(
+        label = if (partyType == PartyType.CUSTOMER) "Retail Shop" else "Supplier",
+        selectedTitle = selectedPartyLabel,
+        selectedSubtitle = partyOptions.find { it.id == selectedPartyId }?.subtitle,
+        buttonTestTag = "note_party_selector",
+        onClick = { showPartyPicker = true }
+      )
+
+      if (matchingInvoices.isNotEmpty()) {
+        EntitySearchSelectorField(
+          label = "Link Invoice (Optional)",
+          selectedTitle = selectedInvoiceLabel,
+          selectedSubtitle = null,
+          buttonTestTag = "note_invoice_selector",
+          onClick = { showInvoicePicker = true }
+        )
+      }
+    }
+
+    FormSectionCard(title = "Amount & Application") {
+      OutlinedTextField(
+        value = amountText,
+        onValueChange = { amountText = it; error = null },
+        label = { Text("Amount (₹) *") },
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+        singleLine = true,
+        shape = RoundedCornerShape(10.dp),
         modifier = Modifier
+          .fillMaxWidth()
+          .testTag("note_amount_input")
+      )
+      Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+          .fillMaxWidth()
           .defaultMinSize(minHeight = 48.dp)
-          .testTag("submit_note_btn")
+          .clickable { applyToDues = !applyToDues }
       ) {
-        Text(if (state.isSubmitting) "Saving..." else "Issue Note")
+        Checkbox(checked = applyToDues, onCheckedChange = { applyToDues = it })
+        Text("Auto-apply against open invoice dues if reducing balance", fontSize = 12.sp, color = FigmaInk)
       }
-    },
-    dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel", color = FigmaMuted) } }
-  )
+    }
+
+    FormSectionCard(title = "Reason & Notes") {
+      OutlinedTextField(
+        value = reason,
+        onValueChange = { reason = it; error = null },
+        label = { Text("Mandatory Reason *") },
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier
+          .fillMaxWidth()
+          .testTag("note_reason_input")
+      )
+      OutlinedTextField(
+        value = notes,
+        onValueChange = { notes = it },
+        label = { Text("Notes (Optional)") },
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier.fillMaxWidth()
+      )
+    }
+
+    FormErrorBanner(errorMessage = error, testTagValue = "create_note_error")
+  }
+
+  if (showPartyPicker) {
+    EntitySearchSelectorDialog(
+      title = if (partyType == PartyType.CUSTOMER) "Select Retail Shop" else "Select Supplier",
+      options = partyOptions,
+      selectedId = selectedPartyId,
+      searchTag = "note_party_search",
+      itemTagPrefix = "note_party_option",
+      onDismiss = { showPartyPicker = false },
+      onSelect = { pid ->
+        selectedPartyId = pid
+        error = null
+        showPartyPicker = false
+      }
+    )
+  }
+
+  if (showInvoicePicker) {
+    val noneOpt = SearchPickerOption<Long?>(
+      item = null,
+      id = -1L,
+      title = "None (Account Level)",
+      subtitle = "Do not link to a single invoice"
+    )
+    EntitySearchSelectorDialog(
+      title = "Link Invoice (Optional)",
+      options = listOf(noneOpt) + matchingInvoices,
+      selectedId = linkedInvoiceId ?: -1L,
+      searchTag = "note_invoice_search",
+      itemTagPrefix = "note_invoice_option",
+      onDismiss = { showInvoicePicker = false },
+      onSelect = { invId ->
+        linkedInvoiceId = invId
+        showInvoicePicker = false
+      }
+    )
+  }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -701,14 +789,21 @@ private fun ReasonMethodActionDialog(
 
   AlertDialog(
     onDismissRequest = onDismiss,
+    containerColor = FigmaWhite,
     title = { Text(title, fontWeight = FontWeight.Bold, color = FigmaInk) },
     text = {
       Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(subtitle, fontSize = 12.sp, color = FigmaMuted)
         if (showMethod) {
-          FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+          FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             PaymentMethod.values().forEach { pm ->
-              FilterChip(selected = method == pm, onClick = { method = pm }, label = { Text(pm.displayName, fontSize = 10.sp) })
+              FilterChip(
+                selected = method == pm,
+                onClick = { method = pm },
+                label = { Text(pm.displayName, fontSize = 12.sp) },
+                colors = FilterChipDefaults.filterChipColors(selectedContainerColor = FigmaSoftTeal, selectedLabelColor = FigmaTeal),
+                modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+              )
             }
           }
         }
@@ -721,7 +816,7 @@ private fun ReasonMethodActionDialog(
           label = { Text("Mandatory Reason *") },
           modifier = Modifier.fillMaxWidth()
         )
-        InvoiceErrorBanner(error, "action_dialog_error")
+        FormErrorBanner(errorMessage = error, testTagValue = "action_dialog_error")
       }
     },
     confirmButton = {
@@ -738,6 +833,11 @@ private fun ReasonMethodActionDialog(
         modifier = Modifier.defaultMinSize(minHeight = 48.dp)
       ) { Text(if (isBusy) "Saving..." else confirmLabel) }
     },
-    dismissButton = { TextButton(onClick = onDismiss) { Text("Close", color = FigmaMuted) } }
+    dismissButton = {
+      TextButton(
+        onClick = onDismiss,
+        modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+      ) { Text("Close", color = FigmaMuted) }
+    }
   )
 }
