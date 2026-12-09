@@ -825,8 +825,12 @@ fun AddEditProductDialog(
                         )
                       }
                     }
+                    val costParts = listOfNotNull(
+                      sc.purchaseCostPaise?.let { "${SubledgerCalculationEngine.formatPaise(it)}/pc" },
+                      sc.purchaseCostPerBoxPaise?.let { "${SubledgerCalculationEngine.formatPaise(it)}/box" }
+                    )
                     Text(
-                      text = "Cost: ${SubledgerCalculationEngine.formatPaise(sc.purchaseCostPaise)}/pc" +
+                      text = "Cost: ${costParts.joinToString(" · ").ifBlank { "Not set" }}" +
                         if (sc.supplierProductCode.isNotBlank()) " · Code: ${sc.supplierProductCode}" else "",
                       style = MaterialTheme.typography.bodySmall,
                       color = FigmaMuted

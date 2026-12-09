@@ -105,7 +105,7 @@ class Phase1PersistenceAndCategoryTest {
       val exportedJson = BackupRestoreService.exportDatabaseFromDatabase(bizDb)
       val validation = BackupRestoreService.validateBackupJson(exportedJson)
       assertTrue(validation.isValid)
-      assertEquals(5, validation.schemaVersion)
+      assertEquals(6, validation.schemaVersion)
       assertEquals(1, validation.productCount)
 
       val restored = BackupRestoreService.restoreDatabaseFromJson(

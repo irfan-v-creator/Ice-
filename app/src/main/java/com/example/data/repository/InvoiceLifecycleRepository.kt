@@ -2,6 +2,7 @@ package com.example.data.repository
 
 import androidx.room.withTransaction
 import com.example.data.local.IceTrackDatabase
+import com.example.data.local.entity.FinancialAdjustmentEventEntity
 import com.example.data.local.entity.FinancialAuditLogEntity
 import com.example.data.local.entity.PaymentAllocationEntity
 import com.example.data.local.entity.ProductBatchEntity
@@ -10,13 +11,20 @@ import com.example.data.local.entity.RefundRecordEntity
 import com.example.data.local.entity.SalesInvoiceItemEntity
 import com.example.data.local.entity.StockMovementEntity
 import com.example.data.local.entity.SubledgerEntryEntity
+import com.example.domain.engine.CostAllocationEngine
 import com.example.domain.engine.FefoInventoryEngine
 import com.example.domain.engine.PaymentAllocationEngine
+import com.example.domain.engine.PurchaseLineAllocationInput
 import com.example.domain.engine.SubledgerCalculationEngine
 import com.example.domain.model.AuditOperationType
+import com.example.domain.model.ChargeClassificationProvenance
+import com.example.domain.model.CostProvenance
 import com.example.domain.model.DiscountType
+import com.example.domain.model.FinancialAdjustmentEventType
+import com.example.domain.model.FinancialOperationScope
 import com.example.domain.model.InvoiceCancellationPaymentMode
 import com.example.domain.model.InvoiceStatus
+import com.example.domain.model.PackSizeProvenance
 import com.example.domain.model.PartyType
 import com.example.domain.model.PaymentAllocationType
 import com.example.domain.model.PaymentMethod
@@ -31,6 +39,7 @@ import com.example.domain.model.UnitType
 import com.example.session.SessionMutationGate
 import com.example.session.guardSessionMutation
 import org.json.JSONObject
+import java.util.UUID
 
 class InvoiceLifecycleRepository(
   private val db: IceTrackDatabase,
@@ -47,11 +56,14 @@ class InvoiceLifecycleRepository(
   private val customerDao = db.customerDao()
   private val supplierDao = db.supplierDao()
   private val productDao = db.productDao()
+  private val unitDao = db.productUnitDao()
   private val salesReturnDao = db.salesReturnDao()
   private val purchaseReturnDao = db.purchaseReturnDao()
   private val noteDao = db.creditDebitNoteDao()
   private val refundDao = db.refundRecordDao()
   private val auditDao = db.financialAuditLogDao()
+  private val adjustmentEventDao = db.financialAdjustmentEventDao()
+  private val operationDao = db.financialOperationDao()
 
   data class EditSalesLineRequest(
     val productId: Long,
@@ -61,7 +73,8 @@ class InvoiceLifecycleRepository(
     val unitType: UnitType = UnitType.PIECE,
     val unitQuantity: Int = quantityPieces,
     val unitRatePaise: Long = unitPricePaise,
-    val itemDiscountPaise: Long = 0L
+    val itemDiscountPaise: Long = 0L,
+    val isLogicalUnitRateExplicit: Boolean = false
   )
 
   data class EditSalesInvoiceRequest(
@@ -83,7 +96,8 @@ class InvoiceLifecycleRepository(
     val allowCreditLimitOverride: Boolean = false,
     val requestedAdvanceRetentionPaise: Long? = null,
     val refundPaymentMethod: PaymentMethod = PaymentMethod.CASH,
-    val reason: String
+    val reason: String,
+    val idempotencyKey: String? = null
   )
 
   data class EditPurchaseLineRequest(
@@ -111,13 +125,16 @@ class InvoiceLifecycleRepository(
     val discountType: DiscountType,
     val discountValueRaw: Long,
     val additionalChargesPaise: Long,
+    val capitalizedAcquisitionChargesPaise: Long? = null,
+    val nonInventoryChargesPaise: Long = 0L,
     val paymentMethod: PaymentMethod?,
     val notes: String,
     val lines: List<EditPurchaseLineRequest>,
     val allowCreditLimitOverride: Boolean = false,
     val requestedAdvanceRetentionPaise: Long? = null,
     val refundPaymentMethod: PaymentMethod = PaymentMethod.CASH,
-    val reason: String
+    val reason: String,
+    val idempotencyKey: String? = null
   )
 
   suspend fun getSalesInvoiceDetail(invoiceId: Long): SalesInvoiceDetail? {
@@ -180,6 +197,33 @@ class InvoiceLifecycleRepository(
 
   suspend fun editSalesInvoice(req: EditSalesInvoiceRequest) = guardSessionMutation(mutationGate) {
     db.withTransaction {
+    val normalizedIdemKey = req.idempotencyKey?.trim()?.takeIf { it.isNotEmpty() }
+    val payloadHash = FinancialIdempotencyService.hashCanonicalPayload(
+      buildString {
+        append("ESALE|").append(req.invoiceId).append('|').append(req.expectedRevisionVersion)
+        append('|').append(req.customerId).append('|').append(req.invoiceDate)
+        append('|').append(req.discountType.name).append('|').append(req.discountValueRaw)
+        append('|').append(req.additionalChargesPaise).append('|').append(req.reason.trim())
+        req.lines.forEach {
+          append(';').append(it.productId).append(':').append(it.quantityPieces)
+          append(':').append(it.unitPricePaise).append(':').append(it.unitType.name)
+          append(':').append(it.unitQuantity).append(':').append(it.unitRatePaise)
+          append(':').append(it.itemDiscountPaise).append(':').append(it.isLogicalUnitRateExplicit)
+        }
+      }
+    )
+    if (normalizedIdemKey != null) {
+      when (FinancialIdempotencyService.checkExisting(
+        dao = operationDao,
+        scope = FinancialOperationScope.EDIT_SALES_INVOICE,
+        idempotencyKey = normalizedIdemKey,
+        payloadHash = payloadHash
+      )) {
+        is IdempotencyCheckResult.ReplayExisting -> return@withTransaction
+        IdempotencyCheckResult.ProceedNew -> Unit
+      }
+    }
+
     val cleanReason = req.reason.trim()
     require(cleanReason.isNotBlank()) { "Reason for editing the invoice is mandatory" }
     require(req.lines.isNotEmpty()) { "Sales invoice must keep at least one item line" }
@@ -221,15 +265,33 @@ class InvoiceLifecycleRepository(
 
     val now = System.currentTimeMillis()
     val oldItems = salesItemDao.getItemsForInvoiceSync(existing.id)
+    var oldTotalCogsPaise = 0L
 
-    // 1. Restore old dispatched quantities back into their batches before re-allocating FEFO
+    // 1. Restore old dispatched quantities & exact remainingTotalCostPaise back into their batches before re-allocating FEFO
     for (oldItem in oldItems) {
       val batch = batchDao.getById(oldItem.batchId)
+      val effectiveOldItemCogs = if (oldItem.allocatedCogsPaise > 0L ||
+        oldItem.cogsProvenance == CostProvenance.EXACT_V6 ||
+        oldItem.cogsProvenance == CostProvenance.ZERO_VALUE_FREE_STOCK
+      ) {
+        oldItem.allocatedCogsPaise
+      } else {
+        oldItem.quantityPieces.toLong() * (batch?.purchaseCostPerPiecePaise ?: 0L)
+      }
+      oldTotalCogsPaise += effectiveOldItemCogs
+      val restoreCostPaise = (effectiveOldItemCogs - oldItem.returnedSaleableCogsRestoredPaise).coerceAtLeast(0L)
       if (batch != null) {
-        if (!batch.isActive) {
-          batchDao.update(batch.copy(isActive = true, currentQuantityPieces = batch.currentQuantityPieces + oldItem.quantityPieces))
+        batchDao.update(
+          batch.copy(
+            isActive = true,
+            currentQuantityPieces = batch.currentQuantityPieces + oldItem.quantityPieces,
+            remainingTotalCostPaise = batch.remainingTotalCostPaise + restoreCostPaise
+          )
+        )
+        val moveUnitCost = if (oldItem.quantityPieces > 0 && restoreCostPaise > 0L) {
+          restoreCostPaise / oldItem.quantityPieces.toLong()
         } else {
-          batchDao.addStockIfActive(batch.id, oldItem.quantityPieces)
+          batch.purchaseCostPerPiecePaise
         }
         movementDao.insert(
           StockMovementEntity(
@@ -237,7 +299,7 @@ class InvoiceLifecycleRepository(
             batchId = oldItem.batchId,
             movementType = StockMovementType.STOCK_ADJUSTMENT,
             quantityPieces = oldItem.quantityPieces,
-            unitCostPaise = batch.purchaseCostPerPiecePaise,
+            unitCostPaise = moveUnitCost,
             referenceType = "SALES_INVOICE_EDIT_REVERSAL",
             referenceId = existing.id,
             movementDate = now,
@@ -249,10 +311,12 @@ class InvoiceLifecycleRepository(
     }
     salesItemDao.deleteForInvoice(existing.id)
 
-    // 2. Allocate FEFO for updated lines cleanly
+    // 2. Allocate FEFO for updated lines cleanly with exact cost conservation & pro-rata splits
     val remainingBatchPieces = mutableMapOf<Long, Int>()
-    val preparedItems = mutableListOf<Pair<SalesInvoiceItemEntity, Long>>()
+    val remainingBatchCosts = mutableMapOf<Long, Long>()
+    val preparedRaw = mutableListOf<Triple<SalesInvoiceItemEntity, Long, Long>>()
     var newSubtotalPaise = 0L
+    var newTotalCogsPaise = 0L
 
     for (line in req.lines) {
       require(line.quantityPieces > 0) { "Item quantity must be positive" }
@@ -261,9 +325,11 @@ class InvoiceLifecycleRepository(
       val prodName = line.productNameSnapshot.ifBlank {
         productDao.getProductSync(line.productId)?.name ?: "Product #${line.productId}"
       }
+      val unitSnapshot = unitDao.getForProductSync(line.productId)
       val availableBatches = batchDao.getActiveBatchesForProductSync(line.productId).map { entity ->
         val effQty = remainingBatchPieces.getOrPut(entity.id) { entity.currentQuantityPieces }
-        entity.toDomain().copy(currentQuantityPieces = effQty)
+        val effCost = remainingBatchCosts.getOrPut(entity.id) { entity.remainingTotalCostPaise }
+        entity.toDomain().copy(currentQuantityPieces = effQty, remainingTotalCostPaise = effCost)
       }
       val fefo = FefoInventoryEngine.allocateFefo(
         requestedPieces = line.quantityPieces,
@@ -277,32 +343,114 @@ class InvoiceLifecycleRepository(
         )
       }
 
-      var itemDiscountLeft = line.itemDiscountPaise
+      val lineGroupId = UUID.randomUUID().toString()
+      val snapPiecesPerBox: Int?
+      val snapBoxesPerCarton: Int?
+      val snapProvenance: PackSizeProvenance
+      when (line.unitType) {
+        UnitType.PIECE -> {
+          snapPiecesPerBox = null
+          snapBoxesPerCarton = null
+          snapProvenance = PackSizeProvenance.NOT_APPLICABLE_PIECE
+        }
+        UnitType.BOX -> {
+          val derived = if (line.unitQuantity > 0 && line.quantityPieces % line.unitQuantity == 0) {
+            line.quantityPieces / line.unitQuantity
+          } else null
+          val ppb = unitSnapshot?.piecesPerBox ?: derived
+          snapPiecesPerBox = ppb
+          snapBoxesPerCarton = null
+          snapProvenance = if (ppb != null && ppb > 0) PackSizeProvenance.EXACT_V6 else PackSizeProvenance.UNAVAILABLE_LEGACY
+        }
+        UnitType.CARTON -> {
+          val ppb = unitSnapshot?.piecesPerBox
+          val bpc = unitSnapshot?.boxesPerCarton
+          snapPiecesPerBox = ppb
+          snapBoxesPerCarton = bpc
+          snapProvenance = if (ppb != null && ppb > 0 && bpc != null && bpc > 0) {
+            PackSizeProvenance.EXACT_V6
+          } else {
+            PackSizeProvenance.UNAVAILABLE_LEGACY
+          }
+        }
+      }
+
+      val splitNetLineTotals: List<Long>
+      val splitDiscounts: List<Long>
+      if (line.isLogicalUnitRateExplicit && line.unitType != UnitType.PIECE) {
+        val logicalGross = line.unitQuantity.toLong() * line.unitRatePaise
+        val effectiveDisc = line.itemDiscountPaise.coerceAtMost(logicalGross)
+        val logicalNet = (logicalGross - effectiveDisc).coerceAtLeast(0L)
+        val pieceWeights = fefo.allocations.map { it.quantityPiecesToIssue.toLong() }
+        splitNetLineTotals = CostAllocationEngine.allocateProRata(logicalNet, pieceWeights)
+        splitDiscounts = CostAllocationEngine.allocateProRata(effectiveDisc, pieceWeights)
+      } else {
+        var itemDiscountLeft = line.itemDiscountPaise
+        val nets = mutableListOf<Long>()
+        val discs = mutableListOf<Long>()
+        fefo.allocations.forEachIndexed { idx, alloc ->
+          val rawTotal = alloc.quantityPiecesToIssue.toLong() * line.unitPricePaise
+          val sliceDisc = if (idx == fefo.allocations.lastIndex) {
+            itemDiscountLeft.coerceAtMost(rawTotal)
+          } else 0L
+          itemDiscountLeft -= sliceDisc
+          discs += sliceDisc
+          nets += (rawTotal - sliceDisc).coerceAtLeast(0L)
+        }
+        splitNetLineTotals = nets
+        splitDiscounts = discs
+      }
+
       fefo.allocations.forEachIndexed { idx, alloc ->
-        val currentLeft = remainingBatchPieces[alloc.batch.id] ?: alloc.batch.currentQuantityPieces
-        remainingBatchPieces[alloc.batch.id] = currentLeft - alloc.quantityPiecesToIssue
-        val rawTotal = alloc.quantityPiecesToIssue.toLong() * line.unitPricePaise
-        val sliceDiscount = if (idx == fefo.allocations.lastIndex) {
-          itemDiscountLeft.coerceAtMost(rawTotal)
-        } else 0L
-        itemDiscountLeft -= sliceDiscount
-        val netLineTotal = (rawTotal - sliceDiscount).coerceAtLeast(0L)
+        val currentLeftPieces = remainingBatchPieces[alloc.batch.id] ?: alloc.batch.currentQuantityPieces
+        val currentLeftCost = remainingBatchCosts[alloc.batch.id] ?: alloc.batch.remainingTotalCostPaise
+        val sliceCogs = CostAllocationEngine.computeBatchDispatchCost(
+          dispatchPieces = alloc.quantityPiecesToIssue,
+          batchRemainingPieces = currentLeftPieces,
+          batchRemainingTotalCostPaise = currentLeftCost
+        )
+        val newLeftCost = (currentLeftCost - sliceCogs).coerceAtLeast(0L)
+        remainingBatchPieces[alloc.batch.id] = currentLeftPieces - alloc.quantityPiecesToIssue
+        remainingBatchCosts[alloc.batch.id] = newLeftCost
+        newTotalCogsPaise += sliceCogs
+
+        val netLineTotal = splitNetLineTotals[idx]
+        val sliceDiscount = splitDiscounts[idx]
         newSubtotalPaise += netLineTotal
 
-        preparedItems.add(
-          SalesInvoiceItemEntity(
-            salesInvoiceId = existing.id,
-            productId = line.productId,
-            batchId = alloc.batch.id,
-            quantityPieces = alloc.quantityPiecesToIssue,
-            unitPricePaise = line.unitPricePaise,
-            lineTotalPaise = netLineTotal,
-            productNameSnapshot = prodName,
-            unitType = line.unitType,
-            unitQuantity = if (idx == 0 && fefo.allocations.size == 1) line.unitQuantity else alloc.quantityPiecesToIssue,
-            unitRatePaise = if (idx == 0 && fefo.allocations.size == 1) line.unitRatePaise else line.unitPricePaise,
-            itemDiscountPaise = sliceDiscount
-          ) to alloc.batch.purchaseCostPerPiecePaise
+        val avgUnitCogs = if (alloc.quantityPiecesToIssue > 0) {
+          sliceCogs / alloc.quantityPiecesToIssue.toLong()
+        } else alloc.batch.purchaseCostPerPiecePaise
+
+        preparedRaw.add(
+          Triple(
+            SalesInvoiceItemEntity(
+              salesInvoiceId = existing.id,
+              productId = line.productId,
+              batchId = alloc.batch.id,
+              quantityPieces = alloc.quantityPiecesToIssue,
+              unitPricePaise = line.unitPricePaise,
+              lineTotalPaise = netLineTotal,
+              productNameSnapshot = prodName,
+              unitType = line.unitType,
+              unitQuantity = if (idx == 0 && fefo.allocations.size == 1) line.unitQuantity else alloc.quantityPiecesToIssue,
+              unitRatePaise = if (idx == 0 && fefo.allocations.size == 1) line.unitRatePaise else line.unitPricePaise,
+              itemDiscountPaise = sliceDiscount,
+              lineGroupId = lineGroupId,
+              logicalUnitType = line.unitType,
+              logicalUnitQuantity = line.unitQuantity,
+              logicalUnitRatePaise = line.unitRatePaise,
+              allocatedInvoiceDiscountPaise = 0L,
+              netRefundableLineTotalPaise = netLineTotal,
+              allocatedCogsPaise = sliceCogs,
+              cogsProvenance = CostProvenance.EXACT_V6,
+              piecesPerBoxSnapshot = snapPiecesPerBox,
+              boxesPerCartonSnapshot = snapBoxesPerCarton,
+              packSizeProvenance = snapProvenance
+            ),
+            avgUnitCogs,
+            sliceCogs
+          )
         )
       }
     }
@@ -315,13 +463,36 @@ class InvoiceLifecycleRepository(
     )
     val newTotalPaise = totals.totalAmountPaise
 
-    // Insert new items & deduct batch inventory
-    for ((entity, costPerPiece) in preparedItems) {
+    val allocatedInvoiceDiscounts = CostAllocationEngine.allocateProRata(
+      totalToAllocatePaise = totals.discountAmountPaise,
+      weights = preparedRaw.map { it.first.lineTotalPaise }
+    )
+    val preparedItems = preparedRaw.mapIndexed { idx, (entity, unitCost, sliceCogs) ->
+      val allocDisc = allocatedInvoiceDiscounts[idx].coerceAtMost(entity.lineTotalPaise)
+      val netRefundable = (entity.lineTotalPaise - allocDisc).coerceAtLeast(0L)
+      Triple(
+        entity.copy(
+          allocatedInvoiceDiscountPaise = allocDisc,
+          netRefundableLineTotalPaise = netRefundable
+        ),
+        unitCost,
+        sliceCogs
+      )
+    }
+
+    // Insert new items & deduct batch inventory + remainingTotalCostPaise atomically
+    for ((entity, costPerPiece, sliceCogs) in preparedItems) {
       salesItemDao.insertAll(listOf(entity))
       val deducted = batchDao.deductStockIfAvailable(entity.batchId, entity.quantityPieces)
       if (deducted != 1) {
         throw IllegalStateException("Concurrent stock change on batch #${entity.batchId}; edit rolled back.")
       }
+      val batchAfter = batchDao.getById(entity.batchId)!!
+      batchDao.update(
+        batchAfter.copy(
+          remainingTotalCostPaise = (batchAfter.remainingTotalCostPaise - sliceCogs).coerceAtLeast(0L)
+        )
+      )
       movementDao.insert(
         StockMovementEntity(
           productId = entity.productId,
@@ -549,11 +720,69 @@ class InvoiceLifecycleRepository(
         createdAt = now
       )
     )
+
+    adjustmentEventDao.insert(
+      FinancialAdjustmentEventEntity(
+        eventType = FinancialAdjustmentEventType.SALES_INVOICE_EDIT,
+        sourceEntityType = "SALES_INVOICE",
+        sourceEntityId = existing.id,
+        relatedPartyType = PartyType.CUSTOMER,
+        relatedPartyId = req.customerId,
+        effectiveDate = now,
+        originalTransactionDate = existing.originalInvoiceDate,
+        revenueDeltaPaise = newTotalPaise - existing.totalAmountPaise,
+        cogsDeltaPaise = newTotalCogsPaise - oldTotalCogsPaise,
+        reason = cleanReason,
+        operationReference = existing.invoiceNumber,
+        idempotencyKey = normalizedIdemKey,
+        createdAt = now
+      )
+    )
+
+    FinancialIdempotencyService.recordCommitted(
+      dao = operationDao,
+      scope = FinancialOperationScope.EDIT_SALES_INVOICE,
+      idempotencyKey = normalizedIdemKey,
+      payloadHash = payloadHash,
+      resultEntityType = "SALES_INVOICE",
+      resultEntityId = existing.id
+    )
     }
   }
 
   suspend fun editPurchaseInvoice(req: EditPurchaseInvoiceRequest) = guardSessionMutation(mutationGate) {
     db.withTransaction {
+    val normalizedIdemKey = req.idempotencyKey?.trim()?.takeIf { it.isNotEmpty() }
+    val effCapInput = req.capitalizedAcquisitionChargesPaise ?: req.additionalChargesPaise
+    require(effCapInput >= 0L) { "Capitalized acquisition charges cannot be negative" }
+    require(req.nonInventoryChargesPaise >= 0L) { "Non-inventory charges cannot be negative" }
+    val payloadHash = FinancialIdempotencyService.hashCanonicalPayload(
+      buildString {
+        append("EPUR|").append(req.invoiceId).append('|').append(req.expectedRevisionVersion)
+        append('|').append(req.supplierId).append('|').append(req.invoiceDate)
+        append('|').append(req.discountType.name).append('|').append(req.discountValueRaw)
+        append('|').append(effCapInput).append('|').append(req.nonInventoryChargesPaise)
+        append('|').append(req.reason.trim())
+        req.lines.forEach {
+          append(';').append(it.productId).append(':').append(it.batchNumber.trim())
+          append(':').append(it.quantityPieces).append(':').append(it.costPerPiecePaise)
+          append(':').append(it.unitType.name).append(':').append(it.unitQuantity)
+          append(':').append(it.unitRatePaise).append(':').append(it.itemDiscountPaise)
+        }
+      }
+    )
+    if (normalizedIdemKey != null) {
+      when (FinancialIdempotencyService.checkExisting(
+        dao = operationDao,
+        scope = FinancialOperationScope.EDIT_PURCHASE_INVOICE,
+        idempotencyKey = normalizedIdemKey,
+        payloadHash = payloadHash
+      )) {
+        is IdempotencyCheckResult.ReplayExisting -> return@withTransaction
+        IdempotencyCheckResult.ProceedNew -> Unit
+      }
+    }
+
     val cleanReason = req.reason.trim()
     require(cleanReason.isNotBlank()) { "Reason for editing purchase invoice is mandatory" }
     require(req.lines.isNotEmpty()) { "Purchase invoice must keep at least one item line" }
@@ -618,7 +847,7 @@ class InvoiceLifecycleRepository(
             "Batch '${oldBatch.batchNumber}' has $soldOrConsumed pcs already sold/returned and cannot be removed from invoice #${existing.invoiceNumber}."
           )
         }
-        batchDao.update(oldBatch.copy(isActive = false, currentQuantityPieces = 0))
+        batchDao.update(oldBatch.copy(isActive = false, currentQuantityPieces = 0, remainingTotalCostPaise = 0L))
         movementDao.insert(
           StockMovementEntity(
             productId = oldBatch.productId,
@@ -636,12 +865,66 @@ class InvoiceLifecycleRepository(
       }
     }
 
+    val totalAddCharges = effCapInput + req.nonInventoryChargesPaise
+    val totals = SubledgerCalculationEngine.computeInvoiceTotals(
+      subtotalPaise = newSubtotalPaise,
+      discountType = req.discountType,
+      discountValueRaw = req.discountValueRaw,
+      additionalChargesPaise = totalAddCharges
+    )
+    val newTotalPaise = totals.totalAmountPaise
+
+    val allocationResult = CostAllocationEngine.allocatePurchaseLandedCost(
+      lines = req.lines.map { line ->
+        PurchaseLineAllocationInput(
+          grossLineTotalPaise = line.quantityPieces.toLong() * line.costPerPiecePaise,
+          itemDiscountPaise = line.itemDiscountPaise,
+          quantityPieces = line.quantityPieces
+        )
+      },
+      invoiceDiscountPaise = totals.discountAmountPaise,
+      capitalizedAcquisitionChargesPaise = effCapInput,
+      nonInventoryChargesPaise = req.nonInventoryChargesPaise
+    )
+
     purchaseItemDao.deleteForInvoice(existing.id)
-    for (line in req.lines) {
+    req.lines.forEachIndexed { idx, line ->
+      val lineOut = allocationResult.lines[idx]
       val cleanBatch = line.batchNumber.trim()
       val key = line.productId to cleanBatch
       val prodName = line.productNameSnapshot.ifBlank {
         productDao.getProductSync(line.productId)?.name ?: "Product #${line.productId}"
+      }
+      val unitSnapshot = unitDao.getForProductSync(line.productId)
+      val snapPiecesPerBox: Int?
+      val snapBoxesPerCarton: Int?
+      val snapProvenance: PackSizeProvenance
+      when (line.unitType) {
+        UnitType.PIECE -> {
+          snapPiecesPerBox = null
+          snapBoxesPerCarton = null
+          snapProvenance = PackSizeProvenance.NOT_APPLICABLE_PIECE
+        }
+        UnitType.BOX -> {
+          val derived = if (line.unitQuantity > 0 && line.quantityPieces % line.unitQuantity == 0) {
+            line.quantityPieces / line.unitQuantity
+          } else null
+          val ppb = unitSnapshot?.piecesPerBox ?: derived
+          snapPiecesPerBox = ppb
+          snapBoxesPerCarton = null
+          snapProvenance = if (ppb != null && ppb > 0) PackSizeProvenance.EXACT_V6 else PackSizeProvenance.UNAVAILABLE_LEGACY
+        }
+        UnitType.CARTON -> {
+          val ppb = unitSnapshot?.piecesPerBox
+          val bpc = unitSnapshot?.boxesPerCarton
+          snapPiecesPerBox = ppb
+          snapBoxesPerCarton = bpc
+          snapProvenance = if (ppb != null && ppb > 0 && bpc != null && bpc > 0) {
+            PackSizeProvenance.EXACT_V6
+          } else {
+            PackSizeProvenance.UNAVAILABLE_LEGACY
+          }
+        }
       }
       val lineTotal = (line.quantityPieces.toLong() * line.costPerPiecePaise - line.itemDiscountPaise).coerceAtLeast(0L)
 
@@ -653,13 +936,20 @@ class InvoiceLifecycleRepository(
             batchNumber = cleanBatch,
             expiryDate = line.expiryDate,
             quantityPieces = line.quantityPieces,
-            costPerPiecePaise = line.costPerPiecePaise,
+            costPerPiecePaise = lineOut.roundedDisplayCostPerPiecePaise,
             lineTotalPaise = lineTotal,
             productNameSnapshot = prodName,
             unitType = line.unitType,
             unitQuantity = line.unitQuantity,
             unitRatePaise = line.unitRatePaise,
-            itemDiscountPaise = line.itemDiscountPaise
+            itemDiscountPaise = line.itemDiscountPaise,
+            allocatedInvoiceDiscountPaise = lineOut.allocatedInvoiceDiscountPaise,
+            allocatedAcquisitionChargePaise = lineOut.allocatedAcquisitionChargePaise,
+            effectiveLandedTotalCostPaise = lineOut.effectiveLandedTotalCostPaise,
+            nonInventoryExpenseReclassifiedPaise = lineOut.nonInventoryExpenseReclassifiedPaise,
+            piecesPerBoxSnapshot = snapPiecesPerBox,
+            boxesPerCartonSnapshot = snapBoxesPerCarton,
+            packSizeProvenance = snapProvenance
           )
         )
       )
@@ -667,7 +957,9 @@ class InvoiceLifecycleRepository(
       val oldBatch = oldBatchByKey[key]
       if (oldBatch != null) {
         val soldOrConsumed = (oldBatch.initialQuantityPieces - oldBatch.currentQuantityPieces).coerceAtLeast(0)
+        val consumedCost = (oldBatch.initialTotalPurchaseCostPaise - oldBatch.remainingTotalCostPaise).coerceAtLeast(0L)
         val newCurrent = (line.quantityPieces - soldOrConsumed).coerceAtLeast(0)
+        val newRemainingCost = (lineOut.effectiveLandedTotalCostPaise - consumedCost).coerceAtLeast(0L)
         val delta = newCurrent - oldBatch.currentQuantityPieces
         batchDao.update(
           oldBatch.copy(
@@ -675,7 +967,10 @@ class InvoiceLifecycleRepository(
             expiryDate = line.expiryDate,
             initialQuantityPieces = line.quantityPieces,
             currentQuantityPieces = newCurrent,
-            purchaseCostPerPiecePaise = line.costPerPiecePaise,
+            purchaseCostPerPiecePaise = lineOut.roundedDisplayCostPerPiecePaise,
+            initialTotalPurchaseCostPaise = lineOut.effectiveLandedTotalCostPaise,
+            remainingTotalCostPaise = newRemainingCost,
+            costProvenance = CostProvenance.EXACT_V6,
             isActive = true
           )
         )
@@ -686,7 +981,7 @@ class InvoiceLifecycleRepository(
               batchId = oldBatch.id,
               movementType = StockMovementType.STOCK_ADJUSTMENT,
               quantityPieces = delta,
-              unitCostPaise = line.costPerPiecePaise,
+              unitCostPaise = lineOut.roundedDisplayCostPerPiecePaise,
               referenceType = "PURCHASE_INVOICE_EDIT",
               referenceId = existing.id,
               movementDate = req.invoiceDate,
@@ -705,7 +1000,10 @@ class InvoiceLifecycleRepository(
             expiryDate = line.expiryDate,
             initialQuantityPieces = line.quantityPieces,
             currentQuantityPieces = line.quantityPieces,
-            purchaseCostPerPiecePaise = line.costPerPiecePaise
+            purchaseCostPerPiecePaise = lineOut.roundedDisplayCostPerPiecePaise,
+            initialTotalPurchaseCostPaise = lineOut.effectiveLandedTotalCostPaise,
+            remainingTotalCostPaise = lineOut.effectiveLandedTotalCostPaise,
+            costProvenance = CostProvenance.EXACT_V6
           )
         )
         movementDao.insert(
@@ -714,7 +1012,7 @@ class InvoiceLifecycleRepository(
             batchId = newBatchId,
             movementType = StockMovementType.PURCHASE_RECEIPT,
             quantityPieces = line.quantityPieces,
-            unitCostPaise = line.costPerPiecePaise,
+            unitCostPaise = lineOut.roundedDisplayCostPerPiecePaise,
             referenceType = "PURCHASE_INVOICE_EDIT",
             referenceId = existing.id,
             movementDate = req.invoiceDate,
@@ -724,14 +1022,6 @@ class InvoiceLifecycleRepository(
         )
       }
     }
-
-    val totals = SubledgerCalculationEngine.computeInvoiceTotals(
-      subtotalPaise = newSubtotalPaise,
-      discountType = req.discountType,
-      discountValueRaw = req.discountValueRaw,
-      additionalChargesPaise = req.additionalChargesPaise
-    )
-    val newTotalPaise = totals.totalAmountPaise
 
     val oldActiveSubledger = subledgerDao.getActiveByReferenceSync("PURCHASE_INVOICE", existing.id)
     for (se in oldActiveSubledger) {
@@ -854,6 +1144,9 @@ class InvoiceLifecycleRepository(
       discountValueRaw = req.discountValueRaw,
       discountAmountPaise = totals.discountAmountPaise,
       additionalChargesPaise = totals.additionalChargesPaise,
+      capitalizedAcquisitionChargesPaise = allocationResult.capitalizedChargesAllocatedPaise,
+      nonInventoryChargesPaise = allocationResult.nonInventoryChargesTotalPaise,
+      chargeClassificationProvenance = allocationResult.chargeProvenance,
       totalAmountPaise = newTotalPaise,
       paidAmountPaise = finalPaidPaise,
       paymentStatus = newStatus,
@@ -890,6 +1183,33 @@ class InvoiceLifecycleRepository(
         operationReference = existing.invoiceNumber,
         createdAt = now
       )
+    )
+
+    adjustmentEventDao.insert(
+      FinancialAdjustmentEventEntity(
+        eventType = FinancialAdjustmentEventType.PURCHASE_INVOICE_EDIT,
+        sourceEntityType = "PURCHASE_INVOICE",
+        sourceEntityId = existing.id,
+        relatedPartyType = PartyType.SUPPLIER,
+        relatedPartyId = req.supplierId,
+        effectiveDate = now,
+        originalTransactionDate = existing.originalInvoiceDate,
+        purchaseDeltaPaise = newTotalPaise - existing.totalAmountPaise,
+        nonInventoryExpenseDeltaPaise = allocationResult.nonInventoryChargesTotalPaise - existing.nonInventoryChargesPaise,
+        reason = cleanReason,
+        operationReference = existing.invoiceNumber,
+        idempotencyKey = normalizedIdemKey,
+        createdAt = now
+      )
+    )
+
+    FinancialIdempotencyService.recordCommitted(
+      dao = operationDao,
+      scope = FinancialOperationScope.EDIT_PURCHASE_INVOICE,
+      idempotencyKey = normalizedIdemKey,
+      payloadHash = payloadHash,
+      resultEntityType = "PURCHASE_INVOICE",
+      resultEntityId = existing.id
     )
     }
   }
@@ -947,21 +1267,33 @@ class InvoiceLifecycleRepository(
     }
 
     val items = salesItemDao.getItemsForInvoiceSync(invoiceId)
+    var cancelledCogsTotalPaise = 0L
     for (item in items) {
       val batch = batchDao.getById(item.batchId)
+      val restoreCost = if (item.allocatedCogsPaise > 0L ||
+        item.cogsProvenance == CostProvenance.EXACT_V6 ||
+        item.cogsProvenance == CostProvenance.ZERO_VALUE_FREE_STOCK
+      ) {
+        item.allocatedCogsPaise
+      } else {
+        item.quantityPieces.toLong() * (batch?.purchaseCostPerPiecePaise ?: 0L)
+      }
+      cancelledCogsTotalPaise += restoreCost
       if (batch != null) {
-        if (!batch.isActive) {
-          batchDao.update(batch.copy(isActive = true, currentQuantityPieces = batch.currentQuantityPieces + item.quantityPieces))
-        } else {
-          batchDao.addStockIfActive(batch.id, item.quantityPieces)
-        }
+        batchDao.update(
+          batch.copy(
+            isActive = true,
+            currentQuantityPieces = batch.currentQuantityPieces + item.quantityPieces,
+            remainingTotalCostPaise = batch.remainingTotalCostPaise + restoreCost
+          )
+        )
         movementDao.insert(
           StockMovementEntity(
             productId = item.productId,
             batchId = item.batchId,
             movementType = StockMovementType.STOCK_ADJUSTMENT,
             quantityPieces = item.quantityPieces,
-            unitCostPaise = batch.purchaseCostPerPiecePaise,
+            unitCostPaise = if (item.quantityPieces > 0 && restoreCost > 0L) restoreCost / item.quantityPieces.toLong() else batch.purchaseCostPerPiecePaise,
             referenceType = "SALES_INVOICE_CANCEL",
             referenceId = invoiceId,
             movementDate = now,
@@ -1006,6 +1338,23 @@ class InvoiceLifecycleRepository(
           .put("invoiceStatus", InvoiceStatus.CANCELLED.name)
           .put("convertedPaymentsToAdvancePaise", activeAllocs.sumOf { it.allocatedAmountPaise })
           .toString(),
+        operationReference = invoice.invoiceNumber,
+        createdAt = now
+      )
+    )
+
+    adjustmentEventDao.insert(
+      FinancialAdjustmentEventEntity(
+        eventType = FinancialAdjustmentEventType.SALES_INVOICE_CANCEL,
+        sourceEntityType = "SALES_INVOICE",
+        sourceEntityId = invoiceId,
+        relatedPartyType = PartyType.CUSTOMER,
+        relatedPartyId = invoice.customerId,
+        effectiveDate = now,
+        originalTransactionDate = invoice.originalInvoiceDate,
+        revenueDeltaPaise = -invoice.totalAmountPaise,
+        cogsDeltaPaise = -cancelledCogsTotalPaise,
+        reason = cleanReason,
         operationReference = invoice.invoiceNumber,
         createdAt = now
       )
@@ -1075,7 +1424,7 @@ class InvoiceLifecycleRepository(
 
     for (b in batches) {
       val qtyToRemove = b.currentQuantityPieces
-      batchDao.update(b.copy(isActive = false, currentQuantityPieces = 0))
+      batchDao.update(b.copy(isActive = false, currentQuantityPieces = 0, remainingTotalCostPaise = 0L))
       if (qtyToRemove > 0) {
         movementDao.insert(
           StockMovementEntity(
@@ -1127,6 +1476,23 @@ class InvoiceLifecycleRepository(
           .put("invoiceStatus", InvoiceStatus.CANCELLED.name)
           .put("convertedPaymentsToAdvancePaise", activeAllocs.sumOf { it.allocatedAmountPaise })
           .toString(),
+        operationReference = invoice.invoiceNumber,
+        createdAt = now
+      )
+    )
+
+    adjustmentEventDao.insert(
+      FinancialAdjustmentEventEntity(
+        eventType = FinancialAdjustmentEventType.PURCHASE_INVOICE_CANCEL,
+        sourceEntityType = "PURCHASE_INVOICE",
+        sourceEntityId = invoiceId,
+        relatedPartyType = PartyType.SUPPLIER,
+        relatedPartyId = invoice.supplierId,
+        effectiveDate = now,
+        originalTransactionDate = invoice.originalInvoiceDate,
+        purchaseDeltaPaise = -invoice.totalAmountPaise,
+        nonInventoryExpenseDeltaPaise = -invoice.nonInventoryChargesPaise,
+        reason = cleanReason,
         operationReference = invoice.invoiceNumber,
         createdAt = now
       )

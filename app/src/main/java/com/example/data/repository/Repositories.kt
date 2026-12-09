@@ -6,7 +6,10 @@ import com.example.data.local.entity.AppSettingEntity
 import com.example.data.local.entity.CustomerEntity
 import com.example.data.local.entity.CustomerProductPriceEntity
 import com.example.data.local.entity.ExpenseEntity
+import com.example.data.local.entity.FinancialAdjustmentEventEntity
 import com.example.data.local.entity.FinancialAuditLogEntity
+import com.example.data.local.entity.FinancialInvoiceBaselineEntity
+import com.example.data.local.entity.FinancialOperationEntity
 import com.example.data.local.entity.PaymentAllocationEntity
 import com.example.data.local.entity.ProductBatchEntity
 import com.example.data.local.entity.ProductEntity
@@ -19,21 +22,29 @@ import com.example.data.local.entity.SalesInvoiceItemEntity
 import com.example.data.local.entity.StockMovementEntity
 import com.example.data.local.entity.SubledgerEntryEntity
 import com.example.data.local.entity.SupplierEntity
+import com.example.domain.engine.CostAllocationEngine
 import com.example.domain.engine.CreditLimitAssessment
 import com.example.domain.engine.FefoInventoryEngine
 import com.example.domain.engine.InvoiceAllocationTarget
 import com.example.domain.engine.OpeningBalanceAllocationTarget
 import com.example.domain.engine.PaymentAllocationEngine
+import com.example.domain.engine.PurchaseLineAllocationInput
 import com.example.domain.engine.SubledgerCalculationEngine
 import com.example.domain.engine.UnitConversionEngine
 import com.example.domain.model.AdvanceReversalStrategy
 import com.example.domain.model.AppSetting
 import com.example.domain.model.AuditOperationType
+import com.example.domain.model.CostProvenance
 import com.example.domain.model.Customer
 import com.example.domain.model.CustomerProductPrice
 import com.example.domain.model.DiscountType
 import com.example.domain.model.Expense
 import com.example.domain.model.ExpenseCategory
+import com.example.domain.model.FinancialAdjustmentEvent
+import com.example.domain.model.FinancialInvoiceBaseline
+import com.example.domain.model.FinancialOperation
+import com.example.domain.model.FinancialOperationScope
+import com.example.domain.model.PackSizeProvenance
 import com.example.domain.model.PartyType
 import com.example.domain.model.PaymentAllocation
 import com.example.domain.model.PaymentAllocationType
@@ -59,6 +70,7 @@ import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.map
 import com.example.session.SessionMutationGate
 import com.example.session.guardSessionMutation
+import java.util.UUID
 import org.json.JSONObject
 
 class CreditLimitExceededException(
@@ -156,6 +168,12 @@ class ProductRepository(
     }
 
     for (sc in supplierCosts) {
+      if (sc.purchaseCostPaise != null) {
+        require(sc.purchaseCostPaise >= 0L) { "Supplier piece cost cannot be negative" }
+      }
+      if (sc.purchaseCostPerBoxPaise != null) {
+        require(sc.purchaseCostPerBoxPaise >= 0L) { "Supplier box cost cannot be negative" }
+      }
       val existingSc = productSupplierDao.getSpecificSupplierCost(productId, sc.supplierId)
       productSupplierDao.insertOrUpdate(
         ProductSupplierEntity(
@@ -164,7 +182,8 @@ class ProductRepository(
           supplierId = sc.supplierId,
           supplierProductCode = sc.supplierProductCode,
           purchaseCostPaise = sc.purchaseCostPaise,
-          isPreferredSupplier = sc.isPreferredSupplier
+          isPreferredSupplier = sc.isPreferredSupplier,
+          purchaseCostPerBoxPaise = sc.purchaseCostPerBoxPaise
         )
       )
     }
@@ -600,6 +619,10 @@ class CustomerRepository(
     return priceDao.getPrice(customerId, productId)?.customSellingPricePaise
   }
 
+  suspend fun getCustomPriceEntrySync(customerId: Long, productId: Long): CustomerProductPrice? {
+    return priceDao.getPrice(customerId, productId)?.toDomain()
+  }
+
   private suspend fun buildCustomerOpeningTargets(customerId: Long): List<OpeningBalanceAllocationTarget> {
     val openingEntries = subledgerDao.getActiveEntriesByTypeForPartySync(
       partyType = PartyType.CUSTOMER,
@@ -891,13 +914,20 @@ class CustomerRepository(
     }
 
     for (cp in customPrices) {
+      if (cp.customSellingPricePaise != null) {
+        require(cp.customSellingPricePaise >= 0L) { "Custom piece price cannot be negative" }
+      }
+      if (cp.customSellingPricePerBoxPaise != null) {
+        require(cp.customSellingPricePerBoxPaise >= 0L) { "Custom box price cannot be negative" }
+      }
       val existingPrice = if (!replaceCustomPrices) priceDao.getPrice(customerId, cp.productId) else null
       priceDao.insertOrUpdate(
         CustomerProductPriceEntity(
           id = existingPrice?.id ?: 0L,
           customerId = customerId,
           productId = cp.productId,
-          customSellingPricePaise = cp.customSellingPricePaise
+          customSellingPricePaise = cp.customSellingPricePaise,
+          customSellingPricePerBoxPaise = cp.customSellingPricePerBoxPaise
         )
       )
     }
@@ -1191,11 +1221,20 @@ class InventoryRepository(
       throw IllegalStateException("Batch ${batch.batchNumber} is inactive and cannot be adjusted")
     }
 
+    val unitMovementCost: Long
     if (adjustmentPieces > 0) {
       val updated = batchDao.addStockIfActive(batchId, adjustmentPieces)
       if (updated != 1) {
         throw IllegalStateException("Failed to add stock to batch ${batch.batchNumber}")
       }
+      val addedCost = adjustmentPieces.toLong() * batch.purchaseCostPerPiecePaise
+      val refreshed = batchDao.getById(batchId)
+      if (refreshed != null) {
+        batchDao.update(
+          refreshed.copy(remainingTotalCostPaise = (refreshed.remainingTotalCostPaise + addedCost).coerceAtLeast(0L))
+        )
+      }
+      unitMovementCost = batch.purchaseCostPerPiecePaise
     } else {
       val deductPieces = kotlin.math.abs(adjustmentPieces)
       val updated = batchDao.deductStockIfAvailable(batchId, deductPieces)
@@ -1204,6 +1243,18 @@ class InventoryRepository(
           "Cannot reduce stock below zero (current: ${batch.currentQuantityPieces}, deduct: $deductPieces)"
         )
       }
+      val costDeducted = CostAllocationEngine.computeBatchDispatchCost(
+        dispatchPieces = deductPieces,
+        batchRemainingPieces = batch.currentQuantityPieces,
+        batchRemainingTotalCostPaise = batch.remainingTotalCostPaise
+      )
+      val refreshed = batchDao.getById(batchId)
+      if (refreshed != null) {
+        batchDao.update(
+          refreshed.copy(remainingTotalCostPaise = (refreshed.remainingTotalCostPaise - costDeducted).coerceAtLeast(0L))
+        )
+      }
+      unitMovementCost = if (deductPieces > 0) costDeducted / deductPieces.toLong() else batch.purchaseCostPerPiecePaise
     }
 
     movementDao.insert(
@@ -1212,7 +1263,7 @@ class InventoryRepository(
         batchId = batchId,
         movementType = movementType,
         quantityPieces = adjustmentPieces,
-        unitCostPaise = batch.purchaseCostPerPiecePaise,
+        unitCostPaise = unitMovementCost,
         referenceType = "MANUAL_ADJUSTMENT",
         referenceId = batchId,
         movementDate = System.currentTimeMillis(),
@@ -1236,6 +1287,9 @@ class PurchaseRepository(
   private val auditDao = db.financialAuditLogDao()
 
   private val appSettingDao = db.appSettingDao()
+  private val unitDao = db.productUnitDao()
+  private val baselineDao = db.financialInvoiceBaselineDao()
+  private val operationDao = db.financialOperationDao()
 
   val allPurchases: Flow<List<PurchaseInvoice>> = purchaseDao.getAll().map { list ->
     list.map { it.toDomain() }
@@ -1278,18 +1332,55 @@ class PurchaseRepository(
     allowCreditLimitOverride: Boolean = false,
     discountType: DiscountType = DiscountType.NONE,
     discountValueRaw: Long = 0L,
-    additionalChargesPaise: Long = 0L
+    additionalChargesPaise: Long = 0L,
+    capitalizedAcquisitionChargesPaise: Long? = null,
+    nonInventoryChargesPaise: Long = 0L,
+    idempotencyKey: String? = null
   ): Long = guardSessionMutation(mutationGate) {
     db.withTransaction {
     val cleanInvoiceNumber = invoiceNumber.trim()
     require(cleanInvoiceNumber.isNotBlank()) { "Purchase invoice number cannot be blank" }
     require(items.isNotEmpty()) { "Purchase invoice must have at least one product line" }
     require(paidAmountPaise >= 0) { "Paid amount cannot be negative" }
+    require(additionalChargesPaise >= 0L) { "Additional charges cannot be negative" }
+    require(nonInventoryChargesPaise >= 0L) { "Non-inventory charges cannot be negative" }
     items.forEach { item ->
       require(item.quantityPieces > 0) { "Purchase item quantity must be positive" }
       require(item.costPerPiecePaise >= 0) { "Purchase item cost cannot be negative" }
+      require(item.lineTotalPaise >= 0) { "Purchase item total cannot be negative" }
       require(item.batchNumber.isNotBlank()) { "Batch number cannot be blank" }
     }
+
+    val effectiveCapCharges = capitalizedAcquisitionChargesPaise ?: additionalChargesPaise
+    val effectiveNonInvCharges = nonInventoryChargesPaise
+    require(effectiveCapCharges >= 0L) { "Capitalized acquisition charges cannot be negative" }
+    val totalAdditionalCharges = effectiveCapCharges + effectiveNonInvCharges
+
+    val normalizedKey = idempotencyKey?.trim()?.takeIf { it.isNotEmpty() }
+    val canonicalPayload = buildString {
+      append("PUR|").append(supplierId).append('|').append(cleanInvoiceNumber)
+      append('|').append(invoiceDate).append('|').append(dueDate)
+      append('|').append(paidAmountPaise).append('|').append(paymentMethod?.name ?: "")
+      append('|').append(discountType.name).append('|').append(discountValueRaw)
+      append('|').append(effectiveCapCharges).append('|').append(effectiveNonInvCharges)
+      items.forEach { item ->
+        append(";").append(item.productId).append(':').append(item.batchNumber)
+        append(':').append(item.quantityPieces).append(':').append(item.lineTotalPaise)
+        append(':').append(item.unitType.name).append(':').append(item.unitQuantity)
+        append(':').append(item.unitRatePaise).append(':').append(item.itemDiscountPaise)
+      }
+    }
+    val payloadHash = FinancialIdempotencyService.hashCanonicalPayload(canonicalPayload)
+    when (val check = FinancialIdempotencyService.checkExisting(
+      dao = operationDao,
+      scope = FinancialOperationScope.CREATE_PURCHASE_INVOICE,
+      idempotencyKey = normalizedKey,
+      payloadHash = payloadHash
+    )) {
+      is IdempotencyCheckResult.ReplayExisting -> return@withTransaction check.resultEntityId
+      IdempotencyCheckResult.ProceedNew -> Unit
+    }
+
     if (purchaseDao.existsByInvoiceNumber(cleanInvoiceNumber) > 0) {
       throw IllegalStateException("Purchase invoice number '$cleanInvoiceNumber' already exists. Please use a unique invoice number.")
     }
@@ -1303,9 +1394,23 @@ class PurchaseRepository(
       subtotalPaise = subtotalPaise,
       discountType = discountType,
       discountValueRaw = discountValueRaw,
-      additionalChargesPaise = additionalChargesPaise
+      additionalChargesPaise = totalAdditionalCharges
     )
     val totalAmountPaise = totals.totalAmountPaise
+
+    // Actual Landed Cost allocation + Mixed Charges + Zero-Value Freight Option B (Non-Inventory Expense)
+    val allocationResult = CostAllocationEngine.allocatePurchaseLandedCost(
+      lines = items.map { item ->
+        PurchaseLineAllocationInput(
+          grossLineTotalPaise = item.lineTotalPaise + item.itemDiscountPaise,
+          itemDiscountPaise = item.itemDiscountPaise,
+          quantityPieces = item.quantityPieces
+        )
+      },
+      invoiceDiscountPaise = totals.discountAmountPaise,
+      capitalizedAcquisitionChargesPaise = effectiveCapCharges,
+      nonInventoryChargesPaise = effectiveNonInvCharges
+    )
 
     // Enforce supplier credit limit against current subledger payable + net unpaid credit exposure
     val existingEntries = subledgerDao.getEntriesForPartySync(PartyType.SUPPLIER, supplierId).map { it.toDomain() }
@@ -1339,7 +1444,6 @@ class PurchaseRepository(
     }
 
     val now = System.currentTimeMillis()
-    // 1. Insert Purchase Invoice Header (paidAmountPaise never exceeds totalAmountPaise)
     val invoiceEntity = PurchaseInvoiceEntity(
       invoiceNumber = cleanInvoiceNumber,
       supplierId = supplierId,
@@ -1359,7 +1463,13 @@ class PurchaseRepository(
       updatedAt = now,
       partyNameSnapshot = supplier.name,
       partyPhoneSnapshot = supplier.phoneNumber,
-      partyAddressSnapshot = supplier.address
+      partyAddressSnapshot = supplier.address,
+      capitalizedAcquisitionChargesPaise = allocationResult.capitalizedChargesAllocatedPaise,
+      nonInventoryChargesPaise = allocationResult.nonInventoryChargesTotalPaise,
+      chargeClassificationProvenance = allocationResult.chargeProvenance,
+      originalTotalAmountPaise = totalAmountPaise,
+      originalInvoiceDate = invoiceDate,
+      idempotencyKey = normalizedKey
     )
     val invoiceId = purchaseDao.insert(invoiceEntity)
 
@@ -1387,16 +1497,63 @@ class PurchaseRepository(
       )
     }
 
+    if (allocationResult.isZeroValueFreightReclassified) {
+      auditDao.insert(
+        FinancialAuditLogEntity(
+          operationType = AuditOperationType.FINANCIAL_ADJUSTMENT,
+          entityType = "PURCHASE_INVOICE",
+          entityId = invoiceId,
+          relatedPartyType = PartyType.SUPPLIER,
+          relatedPartyId = supplierId,
+          reason = "Zero-value merchandise freight (${SubledgerCalculationEngine.formatPaise(effectiveCapCharges)}) reclassified to non-inventory expense (Option B)",
+          beforeJson = JSONObject().put("capitalizedRequestedPaise", effectiveCapCharges).toString(),
+          afterJson = JSONObject().put("nonInventoryChargesPaise", allocationResult.nonInventoryChargesTotalPaise).toString(),
+          operationReference = cleanInvoiceNumber,
+          createdAt = now
+        )
+      )
+    }
+
     val parsedTrailingSeq = cleanInvoiceNumber.substringAfterLast("-").toIntOrNull()
     val currentSeq = appSettingDao.getSync("seq_purchase_invoice")?.value?.toIntOrNull() ?: 0
     val nextSeqValue = maxOf(currentSeq + 1, parsedTrailingSeq ?: 0)
     appSettingDao.set(AppSettingEntity("seq_purchase_invoice", nextSeqValue.toString()))
 
-    // 2. Insert Invoice Items and create inventory Batches + Movements
-    for (item in items) {
+    // 2. Insert Invoice Items (with landed cost & pack-size snapshots) and create inventory Batches + Movements
+    items.forEachIndexed { idx, item ->
+      val lineOut = allocationResult.lines[idx]
       val prodName = item.productNameSnapshot.ifBlank {
         db.productDao().getProductSync(item.productId)?.name ?: "Product #${item.productId}"
       }
+      val unitSnapshot = unitDao.getForProductSync(item.productId)
+      val snapPiecesPerBox: Int?
+      val snapBoxesPerCarton: Int?
+      val snapProvenance: PackSizeProvenance
+      when (item.unitType) {
+        UnitType.PIECE -> {
+          snapPiecesPerBox = null
+          snapBoxesPerCarton = null
+          snapProvenance = PackSizeProvenance.NOT_APPLICABLE_PIECE
+        }
+        UnitType.BOX -> {
+          val ppb = item.piecesPerBoxSnapshot ?: unitSnapshot?.piecesPerBox
+          snapPiecesPerBox = ppb
+          snapBoxesPerCarton = null
+          snapProvenance = if (ppb != null && ppb > 0) PackSizeProvenance.EXACT_V6 else PackSizeProvenance.UNAVAILABLE_LEGACY
+        }
+        UnitType.CARTON -> {
+          val ppb = item.piecesPerBoxSnapshot ?: unitSnapshot?.piecesPerBox
+          val bpc = item.boxesPerCartonSnapshot ?: unitSnapshot?.boxesPerCarton
+          snapPiecesPerBox = ppb
+          snapBoxesPerCarton = bpc
+          snapProvenance = if (ppb != null && ppb > 0 && bpc != null && bpc > 0) {
+            PackSizeProvenance.EXACT_V6
+          } else {
+            PackSizeProvenance.UNAVAILABLE_LEGACY
+          }
+        }
+      }
+
       itemDao.insertAll(
         listOf(
           PurchaseInvoiceItemEntity(
@@ -1405,13 +1562,20 @@ class PurchaseRepository(
             batchNumber = item.batchNumber,
             expiryDate = item.expiryDate,
             quantityPieces = item.quantityPieces,
-            costPerPiecePaise = item.costPerPiecePaise,
+            costPerPiecePaise = lineOut.roundedDisplayCostPerPiecePaise,
             lineTotalPaise = item.lineTotalPaise,
             productNameSnapshot = prodName,
             unitType = item.unitType,
             unitQuantity = item.unitQuantity,
             unitRatePaise = item.unitRatePaise,
-            itemDiscountPaise = item.itemDiscountPaise
+            itemDiscountPaise = item.itemDiscountPaise,
+            allocatedInvoiceDiscountPaise = lineOut.allocatedInvoiceDiscountPaise,
+            allocatedAcquisitionChargePaise = lineOut.allocatedAcquisitionChargePaise,
+            effectiveLandedTotalCostPaise = lineOut.effectiveLandedTotalCostPaise,
+            nonInventoryExpenseReclassifiedPaise = lineOut.nonInventoryExpenseReclassifiedPaise,
+            piecesPerBoxSnapshot = snapPiecesPerBox,
+            boxesPerCartonSnapshot = snapBoxesPerCarton,
+            packSizeProvenance = snapProvenance
           )
         )
       )
@@ -1425,7 +1589,10 @@ class PurchaseRepository(
           expiryDate = item.expiryDate,
           initialQuantityPieces = item.quantityPieces,
           currentQuantityPieces = item.quantityPieces,
-          purchaseCostPerPiecePaise = item.costPerPiecePaise
+          purchaseCostPerPiecePaise = lineOut.roundedDisplayCostPerPiecePaise,
+          initialTotalPurchaseCostPaise = lineOut.effectiveLandedTotalCostPaise,
+          remainingTotalCostPaise = lineOut.effectiveLandedTotalCostPaise,
+          costProvenance = CostProvenance.EXACT_V6
         )
       )
 
@@ -1435,7 +1602,7 @@ class PurchaseRepository(
           batchId = batchId,
           movementType = StockMovementType.PURCHASE_RECEIPT,
           quantityPieces = item.quantityPieces,
-          unitCostPaise = item.costPerPiecePaise,
+          unitCostPaise = lineOut.roundedDisplayCostPerPiecePaise,
           referenceType = "PURCHASE_INVOICE",
           referenceId = invoiceId,
           movementDate = invoiceDate,
@@ -1444,7 +1611,29 @@ class PurchaseRepository(
       )
     }
 
-    // 3. Subledger Accounts Payable Credit (increases what we owe supplier)
+    // Immutable Day-0 Financial Baseline
+    baselineDao.insert(
+      FinancialInvoiceBaselineEntity(
+        invoiceType = "PURCHASE",
+        invoiceId = invoiceId,
+        invoiceNumberSnapshot = cleanInvoiceNumber,
+        partyType = PartyType.SUPPLIER,
+        partyId = supplierId,
+        partyNameSnapshot = supplier.name,
+        originalInvoiceDate = invoiceDate,
+        originalSubtotalPaise = totals.subtotalPaise,
+        originalDiscountAmountPaise = totals.discountAmountPaise,
+        originalAdditionalChargesPaise = totals.additionalChargesPaise,
+        originalCapitalizedChargesPaise = allocationResult.capitalizedChargesAllocatedPaise,
+        originalNonInventoryChargesPaise = allocationResult.nonInventoryChargesTotalPaise,
+        originalTotalAmountPaise = totalAmountPaise,
+        originalCogsOrLandedCostPaise = allocationResult.totalEffectiveLandedCostPaise,
+        provenance = "EXACT_V6",
+        createdAt = now
+      )
+    )
+
+    // 3. Subledger Accounts Payable Credit
     subledgerDao.insert(
       SubledgerEntryEntity(
         partyType = PartyType.SUPPLIER,
@@ -1459,7 +1648,7 @@ class PurchaseRepository(
       )
     )
 
-    // 4. Consume existing available supplier ADVANCE allocations FIFO (without creating duplicate payment entries)
+    // 4. Consume existing available supplier ADVANCE allocations FIFO
     if (advanceAppliedToInvoice > 0L) {
       var remainingNeed = advanceAppliedToInvoice
       val activeAdvances = allocationDao.getActiveAllocationsByTypeForPartySync(
@@ -1504,7 +1693,7 @@ class PurchaseRepository(
       }
     }
 
-    // 5. Subledger Accounts Payable Debit for cash paid at purchase time + explicit INVOICE & ADVANCE allocations
+    // 5. Subledger Accounts Payable Debit for cash paid at purchase time
     if (paidAmountPaise > 0) {
       val paymentSubledgerId = subledgerDao.insert(
         SubledgerEntryEntity(
@@ -1551,6 +1740,15 @@ class PurchaseRepository(
       }
     }
 
+    FinancialIdempotencyService.recordCommitted(
+      dao = operationDao,
+      scope = FinancialOperationScope.CREATE_PURCHASE_INVOICE,
+      idempotencyKey = normalizedKey,
+      payloadHash = payloadHash,
+      resultEntityType = "PURCHASE_INVOICE",
+      resultEntityId = invoiceId
+    )
+
     invoiceId
     }
   }
@@ -1583,13 +1781,29 @@ class PurchaseRepository(
     operationRef: String = "",
     useManualAllocation: Boolean = false,
     manualInvoiceAllocations: Map<Long, Long> = emptyMap(),
-    manualOpeningBalancePaise: Long = 0L
+    manualOpeningBalancePaise: Long = 0L,
+    idempotencyKey: String? = null
   ): Long = guardSessionMutation(mutationGate) {
     db.withTransaction {
     require(amountPaise > 0) { "Payment amount must be greater than zero" }
 
     val cleanRef = operationRef.trim()
-    if (cleanRef.isNotBlank()) {
+    val normalizedIdemKey = idempotencyKey?.trim()?.takeIf { it.isNotEmpty() }
+    val payloadHash = FinancialIdempotencyService.hashCanonicalPayload(
+      "SPAY|$supplierId|$amountPaise|$paymentDate|${paymentMethod.name}|$useManualAllocation|$manualOpeningBalancePaise|${manualInvoiceAllocations.entries.sortedBy { it.key }.joinToString(",") { "${it.key}:${it.value}" }}"
+    )
+
+    if (normalizedIdemKey != null) {
+      when (val check = FinancialIdempotencyService.checkExisting(
+        dao = operationDao,
+        scope = FinancialOperationScope.RECORD_SUPPLIER_PAYMENT,
+        idempotencyKey = normalizedIdemKey,
+        payloadHash = payloadHash
+      )) {
+        is IdempotencyCheckResult.ReplayExisting -> return@withTransaction check.resultEntityId
+        IdempotencyCheckResult.ProceedNew -> Unit
+      }
+    } else if (cleanRef.isNotBlank()) {
       val existingPayment = subledgerDao.getPaymentByOperationRefSync(
         partyType = PartyType.SUPPLIER,
         partyId = supplierId,
@@ -1667,6 +1881,15 @@ class PurchaseRepository(
       val status = previewAllocationResult.invoiceStatuses[invId] ?: PaymentStatus.PARTIALLY_PAID
       purchaseDao.update(inv.copy(paidAmountPaise = newPaid, paymentStatus = status))
     }
+
+    FinancialIdempotencyService.recordCommitted(
+      dao = operationDao,
+      scope = FinancialOperationScope.RECORD_SUPPLIER_PAYMENT,
+      idempotencyKey = normalizedIdemKey,
+      payloadHash = payloadHash,
+      resultEntityType = "SUBLEDGER_PAYMENT",
+      resultEntityId = subledgerId
+    )
 
     subledgerId
     }
@@ -1849,6 +2072,9 @@ class SalesRepository(
   private val auditDao = db.financialAuditLogDao()
 
   private val appSettingDao = db.appSettingDao()
+  private val unitDao = db.productUnitDao()
+  private val baselineDao = db.financialInvoiceBaselineDao()
+  private val operationDao = db.financialOperationDao()
 
   val allSales: Flow<List<SalesInvoice>> = salesDao.getAll().map { list ->
     list.map { it.toDomain() }
@@ -1900,7 +2126,8 @@ class SalesRepository(
     val unitType: UnitType = UnitType.PIECE,
     val unitQuantity: Int = quantityPieces,
     val unitRatePaise: Long = unitPricePaise,
-    val itemDiscountPaise: Long = 0L
+    val itemDiscountPaise: Long = 0L,
+    val isLogicalUnitRateExplicit: Boolean = false
   )
 
   suspend fun generateNextInvoiceNumber(nowMillis: Long = System.currentTimeMillis()): String {
@@ -1917,7 +2144,8 @@ class SalesRepository(
 
   private data class PreparedSaleDispatchLine(
     val item: SalesInvoiceItemEntity,
-    val unitPurchaseCostPaise: Long
+    val unitPurchaseCostPaise: Long,
+    val updatedRemainingBatchCostPaise: Long
   )
 
   suspend fun createSalesInvoice(
@@ -1934,7 +2162,8 @@ class SalesRepository(
     allowCreditLimitOverride: Boolean = false,
     discountType: DiscountType = DiscountType.NONE,
     discountValueRaw: Long = 0L,
-    additionalChargesPaise: Long = 0L
+    additionalChargesPaise: Long = 0L,
+    idempotencyKey: String? = null
   ): Long = guardSessionMutation(mutationGate) {
     db.withTransaction {
     val cleanInvoiceNumber = invoiceNumber.trim()
@@ -1944,7 +2173,35 @@ class SalesRepository(
     requestedLines.forEach { line ->
       require(line.quantityPieces > 0) { "Line quantity must be greater than zero" }
       require(line.unitPricePaise >= 0) { "Unit selling price cannot be negative" }
+      require(line.unitRatePaise >= 0) { "Unit rate cannot be negative" }
+      require(line.itemDiscountPaise >= 0) { "Item discount cannot be negative" }
     }
+
+    val normalizedKey = idempotencyKey?.trim()?.takeIf { it.isNotEmpty() }
+    val canonicalPayload = buildString {
+      append("SALE|").append(customerId).append('|').append(cleanInvoiceNumber)
+      append('|').append(invoiceDate).append('|').append(dueDate)
+      append('|').append(paidAmountPaise).append('|').append(paymentMethod?.name ?: "")
+      append('|').append(discountType.name).append('|').append(discountValueRaw)
+      append('|').append(additionalChargesPaise)
+      requestedLines.forEach { line ->
+        append(";").append(line.productId).append(':').append(line.quantityPieces)
+        append(':').append(line.unitPricePaise).append(':').append(line.unitType.name)
+        append(':').append(line.unitQuantity).append(':').append(line.unitRatePaise)
+        append(':').append(line.itemDiscountPaise).append(':').append(line.isLogicalUnitRateExplicit)
+      }
+    }
+    val payloadHash = FinancialIdempotencyService.hashCanonicalPayload(canonicalPayload)
+    when (val check = FinancialIdempotencyService.checkExisting(
+      dao = operationDao,
+      scope = FinancialOperationScope.CREATE_SALES_INVOICE,
+      idempotencyKey = normalizedKey,
+      payloadHash = payloadHash
+    )) {
+      is IdempotencyCheckResult.ReplayExisting -> return@withTransaction check.resultEntityId
+      IdempotencyCheckResult.ProceedNew -> Unit
+    }
+
     if (salesDao.existsByInvoiceNumber(cleanInvoiceNumber) > 0) {
       throw IllegalStateException("Sales invoice number '$cleanInvoiceNumber' already exists. Please use a unique invoice number.")
     }
@@ -1953,18 +2210,20 @@ class SalesRepository(
       ?: throw IllegalArgumentException("Customer #$customerId not found")
     val effectiveDueDate = if (dueDate > 0L) dueDate else PaymentAllocationEngine.calculateDueDate(invoiceDate, customer.paymentTermsDays)
 
-    // 1. Validate and execute FEFO stock allocation across all lines, tracking in-flight batch deductions
-    // so duplicate product lines in the same invoice cannot double-allocate or oversell a batch.
-    val itemsToInsert = mutableListOf<PreparedSaleDispatchLine>()
+    // 1. Validate and execute FEFO stock allocation with exact batch cost conservation
+    val preparedRaw = mutableListOf<PreparedSaleDispatchLine>()
     val remainingBatchPieces = mutableMapOf<Long, Int>()
+    val remainingBatchCosts = mutableMapOf<Long, Long>()
     var subtotalPaise = 0L
 
     for (line in requestedLines) {
       val prod = db.productDao().getProductSync(line.productId)
       val prodName = prod?.name ?: "Product #${line.productId}"
+      val unitSnapshot = unitDao.getForProductSync(line.productId)
       val availableBatches = batchDao.getActiveBatchesForProductSync(line.productId).map { entity ->
         val effectiveQty = remainingBatchPieces.getOrPut(entity.id) { entity.currentQuantityPieces }
-        entity.toDomain().copy(currentQuantityPieces = effectiveQty)
+        val effectiveCost = remainingBatchCosts.getOrPut(entity.id) { entity.remainingTotalCostPaise }
+        entity.toDomain().copy(currentQuantityPieces = effectiveQty, remainingTotalCostPaise = effectiveCost)
       }
       val fefoResult = FefoInventoryEngine.allocateFefo(
         requestedPieces = line.quantityPieces,
@@ -1980,22 +2239,89 @@ class SalesRepository(
         )
       }
 
-      var lineItemDiscountRemaining = line.itemDiscountPaise
-      fefoResult.allocations.forEachIndexed { idx, alloc ->
-        val currentLeft = remainingBatchPieces[alloc.batch.id] ?: alloc.batch.currentQuantityPieces
-        remainingBatchPieces[alloc.batch.id] = currentLeft - alloc.quantityPiecesToIssue
+      val lineGroupId = UUID.randomUUID().toString()
+      val snapPiecesPerBox: Int?
+      val snapBoxesPerCarton: Int?
+      val snapProvenance: PackSizeProvenance
+      when (line.unitType) {
+        UnitType.PIECE -> {
+          snapPiecesPerBox = null
+          snapBoxesPerCarton = null
+          snapProvenance = PackSizeProvenance.NOT_APPLICABLE_PIECE
+        }
+        UnitType.BOX -> {
+          val derivedFromQty = if (line.unitQuantity > 0 && line.quantityPieces % line.unitQuantity == 0) {
+            line.quantityPieces / line.unitQuantity
+          } else null
+          val ppb = unitSnapshot?.piecesPerBox ?: derivedFromQty
+          snapPiecesPerBox = ppb
+          snapBoxesPerCarton = null
+          snapProvenance = if (ppb != null && ppb > 0) PackSizeProvenance.EXACT_V6 else PackSizeProvenance.UNAVAILABLE_LEGACY
+        }
+        UnitType.CARTON -> {
+          val ppb = unitSnapshot?.piecesPerBox
+          val bpc = unitSnapshot?.boxesPerCarton
+          snapPiecesPerBox = ppb
+          snapBoxesPerCarton = bpc
+          snapProvenance = if (ppb != null && ppb > 0 && bpc != null && bpc > 0) {
+            PackSizeProvenance.EXACT_V6
+          } else {
+            PackSizeProvenance.UNAVAILABLE_LEGACY
+          }
+        }
+      }
 
-        val rawLineTotal = alloc.quantityPiecesToIssue.toLong() * line.unitPricePaise
-        val sliceDiscount = if (idx == fefoResult.allocations.lastIndex) {
-          lineItemDiscountRemaining.coerceAtMost(rawLineTotal)
-        } else 0L
-        lineItemDiscountRemaining -= sliceDiscount
-        val lineTotal = (rawLineTotal - sliceDiscount).coerceAtLeast(0L)
+      // Compute split line totals: exact logical unit billing (Box/Carton) OR legacy piece billing
+      val splitNetLineTotals: List<Long>
+      val splitDiscounts: List<Long>
+      if (line.isLogicalUnitRateExplicit && line.unitType != UnitType.PIECE) {
+        val logicalGross = line.unitQuantity.toLong() * line.unitRatePaise
+        val effectiveDisc = line.itemDiscountPaise.coerceAtMost(logicalGross)
+        val logicalNet = (logicalGross - effectiveDisc).coerceAtLeast(0L)
+        val pieceWeights = fefoResult.allocations.map { it.quantityPiecesToIssue.toLong() }
+        splitNetLineTotals = CostAllocationEngine.allocateProRata(logicalNet, pieceWeights)
+        splitDiscounts = CostAllocationEngine.allocateProRata(effectiveDisc, pieceWeights)
+      } else {
+        var lineItemDiscountRemaining = line.itemDiscountPaise
+        val nets = mutableListOf<Long>()
+        val discs = mutableListOf<Long>()
+        fefoResult.allocations.forEachIndexed { idx, alloc ->
+          val rawTotal = alloc.quantityPiecesToIssue.toLong() * line.unitPricePaise
+          val sliceDisc = if (idx == fefoResult.allocations.lastIndex) {
+            lineItemDiscountRemaining.coerceAtMost(rawTotal)
+          } else 0L
+          lineItemDiscountRemaining -= sliceDisc
+          discs += sliceDisc
+          nets += (rawTotal - sliceDisc).coerceAtLeast(0L)
+        }
+        splitNetLineTotals = nets
+        splitDiscounts = discs
+      }
+
+      fefoResult.allocations.forEachIndexed { idx, alloc ->
+        val currentLeftPieces = remainingBatchPieces[alloc.batch.id] ?: alloc.batch.currentQuantityPieces
+        val currentLeftCost = remainingBatchCosts[alloc.batch.id] ?: alloc.batch.remainingTotalCostPaise
+        val sliceCogs = CostAllocationEngine.computeBatchDispatchCost(
+          dispatchPieces = alloc.quantityPiecesToIssue,
+          batchRemainingPieces = currentLeftPieces,
+          batchRemainingTotalCostPaise = currentLeftCost
+        )
+        val newLeftCost = (currentLeftCost - sliceCogs).coerceAtLeast(0L)
+        remainingBatchPieces[alloc.batch.id] = currentLeftPieces - alloc.quantityPiecesToIssue
+        remainingBatchCosts[alloc.batch.id] = newLeftCost
+
+        val lineTotal = splitNetLineTotals[idx]
+        val sliceDiscount = splitDiscounts[idx]
         subtotalPaise += lineTotal
-        itemsToInsert.add(
+
+        val avgUnitCogs = if (alloc.quantityPiecesToIssue > 0) {
+          sliceCogs / alloc.quantityPiecesToIssue.toLong()
+        } else alloc.batch.purchaseCostPerPiecePaise
+
+        preparedRaw.add(
           PreparedSaleDispatchLine(
             item = SalesInvoiceItemEntity(
-              salesInvoiceId = 0L, // populated after header insert
+              salesInvoiceId = 0L,
               productId = line.productId,
               batchId = alloc.batch.id,
               quantityPieces = alloc.quantityPiecesToIssue,
@@ -2005,9 +2331,21 @@ class SalesRepository(
               unitType = line.unitType,
               unitQuantity = if (idx == 0 && fefoResult.allocations.size == 1) line.unitQuantity else alloc.quantityPiecesToIssue,
               unitRatePaise = if (idx == 0 && fefoResult.allocations.size == 1) line.unitRatePaise else line.unitPricePaise,
-              itemDiscountPaise = sliceDiscount
+              itemDiscountPaise = sliceDiscount,
+              lineGroupId = lineGroupId,
+              logicalUnitType = line.unitType,
+              logicalUnitQuantity = line.unitQuantity,
+              logicalUnitRatePaise = line.unitRatePaise,
+              allocatedInvoiceDiscountPaise = 0L,
+              netRefundableLineTotalPaise = lineTotal,
+              allocatedCogsPaise = sliceCogs,
+              cogsProvenance = CostProvenance.EXACT_V6,
+              piecesPerBoxSnapshot = snapPiecesPerBox,
+              boxesPerCartonSnapshot = snapBoxesPerCarton,
+              packSizeProvenance = snapProvenance
             ),
-            unitPurchaseCostPaise = alloc.batch.purchaseCostPerPiecePaise
+            unitPurchaseCostPaise = avgUnitCogs,
+            updatedRemainingBatchCostPaise = newLeftCost
           )
         )
       }
@@ -2020,6 +2358,22 @@ class SalesRepository(
       additionalChargesPaise = additionalChargesPaise
     )
     val totalAmountPaise = totals.totalAmountPaise
+
+    // Pro-rata invoice discount allocation onto items for Option A return refunds
+    val allocatedInvoiceDiscounts = CostAllocationEngine.allocateProRata(
+      totalToAllocatePaise = totals.discountAmountPaise,
+      weights = preparedRaw.map { it.item.lineTotalPaise }
+    )
+    val itemsToInsert = preparedRaw.mapIndexed { idx, prep ->
+      val allocDisc = allocatedInvoiceDiscounts[idx].coerceAtMost(prep.item.lineTotalPaise)
+      val netRefundable = (prep.item.lineTotalPaise - allocDisc).coerceAtLeast(0L)
+      prep.copy(
+        item = prep.item.copy(
+          allocatedInvoiceDiscountPaise = allocDisc,
+          netRefundableLineTotalPaise = netRefundable
+        )
+      )
+    }
 
     // Enforce customer credit limit against current subledger receivable + net unpaid exposure
     val existingEntries = subledgerDao.getEntriesForPartySync(PartyType.CUSTOMER, customerId).map { it.toDomain() }
@@ -2053,7 +2407,6 @@ class SalesRepository(
     }
 
     val now = System.currentTimeMillis()
-    // 2. Insert Sales Invoice Header (paidAmountPaise strictly capped <= totalAmountPaise)
     val headerEntity = SalesInvoiceEntity(
       invoiceNumber = cleanInvoiceNumber,
       customerId = customerId,
@@ -2073,7 +2426,10 @@ class SalesRepository(
       updatedAt = now,
       partyNameSnapshot = customer.shopName,
       partyPhoneSnapshot = customer.phoneNumber,
-      partyAddressSnapshot = customer.address
+      partyAddressSnapshot = customer.address,
+      originalTotalAmountPaise = totalAmountPaise,
+      originalInvoiceDate = invoiceDate,
+      idempotencyKey = normalizedKey
     )
     val invoiceId = salesDao.insert(headerEntity)
 
@@ -2106,14 +2462,21 @@ class SalesRepository(
     val nextSeqValue = maxOf(currentSeq + 1, parsedTrailingSeq ?: 0)
     appSettingDao.set(AppSettingEntity("seq_sales_invoice", nextSeqValue.toString()))
 
-    // 3. Guarded atomic stock deduction, insert items and record stock dispatch movements with actual batch purchase cost
+    var totalCogsPaise = 0L
+    // 3. Guarded atomic stock deduction, exact remainingTotalCostPaise update, insert items & movements
     for (prepared in itemsToInsert) {
       val itemWithHeader = prepared.item.copy(salesInvoiceId = invoiceId)
+      totalCogsPaise += itemWithHeader.allocatedCogsPaise
       itemDao.insertAll(listOf(itemWithHeader))
 
       val updatedRows = batchDao.deductStockIfAvailable(itemWithHeader.batchId, itemWithHeader.quantityPieces)
       if (updatedRows != 1) {
         throw IllegalStateException("Insufficient or inactive stock in batch #${itemWithHeader.batchId}; transaction rolled back.")
+      }
+      val updatedBatch = batchDao.getById(itemWithHeader.batchId)
+      if (updatedBatch != null) {
+        val newRemCost = (updatedBatch.remainingTotalCostPaise - itemWithHeader.allocatedCogsPaise).coerceAtLeast(0L)
+        batchDao.update(updatedBatch.copy(remainingTotalCostPaise = newRemCost))
       }
 
       movementDao.insert(
@@ -2131,7 +2494,27 @@ class SalesRepository(
       )
     }
 
-    // 4. Subledger Accounts Receivable Debit (increases what customer owes us)
+    // Immutable Day-0 Financial Baseline
+    baselineDao.insert(
+      FinancialInvoiceBaselineEntity(
+        invoiceType = "SALES",
+        invoiceId = invoiceId,
+        invoiceNumberSnapshot = cleanInvoiceNumber,
+        partyType = PartyType.CUSTOMER,
+        partyId = customerId,
+        partyNameSnapshot = customer.shopName,
+        originalInvoiceDate = invoiceDate,
+        originalSubtotalPaise = totals.subtotalPaise,
+        originalDiscountAmountPaise = totals.discountAmountPaise,
+        originalAdditionalChargesPaise = totals.additionalChargesPaise,
+        originalTotalAmountPaise = totalAmountPaise,
+        originalCogsOrLandedCostPaise = totalCogsPaise,
+        provenance = "EXACT_V6",
+        createdAt = now
+      )
+    )
+
+    // 4. Subledger Accounts Receivable Debit
     subledgerDao.insert(
       SubledgerEntryEntity(
         partyType = PartyType.CUSTOMER,
@@ -2191,7 +2574,7 @@ class SalesRepository(
       }
     }
 
-    // 6. Subledger Accounts Receivable Credit for cash received + INVOICE / ADVANCE allocations
+    // 6. Subledger Accounts Receivable Credit for cash received
     if (paidAmountPaise > 0) {
       val paymentSubledgerId = subledgerDao.insert(
         SubledgerEntryEntity(
@@ -2238,6 +2621,15 @@ class SalesRepository(
       }
     }
 
+    FinancialIdempotencyService.recordCommitted(
+      dao = operationDao,
+      scope = FinancialOperationScope.CREATE_SALES_INVOICE,
+      idempotencyKey = normalizedKey,
+      payloadHash = payloadHash,
+      resultEntityType = "SALES_INVOICE",
+      resultEntityId = invoiceId
+    )
+
     invoiceId
     }
   }
@@ -2270,13 +2662,29 @@ class SalesRepository(
     operationRef: String = "",
     useManualAllocation: Boolean = false,
     manualInvoiceAllocations: Map<Long, Long> = emptyMap(),
-    manualOpeningBalancePaise: Long = 0L
+    manualOpeningBalancePaise: Long = 0L,
+    idempotencyKey: String? = null
   ): Long = guardSessionMutation(mutationGate) {
     db.withTransaction {
     require(amountPaise > 0) { "Payment amount must be greater than zero" }
 
     val cleanRef = operationRef.trim()
-    if (cleanRef.isNotBlank()) {
+    val normalizedIdemKey = idempotencyKey?.trim()?.takeIf { it.isNotEmpty() }
+    val payloadHash = FinancialIdempotencyService.hashCanonicalPayload(
+      "CPAY|$customerId|$amountPaise|$paymentDate|${paymentMethod.name}|$useManualAllocation|$manualOpeningBalancePaise|${manualInvoiceAllocations.entries.sortedBy { it.key }.joinToString(",") { "${it.key}:${it.value}" }}"
+    )
+
+    if (normalizedIdemKey != null) {
+      when (val check = FinancialIdempotencyService.checkExisting(
+        dao = operationDao,
+        scope = FinancialOperationScope.RECORD_CUSTOMER_PAYMENT,
+        idempotencyKey = normalizedIdemKey,
+        payloadHash = payloadHash
+      )) {
+        is IdempotencyCheckResult.ReplayExisting -> return@withTransaction check.resultEntityId
+        IdempotencyCheckResult.ProceedNew -> Unit
+      }
+    } else if (cleanRef.isNotBlank()) {
       val existingPayment = subledgerDao.getPaymentByOperationRefSync(
         partyType = PartyType.CUSTOMER,
         partyId = customerId,
@@ -2353,6 +2761,15 @@ class SalesRepository(
       val status = previewAllocationResult.invoiceStatuses[invId] ?: PaymentStatus.PARTIALLY_PAID
       salesDao.update(inv.copy(paidAmountPaise = newPaid, paymentStatus = status))
     }
+
+    FinancialIdempotencyService.recordCommitted(
+      dao = operationDao,
+      scope = FinancialOperationScope.RECORD_CUSTOMER_PAYMENT,
+      idempotencyKey = normalizedIdemKey,
+      payloadHash = payloadHash,
+      resultEntityType = "SUBLEDGER_PAYMENT",
+      resultEntityId = subledgerId
+    )
 
     subledgerId
     }
@@ -2528,6 +2945,7 @@ class ExpenseRepository(
 ) {
   private val expenseDao = db.expenseDao()
   private val auditDao = db.financialAuditLogDao()
+  private val operationDao = db.financialOperationDao()
 
   val allExpenses: Flow<List<Expense>> = expenseDao.getAllActive().map { list ->
     list.map { it.toDomain() }
@@ -2539,10 +2957,25 @@ class ExpenseRepository(
     expenseDate: Long,
     paymentMethod: PaymentMethod,
     referenceNumber: String = "",
-    notes: String = ""
+    notes: String = "",
+    idempotencyKey: String? = null
   ): Long = guardSessionMutation(mutationGate) {
     db.withTransaction {
       require(amountPaise > 0) { "Expense amount must be greater than zero" }
+      val normalizedKey = idempotencyKey?.trim()?.takeIf { it.isNotEmpty() }
+      val payloadHash = FinancialIdempotencyService.hashCanonicalPayload(
+        "EXP|${category.name}|$amountPaise|$expenseDate|${paymentMethod.name}|${referenceNumber.trim()}|${notes.trim()}"
+      )
+      when (val check = FinancialIdempotencyService.checkExisting(
+        dao = operationDao,
+        scope = FinancialOperationScope.RECORD_EXPENSE,
+        idempotencyKey = normalizedKey,
+        payloadHash = payloadHash
+      )) {
+        is IdempotencyCheckResult.ReplayExisting -> return@withTransaction check.resultEntityId
+        IdempotencyCheckResult.ProceedNew -> Unit
+      }
+
       val now = System.currentTimeMillis()
       val expenseId = expenseDao.insert(
         ExpenseEntity(
@@ -2552,7 +2985,8 @@ class ExpenseRepository(
           paymentMethod = paymentMethod,
           referenceNumber = referenceNumber,
           notes = notes,
-          createdAt = now
+          createdAt = now,
+          idempotencyKey = normalizedKey
         )
       )
       auditDao.insert(
@@ -2572,6 +3006,16 @@ class ExpenseRepository(
           createdAt = now
         )
       )
+
+      FinancialIdempotencyService.recordCommitted(
+        dao = operationDao,
+        scope = FinancialOperationScope.RECORD_EXPENSE,
+        idempotencyKey = normalizedKey,
+        payloadHash = payloadHash,
+        resultEntityType = "EXPENSE",
+        resultEntityId = expenseId
+      )
+
       expenseId
     }
   }
@@ -2613,7 +3057,9 @@ fun ProductEntity.toDomain() = Product(
   defaultSellingPricePaise = defaultSellingPricePaise,
   minStockLevelPieces = minStockLevelPieces,
   isActive = isActive,
-  createdAt = createdAt
+  createdAt = createdAt,
+  defaultPurchasePricePerBoxPaise = defaultPurchasePricePerBoxPaise,
+  defaultSellingPricePerBoxPaise = defaultSellingPricePerBoxPaise
 )
 
 fun Product.toEntity() = ProductEntity(
@@ -2625,7 +3071,9 @@ fun Product.toEntity() = ProductEntity(
   defaultSellingPricePaise = defaultSellingPricePaise,
   minStockLevelPieces = minStockLevelPieces,
   isActive = isActive,
-  createdAt = createdAt
+  createdAt = createdAt,
+  defaultPurchasePricePerBoxPaise = defaultPurchasePricePerBoxPaise,
+  defaultSellingPricePerBoxPaise = defaultSellingPricePerBoxPaise
 )
 
 fun ProductUnitEntity.toDomain() = ProductUnit(
@@ -2641,7 +3089,8 @@ fun ProductSupplierEntity.toDomain() = ProductSupplier(
   supplierId = supplierId,
   supplierProductCode = supplierProductCode,
   purchaseCostPaise = purchaseCostPaise,
-  isPreferredSupplier = isPreferredSupplier
+  isPreferredSupplier = isPreferredSupplier,
+  purchaseCostPerBoxPaise = purchaseCostPerBoxPaise
 )
 
 fun SupplierEntity.toDomain() = Supplier(
@@ -2704,7 +3153,8 @@ fun CustomerProductPriceEntity.toDomain() = CustomerProductPrice(
   id = id,
   customerId = customerId,
   productId = productId,
-  customSellingPricePaise = customSellingPricePaise
+  customSellingPricePaise = customSellingPricePaise,
+  customSellingPricePerBoxPaise = customSellingPricePerBoxPaise
 )
 
 fun SubledgerEntryEntity.toDomain() = SubledgerEntry(
@@ -2786,7 +3236,10 @@ fun ProductBatchEntity.toDomain() = ProductBatch(
   currentQuantityPieces = currentQuantityPieces,
   purchaseCostPerPiecePaise = purchaseCostPerPiecePaise,
   isActive = isActive,
-  createdAt = createdAt
+  createdAt = createdAt,
+  initialTotalPurchaseCostPaise = initialTotalPurchaseCostPaise,
+  remainingTotalCostPaise = remainingTotalCostPaise,
+  costProvenance = costProvenance
 )
 
 fun StockMovementEntity.toDomain() = StockMovement(
@@ -2828,7 +3281,13 @@ fun PurchaseInvoiceEntity.toDomain() = PurchaseInvoice(
   updatedAt = updatedAt,
   partyNameSnapshot = partyNameSnapshot,
   partyPhoneSnapshot = partyPhoneSnapshot,
-  partyAddressSnapshot = partyAddressSnapshot
+  partyAddressSnapshot = partyAddressSnapshot,
+  capitalizedAcquisitionChargesPaise = capitalizedAcquisitionChargesPaise,
+  nonInventoryChargesPaise = nonInventoryChargesPaise,
+  chargeClassificationProvenance = chargeClassificationProvenance,
+  originalTotalAmountPaise = originalTotalAmountPaise,
+  originalInvoiceDate = originalInvoiceDate,
+  idempotencyKey = idempotencyKey
 )
 
 fun PurchaseInvoiceItemEntity.toDomain() = PurchaseInvoiceItem(
@@ -2844,7 +3303,16 @@ fun PurchaseInvoiceItemEntity.toDomain() = PurchaseInvoiceItem(
   unitType = unitType,
   unitQuantity = unitQuantity,
   unitRatePaise = unitRatePaise,
-  itemDiscountPaise = itemDiscountPaise
+  itemDiscountPaise = itemDiscountPaise,
+  allocatedInvoiceDiscountPaise = allocatedInvoiceDiscountPaise,
+  allocatedAcquisitionChargePaise = allocatedAcquisitionChargePaise,
+  effectiveLandedTotalCostPaise = effectiveLandedTotalCostPaise,
+  nonInventoryExpenseReclassifiedPaise = nonInventoryExpenseReclassifiedPaise,
+  piecesPerBoxSnapshot = piecesPerBoxSnapshot,
+  boxesPerCartonSnapshot = boxesPerCartonSnapshot,
+  packSizeProvenance = packSizeProvenance,
+  returnedQuantityPieces = returnedQuantityPieces,
+  returnedCreditAmountPaise = returnedCreditAmountPaise
 )
 
 fun SalesInvoiceEntity.toDomain() = SalesInvoice(
@@ -2872,7 +3340,10 @@ fun SalesInvoiceEntity.toDomain() = SalesInvoice(
   updatedAt = updatedAt,
   partyNameSnapshot = partyNameSnapshot,
   partyPhoneSnapshot = partyPhoneSnapshot,
-  partyAddressSnapshot = partyAddressSnapshot
+  partyAddressSnapshot = partyAddressSnapshot,
+  originalTotalAmountPaise = originalTotalAmountPaise,
+  originalInvoiceDate = originalInvoiceDate,
+  idempotencyKey = idempotencyKey
 )
 
 fun SalesInvoiceItemEntity.toDomain() = SalesInvoiceItem(
@@ -2887,7 +3358,23 @@ fun SalesInvoiceItemEntity.toDomain() = SalesInvoiceItem(
   unitType = unitType,
   unitQuantity = unitQuantity,
   unitRatePaise = unitRatePaise,
-  itemDiscountPaise = itemDiscountPaise
+  itemDiscountPaise = itemDiscountPaise,
+  lineGroupId = lineGroupId,
+  logicalUnitType = logicalUnitType,
+  logicalUnitQuantity = logicalUnitQuantity,
+  logicalUnitRatePaise = logicalUnitRatePaise,
+  allocatedInvoiceDiscountPaise = allocatedInvoiceDiscountPaise,
+  netRefundableLineTotalPaise = netRefundableLineTotalPaise,
+  allocatedCogsPaise = allocatedCogsPaise,
+  cogsProvenance = cogsProvenance,
+  piecesPerBoxSnapshot = piecesPerBoxSnapshot,
+  boxesPerCartonSnapshot = boxesPerCartonSnapshot,
+  packSizeProvenance = packSizeProvenance,
+  returnedQuantityPieces = returnedQuantityPieces,
+  returnedCreditAmountPaise = returnedCreditAmountPaise,
+  returnedTotalCogsConsumedPaise = returnedTotalCogsConsumedPaise,
+  returnedSaleableCogsRestoredPaise = returnedSaleableCogsRestoredPaise,
+  returnedNonSaleableCogsPaise = returnedNonSaleableCogsPaise
 )
 
 fun ExpenseEntity.toDomain() = Expense(
@@ -2899,5 +3386,57 @@ fun ExpenseEntity.toDomain() = Expense(
   referenceNumber = referenceNumber,
   notes = notes,
   createdAt = createdAt,
-  deletedAt = deletedAt
+  deletedAt = deletedAt,
+  idempotencyKey = idempotencyKey
+)
+
+fun FinancialInvoiceBaselineEntity.toDomain() = FinancialInvoiceBaseline(
+  id = id,
+  invoiceType = invoiceType,
+  invoiceId = invoiceId,
+  invoiceNumberSnapshot = invoiceNumberSnapshot,
+  partyType = partyType,
+  partyId = partyId,
+  partyNameSnapshot = partyNameSnapshot,
+  originalInvoiceDate = originalInvoiceDate,
+  originalSubtotalPaise = originalSubtotalPaise,
+  originalDiscountAmountPaise = originalDiscountAmountPaise,
+  originalAdditionalChargesPaise = originalAdditionalChargesPaise,
+  originalCapitalizedChargesPaise = originalCapitalizedChargesPaise,
+  originalNonInventoryChargesPaise = originalNonInventoryChargesPaise,
+  originalTotalAmountPaise = originalTotalAmountPaise,
+  originalCogsOrLandedCostPaise = originalCogsOrLandedCostPaise,
+  provenance = provenance,
+  lineSummaryJson = lineSummaryJson,
+  createdAt = createdAt
+)
+
+fun FinancialAdjustmentEventEntity.toDomain() = FinancialAdjustmentEvent(
+  id = id,
+  eventType = eventType,
+  sourceEntityType = sourceEntityType,
+  sourceEntityId = sourceEntityId,
+  relatedPartyType = relatedPartyType,
+  relatedPartyId = relatedPartyId,
+  effectiveDate = effectiveDate,
+  originalTransactionDate = originalTransactionDate,
+  revenueDeltaPaise = revenueDeltaPaise,
+  purchaseDeltaPaise = purchaseDeltaPaise,
+  cogsDeltaPaise = cogsDeltaPaise,
+  nonInventoryExpenseDeltaPaise = nonInventoryExpenseDeltaPaise,
+  reason = reason,
+  operationReference = operationReference,
+  idempotencyKey = idempotencyKey,
+  createdAt = createdAt
+)
+
+fun FinancialOperationEntity.toDomain() = FinancialOperation(
+  id = id,
+  operationScope = operationScope,
+  idempotencyKey = idempotencyKey,
+  payloadHash = payloadHash,
+  status = status,
+  resultEntityType = resultEntityType,
+  resultEntityId = resultEntityId,
+  createdAt = createdAt
 )

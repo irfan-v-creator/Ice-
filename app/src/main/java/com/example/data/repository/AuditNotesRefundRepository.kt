@@ -16,6 +16,7 @@ import com.example.domain.model.AuditOperationType
 import com.example.domain.model.CreditDebitNote
 import com.example.domain.model.CreditDebitNoteType
 import com.example.domain.model.FinancialAuditLog
+import com.example.domain.model.FinancialOperationScope
 import com.example.domain.model.InvoiceStatus
 import com.example.domain.model.NoteStatus
 import com.example.domain.model.PartyType
@@ -101,6 +102,7 @@ class CreditDebitNoteRepository(
   private val purchaseDao = db.purchaseInvoiceDao()
   private val refundDao = db.refundRecordDao()
   private val auditDao = db.financialAuditLogDao()
+  private val operationDao = db.financialOperationDao()
 
   val allNotes: Flow<List<CreditDebitNote>> = noteDao.observeAll().map { list ->
     list.map { it.toDomain() }
@@ -146,9 +148,22 @@ class CreditDebitNoteRepository(
     idempotencyKey: String? = null
   ): Long = guardSessionMutation(mutationGate) {
     db.withTransaction {
-    if (!idempotencyKey.isNullOrBlank()) {
-      val existing = noteDao.getByIdempotencyKey(idempotencyKey.trim())
-      if (existing != null) return@withTransaction existing.id
+    val normalizedIdemKey = idempotencyKey?.trim()?.takeIf { it.isNotEmpty() }
+    val payloadHash = FinancialIdempotencyService.hashCanonicalPayload(
+      "NOTE|${noteType.name}|${partyType.name}|$partyId|$amountPaise|$issueDate|${linkedInvoiceId ?: ""}|${linkedReturnId ?: ""}|${reason.trim()}|${notes.trim()}|$applyToDues"
+    )
+    if (normalizedIdemKey != null) {
+      when (val check = FinancialIdempotencyService.checkExisting(
+        dao = operationDao,
+        scope = FinancialOperationScope.CREATE_CREDIT_DEBIT_NOTE,
+        idempotencyKey = normalizedIdemKey,
+        payloadHash = payloadHash
+      )) {
+        is IdempotencyCheckResult.ReplayExisting -> return@withTransaction check.resultEntityId
+        IdempotencyCheckResult.ProceedNew -> Unit
+      }
+      val legacyExisting = noteDao.getByIdempotencyKey(normalizedIdemKey)
+      if (legacyExisting != null) return@withTransaction legacyExisting.id
     }
 
     val cleanReason = reason.trim()
@@ -269,6 +284,15 @@ class CreditDebitNoteRepository(
         operationReference = noteNumber,
         createdAt = now
       )
+    )
+
+    FinancialIdempotencyService.recordCommitted(
+      dao = operationDao,
+      scope = FinancialOperationScope.CREATE_CREDIT_DEBIT_NOTE,
+      idempotencyKey = normalizedIdemKey,
+      payloadHash = payloadHash,
+      resultEntityType = "CREDIT_DEBIT_NOTE",
+      resultEntityId = noteId
     )
 
     noteId
@@ -617,7 +641,10 @@ fun SalesReturnItemEntity.toDomain() = SalesReturnItem(
   unitPricePaise = unitPricePaise,
   lineTotalPaise = lineTotalPaise,
   condition = condition,
-  restoredToSaleableStock = restoredToSaleableStock
+  restoredToSaleableStock = restoredToSaleableStock,
+  costConsumedPaise = costConsumedPaise,
+  costRestoredToSaleablePaise = costRestoredToSaleablePaise,
+  costNonSaleablePaise = costNonSaleablePaise
 )
 
 fun PurchaseReturnEntity.toDomain() = PurchaseReturn(

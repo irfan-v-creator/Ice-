@@ -149,3 +149,73 @@ enum class AuditOperationType(val displayName: String) {
   BACKUP_RESTORE("Backup Restore")
 }
 
+// ==========================================
+// Phase 1 (V6) Enums: Pricing, Cost Conservation, Provenance & Adjustment Events
+// ==========================================
+
+enum class CostProvenance(val displayName: String) {
+  EXACT_V6("Exact Landed Cost (V6)"),
+  LEGACY_V5_PIECE_COST("Legacy V5 Piece Cost"),
+  ZERO_VALUE_FREE_STOCK("Free / Promotional Stock (₹0)")
+}
+
+enum class PackSizeProvenance(val displayName: String) {
+  EXACT_V6("Exact Snapshot (V6)"),
+  RECOVERED_VERIFIABLE("Recovered from V5 Box Ratio"),
+  NOT_APPLICABLE_PIECE("Piece Unit (N/A)"),
+  UNAVAILABLE_LEGACY("Unavailable Legacy Snapshot")
+}
+
+enum class ChargeClassificationProvenance(val displayName: String) {
+  NONE("No Additional Charges"),
+  EXPLICIT_V6_CLASSIFIED("Classified (V6)"),
+  RECLASSIFIED_ZERO_VALUE_EXPENSE("Reclassified Zero-Value Expense"),
+  LEGACY_UNCLASSIFIED("Legacy V5 Unclassified Charges")
+}
+
+enum class PurchaseChargeCategory(val displayName: String, val capitalizeIntoInventory: Boolean) {
+  FREIGHT_INWARD("Freight / Transport Inward", true),
+  HANDLING_COLD_CHAIN("Handling / Ice / Packaging (Capitalized)", true),
+  NON_INVENTORY_EXPENSE("Non-Inventory / Misc Expense", false)
+}
+
+enum class FinancialAdjustmentEventType(val displayName: String) {
+  SALES_INVOICE_EDIT("Sales Invoice Edit Adjustment"),
+  SALES_INVOICE_CANCEL("Sales Invoice Cancellation"),
+  PURCHASE_INVOICE_EDIT("Purchase Invoice Edit Adjustment"),
+  PURCHASE_INVOICE_CANCEL("Purchase Invoice Cancellation"),
+  SALE_RETURN("Sales Return Adjustment"),
+  PURCHASE_RETURN("Purchase Return Adjustment"),
+  CREDIT_DEBIT_NOTE("Credit/Debit Note Adjustment"),
+  PAYMENT_REVERSAL("Payment Reversal"),
+  ZERO_VALUE_PURCHASE_FREIGHT_EXPENSE("Zero-Value Purchase Freight Expense")
+}
+
+enum class FinancialOperationScope(val displayName: String) {
+  CREATE_SALES_INVOICE("Create Sales Invoice"),
+  EDIT_SALES_INVOICE("Edit Sales Invoice"),
+  CANCEL_SALES_INVOICE("Cancel Sales Invoice"),
+  CREATE_PURCHASE_INVOICE("Create Purchase Invoice"),
+  EDIT_PURCHASE_INVOICE("Edit Purchase Invoice"),
+  CANCEL_PURCHASE_INVOICE("Cancel Purchase Invoice"),
+  CREATE_SALES_RETURN("Create Sales Return"),
+  CREATE_PURCHASE_RETURN("Create Purchase Return"),
+  RECORD_CUSTOMER_PAYMENT("Record Customer Payment"),
+  RECORD_SUPPLIER_PAYMENT("Record Supplier Payment"),
+  CREATE_CREDIT_DEBIT_NOTE("Create Credit/Debit Note"),
+  RECORD_EXPENSE("Record Expense")
+}
+
+enum class PricingSourceKind(val displayName: String) {
+  CUSTOMER_PIECE_OVERRIDE("Customer Piece Price"),
+  CUSTOMER_BOX_OVERRIDE("Customer Box Price"),
+  CUSTOMER_PIECE_DERIVED_BOX("Customer Box (Derived from Customer Piece × Pcs/Box)"),
+  SUPPLIER_PIECE_OVERRIDE("Supplier Piece Cost"),
+  SUPPLIER_BOX_OVERRIDE("Supplier Box Cost"),
+  SUPPLIER_PIECE_DERIVED_BOX("Supplier Box (Derived from Supplier Piece × Pcs/Box)"),
+  PRODUCT_DEFAULT_PIECE("Product Default Piece"),
+  PRODUCT_DEFAULT_BOX("Product Default Box"),
+  PRODUCT_PIECE_DERIVED_BOX("Product Box (Derived from Default Piece × Pcs/Box)"),
+  CARTON_DERIVED_FROM_BOX("Carton (Derived from Effective Box × Boxes/Carton)"),
+  MANUAL_OVERRIDE("Manual Rate Override")
+}

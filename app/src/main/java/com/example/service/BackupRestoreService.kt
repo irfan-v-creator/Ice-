@@ -9,7 +9,10 @@ import com.example.data.local.entity.CustomerPaymentReminderEntity
 import com.example.data.local.entity.CustomerPaymentReminderInvoiceEntity
 import com.example.data.local.entity.CustomerProductPriceEntity
 import com.example.data.local.entity.ExpenseEntity
+import com.example.data.local.entity.FinancialAdjustmentEventEntity
 import com.example.data.local.entity.FinancialAuditLogEntity
+import com.example.data.local.entity.FinancialInvoiceBaselineEntity
+import com.example.data.local.entity.FinancialOperationEntity
 import com.example.data.local.entity.PaymentAllocationEntity
 import com.example.data.local.entity.ProductBatchEntity
 import com.example.data.local.entity.ProductEntity
@@ -28,11 +31,16 @@ import com.example.data.local.entity.StockMovementEntity
 import com.example.data.local.entity.SubledgerEntryEntity
 import com.example.data.local.entity.SupplierEntity
 import com.example.domain.model.AuditOperationType
+import com.example.domain.model.ChargeClassificationProvenance
+import com.example.domain.model.CostProvenance
 import com.example.domain.model.CreditDebitNoteType
 import com.example.domain.model.DiscountType
 import com.example.domain.model.ExpenseCategory
+import com.example.domain.model.FinancialAdjustmentEventType
+import com.example.domain.model.FinancialOperationScope
 import com.example.domain.model.InvoiceStatus
 import com.example.domain.model.NoteStatus
+import com.example.domain.model.PackSizeProvenance
 import com.example.domain.model.PartyType
 import com.example.domain.model.PaymentAllocationType
 import com.example.domain.model.PaymentMethod
@@ -58,17 +66,20 @@ data class BackupValidationResult(
   val salesCount: Int,
   val purchaseCount: Int,
   val errorMessage: String? = null,
-  val schemaVersion: Int = 5,
+  val schemaVersion: Int = 6,
   val subledgerCount: Int = 0,
   val returnCount: Int = 0,
   val noteCount: Int = 0,
   val refundCount: Int = 0,
-  val auditLogCount: Int = 0
+  val auditLogCount: Int = 0,
+  val baselineCount: Int = 0,
+  val adjustmentEventCount: Int = 0,
+  val operationCount: Int = 0
 )
 
 object BackupRestoreService {
 
-  const val CURRENT_SCHEMA_VERSION = 5
+  const val CURRENT_SCHEMA_VERSION = 6
 
   suspend fun exportDatabaseFromDatabase(db: IceTrackDatabase): String {
     return exportDatabaseToJson(
@@ -96,12 +107,15 @@ object BackupRestoreService {
       purchaseReturnItems = db.purchaseReturnDao().getAllItemsSync(),
       creditDebitNotes = db.creditDebitNoteDao().getAllSync(),
       refundRecords = db.refundRecordDao().getAllSync(),
-      auditLogs = db.financialAuditLogDao().getAllSync()
+      auditLogs = db.financialAuditLogDao().getAllSync(),
+      baselines = db.financialInvoiceBaselineDao().getAllSync(),
+      adjustmentEvents = db.financialAdjustmentEventDao().getAllSync(),
+      financialOperations = db.financialOperationDao().getAllSync()
     )
   }
 
   /**
-   * Serializes the entire IceTrack SQLite database (all 25 tables, Schema V5) into a validated JSON backup string.
+   * Serializes the entire IceTrack SQLite database (all 28 tables, Schema V6) into a validated JSON backup string.
    */
   suspend fun exportDatabaseToJson(
     products: List<ProductEntity>,
@@ -128,7 +142,10 @@ object BackupRestoreService {
     purchaseReturnItems: List<PurchaseReturnItemEntity> = emptyList(),
     creditDebitNotes: List<CreditDebitNoteEntity> = emptyList(),
     refundRecords: List<RefundRecordEntity> = emptyList(),
-    auditLogs: List<FinancialAuditLogEntity> = emptyList()
+    auditLogs: List<FinancialAuditLogEntity> = emptyList(),
+    baselines: List<FinancialInvoiceBaselineEntity> = emptyList(),
+    adjustmentEvents: List<FinancialAdjustmentEventEntity> = emptyList(),
+    financialOperations: List<FinancialOperationEntity> = emptyList()
   ): String {
     val root = linkedMapOf<String, Any?>(
       "app" to "IceTrack",
@@ -142,6 +159,8 @@ object BackupRestoreService {
           "category" to it.category,
           "defaultPurchasePricePaise" to it.defaultPurchasePricePaise,
           "defaultSellingPricePaise" to it.defaultSellingPricePaise,
+          "defaultPurchasePricePerBoxPaise" to it.defaultPurchasePricePerBoxPaise,
+          "defaultSellingPricePerBoxPaise" to it.defaultSellingPricePerBoxPaise,
           "minStockLevelPieces" to it.minStockLevelPieces,
           "isActive" to it.isActive,
           "createdAt" to it.createdAt,
@@ -163,6 +182,7 @@ object BackupRestoreService {
           "supplierId" to it.supplierId,
           "supplierProductCode" to it.supplierProductCode,
           "purchaseCostPaise" to it.purchaseCostPaise,
+          "purchaseCostPerBoxPaise" to it.purchaseCostPerBoxPaise,
           "isPreferredSupplier" to it.isPreferredSupplier
         )
       },
@@ -203,7 +223,8 @@ object BackupRestoreService {
           "id" to it.id,
           "customerId" to it.customerId,
           "productId" to it.productId,
-          "customSellingPricePaise" to it.customSellingPricePaise
+          "customSellingPricePaise" to it.customSellingPricePaise,
+          "customSellingPricePerBoxPaise" to it.customSellingPricePerBoxPaise
         )
       },
       "product_batches" to batches.map {
@@ -217,6 +238,9 @@ object BackupRestoreService {
           "initialQuantityPieces" to it.initialQuantityPieces,
           "currentQuantityPieces" to it.currentQuantityPieces,
           "purchaseCostPerPiecePaise" to it.purchaseCostPerPiecePaise,
+          "initialTotalPurchaseCostPaise" to it.initialTotalPurchaseCostPaise,
+          "remainingTotalCostPaise" to it.remainingTotalCostPaise,
+          "costProvenance" to it.costProvenance.name,
           "isActive" to it.isActive,
           "createdAt" to it.createdAt
         )
@@ -262,7 +286,13 @@ object BackupRestoreService {
           "updatedAt" to it.updatedAt,
           "partyNameSnapshot" to it.partyNameSnapshot,
           "partyPhoneSnapshot" to it.partyPhoneSnapshot,
-          "partyAddressSnapshot" to it.partyAddressSnapshot
+          "partyAddressSnapshot" to it.partyAddressSnapshot,
+          "capitalizedAcquisitionChargesPaise" to it.capitalizedAcquisitionChargesPaise,
+          "nonInventoryChargesPaise" to it.nonInventoryChargesPaise,
+          "chargeClassificationProvenance" to it.chargeClassificationProvenance.name,
+          "originalTotalAmountPaise" to it.originalTotalAmountPaise,
+          "originalInvoiceDate" to it.originalInvoiceDate,
+          "idempotencyKey" to it.idempotencyKey
         )
       },
       "purchase_invoice_items" to purchaseItems.map {
@@ -279,7 +309,16 @@ object BackupRestoreService {
           "unitType" to it.unitType.name,
           "unitQuantity" to it.unitQuantity,
           "unitRatePaise" to it.unitRatePaise,
-          "itemDiscountPaise" to it.itemDiscountPaise
+          "itemDiscountPaise" to it.itemDiscountPaise,
+          "allocatedInvoiceDiscountPaise" to it.allocatedInvoiceDiscountPaise,
+          "allocatedAcquisitionChargePaise" to it.allocatedAcquisitionChargePaise,
+          "effectiveLandedTotalCostPaise" to it.effectiveLandedTotalCostPaise,
+          "nonInventoryExpenseReclassifiedPaise" to it.nonInventoryExpenseReclassifiedPaise,
+          "piecesPerBoxSnapshot" to it.piecesPerBoxSnapshot,
+          "boxesPerCartonSnapshot" to it.boxesPerCartonSnapshot,
+          "packSizeProvenance" to it.packSizeProvenance.name,
+          "returnedQuantityPieces" to it.returnedQuantityPieces,
+          "returnedCreditAmountPaise" to it.returnedCreditAmountPaise
         )
       },
       "sales_invoices" to sales.map {
@@ -308,7 +347,10 @@ object BackupRestoreService {
           "updatedAt" to it.updatedAt,
           "partyNameSnapshot" to it.partyNameSnapshot,
           "partyPhoneSnapshot" to it.partyPhoneSnapshot,
-          "partyAddressSnapshot" to it.partyAddressSnapshot
+          "partyAddressSnapshot" to it.partyAddressSnapshot,
+          "originalTotalAmountPaise" to it.originalTotalAmountPaise,
+          "originalInvoiceDate" to it.originalInvoiceDate,
+          "idempotencyKey" to it.idempotencyKey
         )
       },
       "sales_invoice_items" to salesItems.map {
@@ -324,7 +366,23 @@ object BackupRestoreService {
           "unitType" to it.unitType.name,
           "unitQuantity" to it.unitQuantity,
           "unitRatePaise" to it.unitRatePaise,
-          "itemDiscountPaise" to it.itemDiscountPaise
+          "itemDiscountPaise" to it.itemDiscountPaise,
+          "lineGroupId" to it.lineGroupId,
+          "logicalUnitType" to it.logicalUnitType.name,
+          "logicalUnitQuantity" to it.logicalUnitQuantity,
+          "logicalUnitRatePaise" to it.logicalUnitRatePaise,
+          "allocatedInvoiceDiscountPaise" to it.allocatedInvoiceDiscountPaise,
+          "netRefundableLineTotalPaise" to it.netRefundableLineTotalPaise,
+          "allocatedCogsPaise" to it.allocatedCogsPaise,
+          "cogsProvenance" to it.cogsProvenance.name,
+          "piecesPerBoxSnapshot" to it.piecesPerBoxSnapshot,
+          "boxesPerCartonSnapshot" to it.boxesPerCartonSnapshot,
+          "packSizeProvenance" to it.packSizeProvenance.name,
+          "returnedQuantityPieces" to it.returnedQuantityPieces,
+          "returnedCreditAmountPaise" to it.returnedCreditAmountPaise,
+          "returnedTotalCogsConsumedPaise" to it.returnedTotalCogsConsumedPaise,
+          "returnedSaleableCogsRestoredPaise" to it.returnedSaleableCogsRestoredPaise,
+          "returnedNonSaleableCogsPaise" to it.returnedNonSaleableCogsPaise
         )
       },
       "sales_returns" to salesReturns.map {
@@ -357,7 +415,10 @@ object BackupRestoreService {
           "unitPricePaise" to it.unitPricePaise,
           "lineTotalPaise" to it.lineTotalPaise,
           "condition" to it.condition.name,
-          "restoredToSaleableStock" to it.restoredToSaleableStock
+          "restoredToSaleableStock" to it.restoredToSaleableStock,
+          "costConsumedPaise" to it.costConsumedPaise,
+          "costRestoredToSaleablePaise" to it.costRestoredToSaleablePaise,
+          "costNonSaleablePaise" to it.costNonSaleablePaise
         )
       },
       "purchase_returns" to purchaseReturns.map {
@@ -479,7 +540,8 @@ object BackupRestoreService {
           "referenceNumber" to it.referenceNumber,
           "notes" to it.notes,
           "createdAt" to it.createdAt,
-          "deletedAt" to it.deletedAt
+          "deletedAt" to it.deletedAt,
+          "idempotencyKey" to it.idempotencyKey
         )
       },
       "customer_payment_reminders" to reminders.map {
@@ -534,6 +596,60 @@ object BackupRestoreService {
           "operationReference" to it.operationReference,
           "createdAt" to it.createdAt
         )
+      },
+      "financial_invoice_baselines" to baselines.map {
+        linkedMapOf(
+          "id" to it.id,
+          "invoiceType" to it.invoiceType,
+          "invoiceId" to it.invoiceId,
+          "invoiceNumberSnapshot" to it.invoiceNumberSnapshot,
+          "partyType" to it.partyType.name,
+          "partyId" to it.partyId,
+          "partyNameSnapshot" to it.partyNameSnapshot,
+          "originalInvoiceDate" to it.originalInvoiceDate,
+          "originalSubtotalPaise" to it.originalSubtotalPaise,
+          "originalDiscountAmountPaise" to it.originalDiscountAmountPaise,
+          "originalAdditionalChargesPaise" to it.originalAdditionalChargesPaise,
+          "originalCapitalizedChargesPaise" to it.originalCapitalizedChargesPaise,
+          "originalNonInventoryChargesPaise" to it.originalNonInventoryChargesPaise,
+          "originalTotalAmountPaise" to it.originalTotalAmountPaise,
+          "originalCogsOrLandedCostPaise" to it.originalCogsOrLandedCostPaise,
+          "provenance" to it.provenance,
+          "lineSummaryJson" to it.lineSummaryJson,
+          "createdAt" to it.createdAt
+        )
+      },
+      "financial_adjustment_events" to adjustmentEvents.map {
+        linkedMapOf(
+          "id" to it.id,
+          "eventType" to it.eventType.name,
+          "sourceEntityType" to it.sourceEntityType,
+          "sourceEntityId" to it.sourceEntityId,
+          "relatedPartyType" to it.relatedPartyType?.name,
+          "relatedPartyId" to it.relatedPartyId,
+          "effectiveDate" to it.effectiveDate,
+          "originalTransactionDate" to it.originalTransactionDate,
+          "revenueDeltaPaise" to it.revenueDeltaPaise,
+          "purchaseDeltaPaise" to it.purchaseDeltaPaise,
+          "cogsDeltaPaise" to it.cogsDeltaPaise,
+          "nonInventoryExpenseDeltaPaise" to it.nonInventoryExpenseDeltaPaise,
+          "reason" to it.reason,
+          "operationReference" to it.operationReference,
+          "idempotencyKey" to it.idempotencyKey,
+          "createdAt" to it.createdAt
+        )
+      },
+      "financial_operations" to financialOperations.map {
+        linkedMapOf(
+          "id" to it.id,
+          "operationScope" to it.operationScope.name,
+          "idempotencyKey" to it.idempotencyKey,
+          "payloadHash" to it.payloadHash,
+          "status" to it.status,
+          "resultEntityType" to it.resultEntityType,
+          "resultEntityId" to it.resultEntityId,
+          "createdAt" to it.createdAt
+        )
       }
     )
 
@@ -574,7 +690,8 @@ object BackupRestoreService {
         "sales_returns", "sales_return_items", "purchase_returns", "purchase_return_items",
         "subledger_entries", "payment_allocations", "credit_debit_notes", "refund_records",
         "expenses", "customer_payment_reminders", "customer_payment_reminder_invoices",
-        "app_settings", "financial_audit_logs"
+        "app_settings", "financial_audit_logs",
+        "financial_invoice_baselines", "financial_adjustment_events", "financial_operations"
       )
       for (key in tableKeys) {
         arraySize(key)
@@ -595,7 +712,10 @@ object BackupRestoreService {
         returnCount = salesReturnsCount + purchaseReturnsCount,
         noteCount = arraySize("credit_debit_notes"),
         refundCount = arraySize("refund_records"),
-        auditLogCount = arraySize("financial_audit_logs")
+        auditLogCount = arraySize("financial_audit_logs"),
+        baselineCount = arraySize("financial_invoice_baselines"),
+        adjustmentEventCount = arraySize("financial_adjustment_events"),
+        operationCount = arraySize("financial_operations")
       )
     } catch (e: Exception) {
       BackupValidationResult(false, 0, 0, 0, 0, 0, "Malformed JSON: ${e.message}")
@@ -603,7 +723,7 @@ object BackupRestoreService {
   }
 
   /**
-   * Atomically restores all 25 tables from a validated IceTrack backup JSON inside a single database transaction,
+   * Atomically restores all 28 tables from a validated IceTrack backup JSON inside a single database transaction,
    * preserving primary keys and foreign keys in strict topological order, then records a BACKUP_RESTORE audit entry.
    */
   suspend fun restoreDatabaseFromJson(
@@ -640,6 +760,9 @@ object BackupRestoreService {
     fun Map<String, Any?>.intVal(k: String, default: Int = 0): Int =
       (this[k] as? Number)?.toInt() ?: default
 
+    fun Map<String, Any?>.intOrNull(k: String): Int? =
+      (this[k] as? Number)?.toInt()
+
     fun Map<String, Any?>.boolVal(k: String, default: Boolean = false): Boolean =
       (this[k] as? Boolean) ?: default
 
@@ -656,6 +779,9 @@ object BackupRestoreService {
     db.withTransaction {
       val writableDb = db.openHelper.writableDatabase
       val deleteOrder = listOf(
+        "financial_operations",
+        "financial_adjustment_events",
+        "financial_invoice_baselines",
         "customer_payment_reminder_invoices",
         "customer_payment_reminders",
         "financial_audit_logs",
@@ -700,7 +826,9 @@ object BackupRestoreService {
             minStockLevelPieces = r.intVal("minStockLevelPieces"),
             isActive = r.boolVal("isActive", true),
             createdAt = r.lng("createdAt", System.currentTimeMillis()),
-            deletedAt = r.lngOrNull("deletedAt")
+            deletedAt = r.lngOrNull("deletedAt"),
+            defaultPurchasePricePerBoxPaise = r.lngOrNull("defaultPurchasePricePerBoxPaise"),
+            defaultSellingPricePerBoxPaise = r.lngOrNull("defaultSellingPricePerBoxPaise")
           )
         )
       }
@@ -762,7 +890,8 @@ object BackupRestoreService {
             referenceNumber = r.str("referenceNumber"),
             notes = r.str("notes"),
             createdAt = r.lng("createdAt", System.currentTimeMillis()),
-            deletedAt = r.lngOrNull("deletedAt")
+            deletedAt = r.lngOrNull("deletedAt"),
+            idempotencyKey = r.strOrNull("idempotencyKey")
           )
         )
       }
@@ -788,8 +917,9 @@ object BackupRestoreService {
             productId = r.lng("productId"),
             supplierId = r.lng("supplierId"),
             supplierProductCode = r.str("supplierProductCode"),
-            purchaseCostPaise = r.lng("purchaseCostPaise"),
-            isPreferredSupplier = r.boolVal("isPreferredSupplier", false)
+            purchaseCostPaise = r.lngOrNull("purchaseCostPaise"),
+            isPreferredSupplier = r.boolVal("isPreferredSupplier", false),
+            purchaseCostPerBoxPaise = r.lngOrNull("purchaseCostPerBoxPaise")
           )
         )
       }
@@ -801,7 +931,8 @@ object BackupRestoreService {
             id = r.lng("id"),
             customerId = r.lng("customerId"),
             productId = r.lng("productId"),
-            customSellingPricePaise = r.lng("customSellingPricePaise")
+            customSellingPricePaise = r.lngOrNull("customSellingPricePaise"),
+            customSellingPricePerBoxPaise = r.lngOrNull("customSellingPricePerBoxPaise")
           )
         )
       }
@@ -809,6 +940,14 @@ object BackupRestoreService {
       // 3. Batches & Stock Movements
       val batchDao = db.productBatchDao()
       rows("product_batches").forEach { r ->
+        val initQty = r.intVal("initialQuantityPieces")
+        val currQty = r.intVal("currentQuantityPieces")
+        val costPerPc = r.lng("purchaseCostPerPiecePaise")
+        val defaultCostProv = if (validation.schemaVersion < 6) {
+          CostProvenance.LEGACY_V5_PIECE_COST
+        } else {
+          CostProvenance.EXACT_V6
+        }
         batchDao.insert(
           ProductBatchEntity(
             id = r.lng("id"),
@@ -817,11 +956,16 @@ object BackupRestoreService {
             purchaseInvoiceId = r.lngOrNull("purchaseInvoiceId"),
             purchaseDate = r.lng("purchaseDate"),
             expiryDate = r.lng("expiryDate"),
-            initialQuantityPieces = r.intVal("initialQuantityPieces"),
-            currentQuantityPieces = r.intVal("currentQuantityPieces"),
-            purchaseCostPerPiecePaise = r.lng("purchaseCostPerPiecePaise"),
+            initialQuantityPieces = initQty,
+            currentQuantityPieces = currQty,
+            purchaseCostPerPiecePaise = costPerPc,
             isActive = r.boolVal("isActive", true),
-            createdAt = r.lng("createdAt", System.currentTimeMillis())
+            createdAt = r.lng("createdAt", System.currentTimeMillis()),
+            initialTotalPurchaseCostPaise = r.lngOrNull("initialTotalPurchaseCostPaise")
+              ?: (initQty.toLong() * costPerPc),
+            remainingTotalCostPaise = r.lngOrNull("remainingTotalCostPaise")
+              ?: (currQty.toLong() * costPerPc),
+            costProvenance = r.enumVal("costProvenance", defaultCostProv, CostProvenance::valueOf)
           )
         )
       }
@@ -846,44 +990,80 @@ object BackupRestoreService {
       }
 
       // 4. Purchase & Sales Invoices + Items
+      val restoredPurchaseInvoices = mutableListOf<PurchaseInvoiceEntity>()
       val purchaseDao = db.purchaseInvoiceDao()
       rows("purchase_invoices").forEach { r ->
         val total = r.lng("totalAmountPaise")
+        val invDate = r.lng("invoiceDate")
         val created = r.lng("createdAt", System.currentTimeMillis())
-        purchaseDao.insert(
-          PurchaseInvoiceEntity(
-            id = r.lng("id"),
-            invoiceNumber = r.str("invoiceNumber"),
-            supplierId = r.lng("supplierId"),
-            invoiceDate = r.lng("invoiceDate"),
-            dueDate = r.lng("dueDate"),
-            totalAmountPaise = total,
-            paidAmountPaise = r.lng("paidAmountPaise"),
-            paymentStatus = r.enumVal("paymentStatus", PaymentStatus.UNPAID, PaymentStatus::valueOf),
-            paymentMethod = r.enumOrNull("paymentMethod", PaymentMethod::valueOf),
-            notes = r.str("notes"),
-            isConfirmed = r.boolVal("isConfirmed", true),
-            createdAt = created,
-            subtotalPaise = r.lngOrNull("subtotalPaise") ?: total,
-            discountType = r.enumVal("discountType", DiscountType.NONE, DiscountType::valueOf),
-            discountValueRaw = r.lng("discountValueRaw"),
-            discountAmountPaise = r.lng("discountAmountPaise"),
-            additionalChargesPaise = r.lng("additionalChargesPaise"),
-            invoiceStatus = r.enumVal("invoiceStatus", InvoiceStatus.ACTIVE, InvoiceStatus::valueOf),
-            cancelledAt = r.lngOrNull("cancelledAt"),
-            cancellationReason = r.strOrNull("cancellationReason"),
-            revisionVersion = r.intVal("revisionVersion", 1),
-            updatedAt = r.lng("updatedAt", created),
-            partyNameSnapshot = r.str("partyNameSnapshot"),
-            partyPhoneSnapshot = r.str("partyPhoneSnapshot"),
-            partyAddressSnapshot = r.str("partyAddressSnapshot")
-          )
+        val addCharges = r.lng("additionalChargesPaise")
+        val defaultChargeProv = if (addCharges > 0L) {
+          if (validation.schemaVersion < 6) ChargeClassificationProvenance.LEGACY_UNCLASSIFIED else ChargeClassificationProvenance.EXPLICIT_V6_CLASSIFIED
+        } else {
+          ChargeClassificationProvenance.NONE
+        }
+        val entity = PurchaseInvoiceEntity(
+          id = r.lng("id"),
+          invoiceNumber = r.str("invoiceNumber"),
+          supplierId = r.lng("supplierId"),
+          invoiceDate = invDate,
+          dueDate = r.lng("dueDate"),
+          totalAmountPaise = total,
+          paidAmountPaise = r.lng("paidAmountPaise"),
+          paymentStatus = r.enumVal("paymentStatus", PaymentStatus.UNPAID, PaymentStatus::valueOf),
+          paymentMethod = r.enumOrNull("paymentMethod", PaymentMethod::valueOf),
+          notes = r.str("notes"),
+          isConfirmed = r.boolVal("isConfirmed", true),
+          createdAt = created,
+          subtotalPaise = r.lngOrNull("subtotalPaise") ?: total,
+          discountType = r.enumVal("discountType", DiscountType.NONE, DiscountType::valueOf),
+          discountValueRaw = r.lng("discountValueRaw"),
+          discountAmountPaise = r.lng("discountAmountPaise"),
+          additionalChargesPaise = addCharges,
+          invoiceStatus = r.enumVal("invoiceStatus", InvoiceStatus.ACTIVE, InvoiceStatus::valueOf),
+          cancelledAt = r.lngOrNull("cancelledAt"),
+          cancellationReason = r.strOrNull("cancellationReason"),
+          revisionVersion = r.intVal("revisionVersion", 1),
+          updatedAt = r.lng("updatedAt", created),
+          partyNameSnapshot = r.str("partyNameSnapshot"),
+          partyPhoneSnapshot = r.str("partyPhoneSnapshot"),
+          partyAddressSnapshot = r.str("partyAddressSnapshot"),
+          capitalizedAcquisitionChargesPaise = r.lng("capitalizedAcquisitionChargesPaise"),
+          nonInventoryChargesPaise = r.lngOrNull("nonInventoryChargesPaise")
+            ?: if (validation.schemaVersion < 6) addCharges else 0L,
+          chargeClassificationProvenance = r.enumVal(
+            "chargeClassificationProvenance",
+            defaultChargeProv,
+            ChargeClassificationProvenance::valueOf
+          ),
+          originalTotalAmountPaise = r.lngOrNull("originalTotalAmountPaise") ?: total,
+          originalInvoiceDate = r.lngOrNull("originalInvoiceDate") ?: invDate,
+          idempotencyKey = r.strOrNull("idempotencyKey")
         )
+        restoredPurchaseInvoices.add(entity)
+        purchaseDao.insert(entity)
       }
 
       val purchaseItems = rows("purchase_invoice_items").map { r ->
         val qty = r.intVal("quantityPieces")
         val cost = r.lng("costPerPiecePaise")
+        val lineTotal = r.lng("lineTotalPaise")
+        val unitType = r.enumVal("unitType", UnitType.PIECE, UnitType::valueOf)
+        val unitQty = r.intVal("unitQuantity", qty)
+        val (recoveredPcsPerBox, recoveredPackProv) = if (r.containsKey("packSizeProvenance")) {
+          r.intOrNull("piecesPerBoxSnapshot") to r.enumVal(
+            "packSizeProvenance",
+            PackSizeProvenance.UNAVAILABLE_LEGACY,
+            PackSizeProvenance::valueOf
+          )
+        } else {
+          when {
+            unitType == UnitType.PIECE -> null to PackSizeProvenance.NOT_APPLICABLE_PIECE
+            unitType == UnitType.BOX && unitQty > 0 && qty > 0 && qty % unitQty == 0 ->
+              (qty / unitQty) to PackSizeProvenance.RECOVERED_VERIFIABLE
+            else -> null to PackSizeProvenance.UNAVAILABLE_LEGACY
+          }
+        }
         PurchaseInvoiceItemEntity(
           id = r.lng("id"),
           purchaseInvoiceId = r.lng("purchaseInvoiceId"),
@@ -892,54 +1072,91 @@ object BackupRestoreService {
           expiryDate = r.lng("expiryDate"),
           quantityPieces = qty,
           costPerPiecePaise = cost,
-          lineTotalPaise = r.lng("lineTotalPaise"),
+          lineTotalPaise = lineTotal,
           productNameSnapshot = r.str("productNameSnapshot"),
-          unitType = r.enumVal("unitType", UnitType.PIECE, UnitType::valueOf),
-          unitQuantity = r.intVal("unitQuantity", qty),
+          unitType = unitType,
+          unitQuantity = unitQty,
           unitRatePaise = r.lng("unitRatePaise", cost),
-          itemDiscountPaise = r.lng("itemDiscountPaise")
+          itemDiscountPaise = r.lng("itemDiscountPaise"),
+          allocatedInvoiceDiscountPaise = r.lng("allocatedInvoiceDiscountPaise"),
+          allocatedAcquisitionChargePaise = r.lng("allocatedAcquisitionChargePaise"),
+          effectiveLandedTotalCostPaise = r.lngOrNull("effectiveLandedTotalCostPaise") ?: lineTotal,
+          nonInventoryExpenseReclassifiedPaise = r.lng("nonInventoryExpenseReclassifiedPaise"),
+          piecesPerBoxSnapshot = recoveredPcsPerBox,
+          boxesPerCartonSnapshot = r.intOrNull("boxesPerCartonSnapshot"),
+          packSizeProvenance = recoveredPackProv,
+          returnedQuantityPieces = r.intVal("returnedQuantityPieces"),
+          returnedCreditAmountPaise = r.lng("returnedCreditAmountPaise")
         )
       }
       if (purchaseItems.isNotEmpty()) db.purchaseInvoiceItemDao().insertAll(purchaseItems)
 
+      val restoredSalesInvoices = mutableListOf<SalesInvoiceEntity>()
       val salesDao = db.salesInvoiceDao()
       rows("sales_invoices").forEach { r ->
         val total = r.lng("totalAmountPaise")
+        val invDate = r.lng("invoiceDate")
         val created = r.lng("createdAt", System.currentTimeMillis())
-        salesDao.insert(
-          SalesInvoiceEntity(
-            id = r.lng("id"),
-            invoiceNumber = r.str("invoiceNumber"),
-            customerId = r.lng("customerId"),
-            invoiceDate = r.lng("invoiceDate"),
-            dueDate = r.lng("dueDate"),
-            totalAmountPaise = total,
-            paidAmountPaise = r.lng("paidAmountPaise"),
-            paymentStatus = r.enumVal("paymentStatus", PaymentStatus.UNPAID, PaymentStatus::valueOf),
-            paymentMethod = r.enumOrNull("paymentMethod", PaymentMethod::valueOf),
-            notes = r.str("notes"),
-            isConfirmed = r.boolVal("isConfirmed", true),
-            createdAt = created,
-            subtotalPaise = r.lngOrNull("subtotalPaise") ?: total,
-            discountType = r.enumVal("discountType", DiscountType.NONE, DiscountType::valueOf),
-            discountValueRaw = r.lng("discountValueRaw"),
-            discountAmountPaise = r.lng("discountAmountPaise"),
-            additionalChargesPaise = r.lng("additionalChargesPaise"),
-            invoiceStatus = r.enumVal("invoiceStatus", InvoiceStatus.ACTIVE, InvoiceStatus::valueOf),
-            cancelledAt = r.lngOrNull("cancelledAt"),
-            cancellationReason = r.strOrNull("cancellationReason"),
-            revisionVersion = r.intVal("revisionVersion", 1),
-            updatedAt = r.lng("updatedAt", created),
-            partyNameSnapshot = r.str("partyNameSnapshot"),
-            partyPhoneSnapshot = r.str("partyPhoneSnapshot"),
-            partyAddressSnapshot = r.str("partyAddressSnapshot")
-          )
+        val entity = SalesInvoiceEntity(
+          id = r.lng("id"),
+          invoiceNumber = r.str("invoiceNumber"),
+          customerId = r.lng("customerId"),
+          invoiceDate = invDate,
+          dueDate = r.lng("dueDate"),
+          totalAmountPaise = total,
+          paidAmountPaise = r.lng("paidAmountPaise"),
+          paymentStatus = r.enumVal("paymentStatus", PaymentStatus.UNPAID, PaymentStatus::valueOf),
+          paymentMethod = r.enumOrNull("paymentMethod", PaymentMethod::valueOf),
+          notes = r.str("notes"),
+          isConfirmed = r.boolVal("isConfirmed", true),
+          createdAt = created,
+          subtotalPaise = r.lngOrNull("subtotalPaise") ?: total,
+          discountType = r.enumVal("discountType", DiscountType.NONE, DiscountType::valueOf),
+          discountValueRaw = r.lng("discountValueRaw"),
+          discountAmountPaise = r.lng("discountAmountPaise"),
+          additionalChargesPaise = r.lng("additionalChargesPaise"),
+          invoiceStatus = r.enumVal("invoiceStatus", InvoiceStatus.ACTIVE, InvoiceStatus::valueOf),
+          cancelledAt = r.lngOrNull("cancelledAt"),
+          cancellationReason = r.strOrNull("cancellationReason"),
+          revisionVersion = r.intVal("revisionVersion", 1),
+          updatedAt = r.lng("updatedAt", created),
+          partyNameSnapshot = r.str("partyNameSnapshot"),
+          partyPhoneSnapshot = r.str("partyPhoneSnapshot"),
+          partyAddressSnapshot = r.str("partyAddressSnapshot"),
+          originalTotalAmountPaise = r.lngOrNull("originalTotalAmountPaise") ?: total,
+          originalInvoiceDate = r.lngOrNull("originalInvoiceDate") ?: invDate,
+          idempotencyKey = r.strOrNull("idempotencyKey")
         )
+        restoredSalesInvoices.add(entity)
+        salesDao.insert(entity)
       }
 
       val salesItems = rows("sales_invoice_items").map { r ->
         val qty = r.intVal("quantityPieces")
         val price = r.lng("unitPricePaise")
+        val lineTotal = r.lng("lineTotalPaise")
+        val unitType = r.enumVal("unitType", UnitType.PIECE, UnitType::valueOf)
+        val unitQty = r.intVal("unitQuantity", qty)
+        val unitRate = r.lng("unitRatePaise", price)
+        val (recoveredPcsPerBox, recoveredPackProv) = if (r.containsKey("packSizeProvenance")) {
+          r.intOrNull("piecesPerBoxSnapshot") to r.enumVal(
+            "packSizeProvenance",
+            PackSizeProvenance.UNAVAILABLE_LEGACY,
+            PackSizeProvenance::valueOf
+          )
+        } else {
+          when {
+            unitType == UnitType.PIECE -> null to PackSizeProvenance.NOT_APPLICABLE_PIECE
+            unitType == UnitType.BOX && unitQty > 0 && qty > 0 && qty % unitQty == 0 ->
+              (qty / unitQty) to PackSizeProvenance.RECOVERED_VERIFIABLE
+            else -> null to PackSizeProvenance.UNAVAILABLE_LEGACY
+          }
+        }
+        val defaultCogsProv = if (validation.schemaVersion < 6) {
+          CostProvenance.LEGACY_V5_PIECE_COST
+        } else {
+          CostProvenance.EXACT_V6
+        }
         SalesInvoiceItemEntity(
           id = r.lng("id"),
           salesInvoiceId = r.lng("salesInvoiceId"),
@@ -947,12 +1164,28 @@ object BackupRestoreService {
           batchId = r.lng("batchId"),
           quantityPieces = qty,
           unitPricePaise = price,
-          lineTotalPaise = r.lng("lineTotalPaise"),
+          lineTotalPaise = lineTotal,
           productNameSnapshot = r.str("productNameSnapshot"),
-          unitType = r.enumVal("unitType", UnitType.PIECE, UnitType::valueOf),
-          unitQuantity = r.intVal("unitQuantity", qty),
-          unitRatePaise = r.lng("unitRatePaise", price),
-          itemDiscountPaise = r.lng("itemDiscountPaise")
+          unitType = unitType,
+          unitQuantity = unitQty,
+          unitRatePaise = unitRate,
+          itemDiscountPaise = r.lng("itemDiscountPaise"),
+          lineGroupId = r.str("lineGroupId"),
+          logicalUnitType = r.enumVal("logicalUnitType", unitType, UnitType::valueOf),
+          logicalUnitQuantity = r.intVal("logicalUnitQuantity", unitQty),
+          logicalUnitRatePaise = r.lng("logicalUnitRatePaise", unitRate),
+          allocatedInvoiceDiscountPaise = r.lng("allocatedInvoiceDiscountPaise"),
+          netRefundableLineTotalPaise = r.lngOrNull("netRefundableLineTotalPaise") ?: lineTotal,
+          allocatedCogsPaise = r.lng("allocatedCogsPaise"),
+          cogsProvenance = r.enumVal("cogsProvenance", defaultCogsProv, CostProvenance::valueOf),
+          piecesPerBoxSnapshot = recoveredPcsPerBox,
+          boxesPerCartonSnapshot = r.intOrNull("boxesPerCartonSnapshot"),
+          packSizeProvenance = recoveredPackProv,
+          returnedQuantityPieces = r.intVal("returnedQuantityPieces"),
+          returnedCreditAmountPaise = r.lng("returnedCreditAmountPaise"),
+          returnedTotalCogsConsumedPaise = r.lng("returnedTotalCogsConsumedPaise"),
+          returnedSaleableCogsRestoredPaise = r.lng("returnedSaleableCogsRestoredPaise"),
+          returnedNonSaleableCogsPaise = r.lng("returnedNonSaleableCogsPaise")
         )
       }
       if (salesItems.isNotEmpty()) db.salesInvoiceItemDao().insertAll(salesItems)
@@ -992,7 +1225,10 @@ object BackupRestoreService {
           unitPricePaise = r.lng("unitPricePaise"),
           lineTotalPaise = r.lng("lineTotalPaise"),
           condition = condition,
-          restoredToSaleableStock = r.boolVal("restoredToSaleableStock", condition.isSaleable)
+          restoredToSaleableStock = r.boolVal("restoredToSaleableStock", condition.isSaleable),
+          costConsumedPaise = r.lng("costConsumedPaise"),
+          costRestoredToSaleablePaise = r.lng("costRestoredToSaleablePaise"),
+          costNonSaleablePaise = r.lng("costNonSaleablePaise")
         )
       }
       if (srItems.isNotEmpty()) salesReturnDao.insertItems(srItems)
@@ -1167,7 +1403,139 @@ object BackupRestoreService {
       }
       if (remInvs.isNotEmpty()) reminderDao.insertReminderInvoices(remInvs)
 
-      // 8. Historical Audit Logs + New BACKUP_RESTORE Audit Entry
+      // 8. V6 Baselines, Adjustment Events & Idempotency Operations
+      val baselineDao = db.financialInvoiceBaselineDao()
+      val baselineRows = rows("financial_invoice_baselines")
+      if (baselineRows.isNotEmpty()) {
+        baselineRows.forEach { r ->
+          baselineDao.insert(
+            FinancialInvoiceBaselineEntity(
+              id = r.lng("id"),
+              invoiceType = r.str("invoiceType"),
+              invoiceId = r.lng("invoiceId"),
+              invoiceNumberSnapshot = r.str("invoiceNumberSnapshot"),
+              partyType = r.enumVal("partyType", PartyType.CUSTOMER, PartyType::valueOf),
+              partyId = r.lng("partyId"),
+              partyNameSnapshot = r.str("partyNameSnapshot"),
+              originalInvoiceDate = r.lng("originalInvoiceDate"),
+              originalSubtotalPaise = r.lng("originalSubtotalPaise"),
+              originalDiscountAmountPaise = r.lng("originalDiscountAmountPaise"),
+              originalAdditionalChargesPaise = r.lng("originalAdditionalChargesPaise"),
+              originalCapitalizedChargesPaise = r.lng("originalCapitalizedChargesPaise"),
+              originalNonInventoryChargesPaise = r.lng("originalNonInventoryChargesPaise"),
+              originalTotalAmountPaise = r.lng("originalTotalAmountPaise"),
+              originalCogsOrLandedCostPaise = r.lng("originalCogsOrLandedCostPaise"),
+              provenance = r.str("provenance", "EXACT_V6"),
+              lineSummaryJson = r.str("lineSummaryJson", "[]"),
+              createdAt = r.lng("createdAt", System.currentTimeMillis())
+            )
+          )
+        }
+      } else {
+        // Backward-compatible V1-V5 backup synthesis of baselines
+        restoredSalesInvoices.forEach { inv ->
+          val provenance = if (inv.revisionVersion > 1 || inv.invoiceStatus == InvoiceStatus.CANCELLED) {
+            "LEGACY_V5_PRE_EDIT_UNAVAILABLE"
+          } else {
+            "LEGACY_V5_UNEDITED"
+          }
+          baselineDao.insert(
+            FinancialInvoiceBaselineEntity(
+              invoiceType = "SALES",
+              invoiceId = inv.id,
+              invoiceNumberSnapshot = inv.invoiceNumber,
+              partyType = PartyType.CUSTOMER,
+              partyId = inv.customerId,
+              partyNameSnapshot = inv.partyNameSnapshot,
+              originalInvoiceDate = inv.originalInvoiceDate,
+              originalSubtotalPaise = inv.subtotalPaise,
+              originalDiscountAmountPaise = inv.discountAmountPaise,
+              originalAdditionalChargesPaise = inv.additionalChargesPaise,
+              originalCapitalizedChargesPaise = 0L,
+              originalNonInventoryChargesPaise = inv.additionalChargesPaise,
+              originalTotalAmountPaise = inv.originalTotalAmountPaise,
+              originalCogsOrLandedCostPaise = 0L,
+              provenance = provenance,
+              lineSummaryJson = "[]",
+              createdAt = inv.createdAt
+            )
+          )
+        }
+        restoredPurchaseInvoices.forEach { inv ->
+          val provenance = if (inv.revisionVersion > 1 || inv.invoiceStatus == InvoiceStatus.CANCELLED) {
+            "LEGACY_V5_PRE_EDIT_UNAVAILABLE"
+          } else {
+            "LEGACY_V5_UNEDITED"
+          }
+          baselineDao.insert(
+            FinancialInvoiceBaselineEntity(
+              invoiceType = "PURCHASE",
+              invoiceId = inv.id,
+              invoiceNumberSnapshot = inv.invoiceNumber,
+              partyType = PartyType.SUPPLIER,
+              partyId = inv.supplierId,
+              partyNameSnapshot = inv.partyNameSnapshot,
+              originalInvoiceDate = inv.originalInvoiceDate,
+              originalSubtotalPaise = inv.subtotalPaise,
+              originalDiscountAmountPaise = inv.discountAmountPaise,
+              originalAdditionalChargesPaise = inv.additionalChargesPaise,
+              originalCapitalizedChargesPaise = inv.capitalizedAcquisitionChargesPaise,
+              originalNonInventoryChargesPaise = inv.nonInventoryChargesPaise,
+              originalTotalAmountPaise = inv.originalTotalAmountPaise,
+              originalCogsOrLandedCostPaise = inv.subtotalPaise - inv.discountAmountPaise,
+              provenance = provenance,
+              lineSummaryJson = "[]",
+              createdAt = inv.createdAt
+            )
+          )
+        }
+      }
+
+      val adjustmentDao = db.financialAdjustmentEventDao()
+      rows("financial_adjustment_events").forEach { r ->
+        adjustmentDao.insert(
+          FinancialAdjustmentEventEntity(
+            id = r.lng("id"),
+            eventType = r.enumVal("eventType", FinancialAdjustmentEventType.SALE_RETURN, FinancialAdjustmentEventType::valueOf),
+            sourceEntityType = r.str("sourceEntityType"),
+            sourceEntityId = r.lng("sourceEntityId"),
+            relatedPartyType = r.enumOrNull("relatedPartyType", PartyType::valueOf),
+            relatedPartyId = r.lngOrNull("relatedPartyId"),
+            effectiveDate = r.lng("effectiveDate"),
+            originalTransactionDate = r.lng("originalTransactionDate"),
+            revenueDeltaPaise = r.lng("revenueDeltaPaise"),
+            purchaseDeltaPaise = r.lng("purchaseDeltaPaise"),
+            cogsDeltaPaise = r.lng("cogsDeltaPaise"),
+            nonInventoryExpenseDeltaPaise = r.lng("nonInventoryExpenseDeltaPaise"),
+            reason = r.str("reason"),
+            operationReference = r.str("operationReference"),
+            idempotencyKey = r.strOrNull("idempotencyKey"),
+            createdAt = r.lng("createdAt", System.currentTimeMillis())
+          )
+        )
+      }
+
+      val operationDao = db.financialOperationDao()
+      rows("financial_operations").forEach { r ->
+        operationDao.insert(
+          FinancialOperationEntity(
+            id = r.lng("id"),
+            operationScope = r.enumVal(
+              "operationScope",
+              FinancialOperationScope.CREATE_SALES_INVOICE,
+              FinancialOperationScope::valueOf
+            ),
+            idempotencyKey = r.str("idempotencyKey"),
+            payloadHash = r.str("payloadHash"),
+            status = r.str("status", "COMMITTED"),
+            resultEntityType = r.str("resultEntityType"),
+            resultEntityId = r.lng("resultEntityId"),
+            createdAt = r.lng("createdAt", System.currentTimeMillis())
+          )
+        )
+      }
+
+      // 9. Historical Audit Logs + New BACKUP_RESTORE Audit Entry
       val auditDao = db.financialAuditLogDao()
       rows("financial_audit_logs").forEach { r ->
         auditDao.insert(
@@ -1202,7 +1570,10 @@ object BackupRestoreService {
               "suppliers" to validation.supplierCount,
               "sales" to validation.salesCount,
               "purchases" to validation.purchaseCount,
-              "subledger" to validation.subledgerCount
+              "subledger" to validation.subledgerCount,
+              "baselines" to validation.baselineCount,
+              "adjustmentEvents" to validation.adjustmentEventCount,
+              "operations" to validation.operationCount
             ),
             indent = 0
           ),

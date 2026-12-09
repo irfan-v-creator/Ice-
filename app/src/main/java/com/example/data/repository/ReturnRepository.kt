@@ -3,6 +3,7 @@ package com.example.data.repository
 import androidx.room.withTransaction
 import com.example.data.local.IceTrackDatabase
 import com.example.data.local.entity.CreditDebitNoteEntity
+import com.example.data.local.entity.FinancialAdjustmentEventEntity
 import com.example.data.local.entity.FinancialAuditLogEntity
 import com.example.data.local.entity.PaymentAllocationEntity
 import com.example.data.local.entity.PurchaseReturnEntity
@@ -12,9 +13,13 @@ import com.example.data.local.entity.SalesReturnEntity
 import com.example.data.local.entity.SalesReturnItemEntity
 import com.example.data.local.entity.StockMovementEntity
 import com.example.data.local.entity.SubledgerEntryEntity
+import com.example.domain.engine.CostAllocationEngine
 import com.example.domain.engine.SubledgerCalculationEngine
 import com.example.domain.model.AuditOperationType
+import com.example.domain.model.CostProvenance
 import com.example.domain.model.CreditDebitNoteType
+import com.example.domain.model.FinancialAdjustmentEventType
+import com.example.domain.model.FinancialOperationScope
 import com.example.domain.model.InvoiceStatus
 import com.example.domain.model.NoteStatus
 import com.example.domain.model.PartyType
@@ -55,6 +60,8 @@ class ReturnRepository(
   private val noteDao = db.creditDebitNoteDao()
   private val refundDao = db.refundRecordDao()
   private val auditDao = db.financialAuditLogDao()
+  private val adjustmentEventDao = db.financialAdjustmentEventDao()
+  private val operationDao = db.financialOperationDao()
 
   val allSalesReturns: Flow<List<SalesReturn>> = salesReturnDao.observeAll().map { it.map { r -> r.toDomain() } }
   val allSalesReturnItems: Flow<List<com.example.domain.model.SalesReturnItem>> = salesReturnDao.observeAllItems().map { it.map { i -> i.toDomain() } }
@@ -111,9 +118,29 @@ class ReturnRepository(
     idempotencyKey: String? = null
   ): Long = guardSessionMutation(mutationGate) {
     db.withTransaction {
-    if (!idempotencyKey.isNullOrBlank()) {
-      val existing = salesReturnDao.getByIdempotencyKey(idempotencyKey.trim())
-      if (existing != null) return@withTransaction existing.id
+    val normalizedIdemKey = idempotencyKey?.trim()?.takeIf { it.isNotEmpty() }
+    val payloadHash = FinancialIdempotencyService.hashCanonicalPayload(
+      buildString {
+        append("SR|").append(salesInvoiceId).append('|').append(returnDate)
+        append('|').append(settlementType.name).append('|').append(refundPaymentMethod.name)
+        append('|').append(reason.trim()).append('|').append(notes.trim())
+        requestedLines.forEach {
+          append(';').append(it.salesInvoiceItemId).append(':').append(it.quantityPieces).append(':').append(it.condition.name)
+        }
+      }
+    )
+    if (normalizedIdemKey != null) {
+      when (val check = FinancialIdempotencyService.checkExisting(
+        dao = operationDao,
+        scope = FinancialOperationScope.CREATE_SALES_RETURN,
+        idempotencyKey = normalizedIdemKey,
+        payloadHash = payloadHash
+      )) {
+        is IdempotencyCheckResult.ReplayExisting -> return@withTransaction check.resultEntityId
+        IdempotencyCheckResult.ProceedNew -> Unit
+      }
+      val legacyExisting = salesReturnDao.getByIdempotencyKey(normalizedIdemKey)
+      if (legacyExisting != null) return@withTransaction legacyExisting.id
     }
 
     val cleanReason = reason.trim()
@@ -144,12 +171,22 @@ class ReturnRepository(
       returnedByProdBatch[key] = (returnedByProdBatch[key] ?: 0) + prev.quantityPieces
     }
 
-    // Track in-flight return quantities per product+batch to reject duplicate line inflation
     val inFlightByProdBatch = mutableMapOf<Pair<Long, Long>, Int>()
     val soldByProdBatch = invoiceItems.groupBy { it.productId to it.batchId }
       .mapValues { (_, list) -> list.sumOf { it.quantityPieces } }
 
+    data class ItemReturnMutableState(
+      var entity: com.example.data.local.entity.SalesInvoiceItemEntity,
+      var returnedQty: Int,
+      var returnedCreditPaise: Long,
+      var returnedCogsConsumedPaise: Long,
+      var returnedSaleableCogsRestoredPaise: Long,
+      var returnedNonSaleableCogsPaise: Long
+    )
+
+    val itemStateMap = mutableMapOf<Long, ItemReturnMutableState>()
     var totalReturnAmountPaise = 0L
+    var totalRestoredCogsPaise = 0L
     val preparedItems = mutableListOf<SalesReturnItemEntity>()
 
     for (req in requestedLines) {
@@ -165,18 +202,67 @@ class ReturnRepository(
       if (plannedForKey > remainingReturnable) {
         val label = origItem.productNameSnapshot.ifBlank { "Product #${origItem.productId}" }
         throw IllegalStateException(
-          "Cannot return ${plannedForKey} pcs of '$label' (remaining returnable on invoice: $remainingReturnable pcs)"
+          "Cannot return $plannedForKey pcs of '$label' (remaining returnable on invoice: $remainingReturnable pcs)"
         )
       }
       inFlightByProdBatch[key] = plannedForKey
 
-      // Compute proportional effective net price per piece honoring item discount or pro-rata invoice discount if needed
-      val effectiveUnitPrice = if (origItem.quantityPieces > 0) {
-        origItem.lineTotalPaise / origItem.quantityPieces
-      } else origItem.unitPricePaise
-      val lineTotal = effectiveUnitPrice * req.quantityPieces.toLong()
-      totalReturnAmountPaise += lineTotal
+      val itemState = itemStateMap.getOrPut(origItem.id) {
+        val prevQtyFromRows = returnedByOrigItem[origItem.id] ?: 0
+        ItemReturnMutableState(
+          entity = origItem,
+          returnedQty = maxOf(origItem.returnedQuantityPieces, prevQtyFromRows),
+          returnedCreditPaise = origItem.returnedCreditAmountPaise,
+          returnedCogsConsumedPaise = origItem.returnedTotalCogsConsumedPaise,
+          returnedSaleableCogsRestoredPaise = origItem.returnedSaleableCogsRestoredPaise,
+          returnedNonSaleableCogsPaise = origItem.returnedNonSaleableCogsPaise
+        )
+      }
+      val remItemQty = (origItem.quantityPieces - itemState.returnedQty).coerceAtLeast(0)
+      if (req.quantityPieces > remItemQty) {
+        val label = origItem.productNameSnapshot.ifBlank { "Product #${origItem.productId}" }
+        throw IllegalStateException(
+          "Cannot return ${req.quantityPieces} pcs of '$label' on line #${origItem.id} (remaining returnable: $remItemQty pcs)"
+        )
+      }
 
+      // Option A: Pro-rate from item's net refundable total after invoice discount
+      val netRefundable = if (origItem.netRefundableLineTotalPaise > 0L || origItem.lineTotalPaise == 0L || origItem.allocatedInvoiceDiscountPaise > 0L) {
+        origItem.netRefundableLineTotalPaise
+      } else {
+        (origItem.lineTotalPaise - origItem.allocatedInvoiceDiscountPaise).coerceAtLeast(0L)
+      }
+
+      val effectiveAllocatedCogs = when {
+        origItem.allocatedCogsPaise > 0L || origItem.cogsProvenance == CostProvenance.EXACT_V6 || origItem.cogsProvenance == CostProvenance.ZERO_VALUE_FREE_STOCK ->
+          origItem.allocatedCogsPaise
+        else -> origItem.quantityPieces.toLong() * (batchDao.getById(origItem.batchId)?.purchaseCostPerPiecePaise ?: 0L)
+      }
+
+      val alloc = CostAllocationEngine.computeSalesReturnLine(
+        originalQuantityPieces = origItem.quantityPieces,
+        previouslyReturnedPieces = itemState.returnedQty,
+        returnQuantityPieces = req.quantityPieces,
+        netRefundableLineTotalPaise = netRefundable,
+        previouslyReturnedCreditAmountPaise = itemState.returnedCreditPaise,
+        allocatedCogsPaise = effectiveAllocatedCogs,
+        previouslyReturnedTotalCogsConsumedPaise = itemState.returnedCogsConsumedPaise,
+        condition = req.condition
+      )
+
+      itemState.returnedQty += req.quantityPieces
+      itemState.returnedCreditPaise += alloc.returnCreditPaise
+      itemState.returnedCogsConsumedPaise += alloc.costConsumedPaise
+      if (req.condition.isSaleable) {
+        itemState.returnedSaleableCogsRestoredPaise += alloc.costRestoredToSaleablePaise
+      } else {
+        itemState.returnedNonSaleableCogsPaise += alloc.costNonSaleablePaise
+      }
+
+      totalReturnAmountPaise += alloc.returnCreditPaise
+      totalRestoredCogsPaise += alloc.costRestoredToSaleablePaise
+
+      val displayUnitRefundPrice = if (req.quantityPieces > 0) alloc.returnCreditPaise / req.quantityPieces.toLong() else 0L
       preparedItems.add(
         SalesReturnItemEntity(
           salesReturnId = 0L,
@@ -187,10 +273,13 @@ class ReturnRepository(
             db.productDao().getProductSync(origItem.productId)?.name ?: "Product #${origItem.productId}"
           },
           quantityPieces = req.quantityPieces,
-          unitPricePaise = effectiveUnitPrice,
-          lineTotalPaise = lineTotal,
+          unitPricePaise = displayUnitRefundPrice,
+          lineTotalPaise = alloc.returnCreditPaise,
           condition = req.condition,
-          restoredToSaleableStock = req.condition.isSaleable
+          restoredToSaleableStock = req.condition.isSaleable,
+          costConsumedPaise = alloc.costConsumedPaise,
+          costRestoredToSaleablePaise = alloc.costRestoredToSaleablePaise,
+          costNonSaleablePaise = alloc.costNonSaleablePaise
         )
       )
     }
@@ -209,25 +298,44 @@ class ReturnRepository(
         settlementType = settlementType,
         reason = cleanReason,
         notes = notes.trim(),
-        idempotencyKey = idempotencyKey?.trim()?.ifBlank { null },
+        idempotencyKey = normalizedIdemKey,
         createdAt = now
       )
     )
 
-    // 2. Insert items + adjust inventory cleanly based on condition
+    // 2. Insert items, update cumulative SalesInvoiceItem counters, + adjust inventory cleanly based on condition
     val itemsWithParent = preparedItems.map { it.copy(salesReturnId = returnId) }
     salesReturnDao.insertItems(itemsWithParent)
 
+    for (state in itemStateMap.values) {
+      salesItemDao.update(
+        state.entity.copy(
+          returnedQuantityPieces = state.returnedQty,
+          returnedCreditAmountPaise = state.returnedCreditPaise,
+          returnedTotalCogsConsumedPaise = state.returnedCogsConsumedPaise,
+          returnedSaleableCogsRestoredPaise = state.returnedSaleableCogsRestoredPaise,
+          returnedNonSaleableCogsPaise = state.returnedNonSaleableCogsPaise
+        )
+      )
+    }
+
     for (item in itemsWithParent) {
       val batch = batchDao.getById(item.batchId)
-      val costPerPiece = batch?.purchaseCostPerPiecePaise ?: 0L
+      val unitCostForMovement = if (item.quantityPieces > 0 && item.costConsumedPaise > 0L) {
+        item.costConsumedPaise / item.quantityPieces.toLong()
+      } else {
+        batch?.purchaseCostPerPiecePaise ?: 0L
+      }
       if (item.restoredToSaleableStock) {
         if (batch != null) {
-          if (!batch.isActive) {
-            batchDao.update(batch.copy(isActive = true, currentQuantityPieces = batch.currentQuantityPieces + item.quantityPieces))
-          } else {
-            batchDao.addStockIfActive(batch.id, item.quantityPieces)
-          }
+          val updatedCost = batch.remainingTotalCostPaise + item.costRestoredToSaleablePaise
+          batchDao.update(
+            batch.copy(
+              isActive = true,
+              currentQuantityPieces = batch.currentQuantityPieces + item.quantityPieces,
+              remainingTotalCostPaise = updatedCost
+            )
+          )
         }
         movementDao.insert(
           StockMovementEntity(
@@ -235,7 +343,7 @@ class ReturnRepository(
             batchId = item.batchId,
             movementType = StockMovementType.SALE_RETURN,
             quantityPieces = item.quantityPieces,
-            unitCostPaise = costPerPiece,
+            unitCostPaise = unitCostForMovement,
             referenceType = "SALES_RETURN",
             referenceId = returnId,
             movementDate = returnDate,
@@ -244,14 +352,14 @@ class ReturnRepository(
           )
         )
       } else {
-        // Damaged / Melted / Expired return: NEVER add back to saleable batch inventory; log wastage movement
+        // Damaged / Melted / Expired return: NEVER add back to saleable batch inventory or remainingTotalCostPaise; log wastage movement
         movementDao.insert(
           StockMovementEntity(
             productId = item.productId,
             batchId = item.batchId,
             movementType = StockMovementType.WASTAGE_EXPIRED,
             quantityPieces = 0,
-            unitCostPaise = costPerPiece,
+            unitCostPaise = unitCostForMovement,
             referenceType = "SALES_RETURN_NON_SALEABLE",
             referenceId = returnId,
             movementDate = returnDate,
@@ -401,6 +509,33 @@ class ReturnRepository(
       )
     )
 
+    adjustmentEventDao.insert(
+      FinancialAdjustmentEventEntity(
+        eventType = FinancialAdjustmentEventType.SALE_RETURN,
+        sourceEntityType = "SALES_RETURN",
+        sourceEntityId = returnId,
+        relatedPartyType = PartyType.CUSTOMER,
+        relatedPartyId = invoice.customerId,
+        effectiveDate = returnDate,
+        originalTransactionDate = invoice.originalInvoiceDate,
+        revenueDeltaPaise = -totalReturnAmountPaise,
+        cogsDeltaPaise = -totalRestoredCogsPaise,
+        reason = cleanReason,
+        operationReference = returnNumber,
+        idempotencyKey = normalizedIdemKey,
+        createdAt = now
+      )
+    )
+
+    FinancialIdempotencyService.recordCommitted(
+      dao = operationDao,
+      scope = FinancialOperationScope.CREATE_SALES_RETURN,
+      idempotencyKey = normalizedIdemKey,
+      payloadHash = payloadHash,
+      resultEntityType = "SALES_RETURN",
+      resultEntityId = returnId
+    )
+
     returnId
     }
   }
@@ -422,9 +557,29 @@ class ReturnRepository(
     idempotencyKey: String? = null
   ): Long = guardSessionMutation(mutationGate) {
     db.withTransaction {
-    if (!idempotencyKey.isNullOrBlank()) {
-      val existing = purchaseReturnDao.getByIdempotencyKey(idempotencyKey.trim())
-      if (existing != null) return@withTransaction existing.id
+    val normalizedIdemKey = idempotencyKey?.trim()?.takeIf { it.isNotEmpty() }
+    val payloadHash = FinancialIdempotencyService.hashCanonicalPayload(
+      buildString {
+        append("PR|").append(purchaseInvoiceId).append('|').append(returnDate)
+        append('|').append(settlementType.name).append('|').append(refundPaymentMethod.name)
+        append('|').append(reason.trim()).append('|').append(notes.trim())
+        requestedLines.forEach {
+          append(';').append(it.purchaseInvoiceItemId).append(':').append(it.quantityPieces).append(':').append(it.condition.name)
+        }
+      }
+    )
+    if (normalizedIdemKey != null) {
+      when (val check = FinancialIdempotencyService.checkExisting(
+        dao = operationDao,
+        scope = FinancialOperationScope.CREATE_PURCHASE_RETURN,
+        idempotencyKey = normalizedIdemKey,
+        payloadHash = payloadHash
+      )) {
+        is IdempotencyCheckResult.ReplayExisting -> return@withTransaction check.resultEntityId
+        IdempotencyCheckResult.ProceedNew -> Unit
+      }
+      val legacyExisting = purchaseReturnDao.getByIdempotencyKey(normalizedIdemKey)
+      if (legacyExisting != null) return@withTransaction legacyExisting.id
     }
 
     val cleanReason = reason.trim()
@@ -451,6 +606,13 @@ class ReturnRepository(
       returnedByKey[key] = (returnedByKey[key] ?: 0) + prev.quantityPieces
     }
 
+    data class MutablePurchaseItemReturnState(
+      val entity: com.example.data.local.entity.PurchaseInvoiceItemEntity,
+      var returnedQty: Int,
+      var returnedCreditPaise: Long
+    )
+
+    val itemStateMap = mutableMapOf<Long, MutablePurchaseItemReturnState>()
     val inFlightByKey = mutableMapOf<Pair<Long, String>, Int>()
     val preparedItems = mutableListOf<PurchaseReturnItemEntity>()
     var totalReturnAmountPaise = 0L
@@ -479,10 +641,34 @@ class ReturnRepository(
       }
       inFlightByKey[key] = totalInFlight
 
-      val effectiveCost = if (origItem.quantityPieces > 0) {
-        origItem.lineTotalPaise / origItem.quantityPieces
-      } else origItem.costPerPiecePaise
-      val lineTotal = effectiveCost * req.quantityPieces.toLong()
+      val itemState = itemStateMap.getOrPut(origItem.id) {
+        MutablePurchaseItemReturnState(
+          entity = origItem,
+          returnedQty = maxOf(origItem.returnedQuantityPieces, alreadyRet),
+          returnedCreditPaise = origItem.returnedCreditAmountPaise
+        )
+      }
+      val remItemQty = (origItem.quantityPieces - itemState.returnedQty).coerceAtLeast(0)
+      val baseLandedTotal = if (origItem.effectiveLandedTotalCostPaise > 0L || origItem.lineTotalPaise == 0L || origItem.allocatedInvoiceDiscountPaise > 0L) {
+        origItem.effectiveLandedTotalCostPaise
+      } else {
+        origItem.lineTotalPaise
+      }
+      val remainingCreditPool = (baseLandedTotal - itemState.returnedCreditPaise).coerceAtLeast(0L)
+      val lineTotal = if (remItemQty <= 0) {
+        0L
+      } else if (req.quantityPieces >= remItemQty) {
+        remainingCreditPool
+      } else {
+        java.math.BigInteger.valueOf(remainingCreditPool)
+          .multiply(java.math.BigInteger.valueOf(req.quantityPieces.toLong()))
+          .divide(java.math.BigInteger.valueOf(remItemQty.toLong()))
+          .toLong()
+      }
+      itemState.returnedQty += req.quantityPieces
+      itemState.returnedCreditPaise += lineTotal
+
+      val effectiveCost = if (req.quantityPieces > 0) lineTotal / req.quantityPieces.toLong() else origItem.costPerPiecePaise
       totalReturnAmountPaise += lineTotal
 
       preparedItems.add(
@@ -516,7 +702,7 @@ class ReturnRepository(
         settlementType = settlementType,
         reason = cleanReason,
         notes = notes.trim(),
-        idempotencyKey = idempotencyKey?.trim()?.ifBlank { null },
+        idempotencyKey = normalizedIdemKey,
         createdAt = now
       )
     )
@@ -524,18 +710,40 @@ class ReturnRepository(
     val itemsWithParent = preparedItems.map { it.copy(purchaseReturnId = returnId) }
     purchaseReturnDao.insertItems(itemsWithParent)
 
+    for (state in itemStateMap.values) {
+      purchaseItemDao.update(
+        state.entity.copy(
+          returnedQuantityPieces = state.returnedQty,
+          returnedCreditAmountPaise = state.returnedCreditPaise
+        )
+      )
+    }
+
     for (item in itemsWithParent) {
+      val batchBefore = batchDao.getById(item.batchId)
+        ?: throw IllegalStateException("Batch '${item.batchNumberSnapshot}' not found during return")
+      val costReduction = CostAllocationEngine.computeBatchDispatchCost(
+        dispatchPieces = item.quantityPieces,
+        batchRemainingPieces = batchBefore.currentQuantityPieces,
+        batchRemainingTotalCostPaise = batchBefore.remainingTotalCostPaise
+      )
       val updated = batchDao.deductStockIfAvailable(item.batchId, item.quantityPieces)
       if (updated != 1) {
         throw IllegalStateException("Batch '${item.batchNumberSnapshot}' stock changed concurrently; transaction rolled back.")
       }
+      val batchAfter = batchDao.getById(item.batchId)!!
+      batchDao.update(
+        batchAfter.copy(
+          remainingTotalCostPaise = (batchBefore.remainingTotalCostPaise - costReduction).coerceAtLeast(0L)
+        )
+      )
       movementDao.insert(
         StockMovementEntity(
           productId = item.productId,
           batchId = item.batchId,
           movementType = StockMovementType.PURCHASE_RETURN,
           quantityPieces = -item.quantityPieces,
-          unitCostPaise = item.costPerPiecePaise,
+          unitCostPaise = if (item.quantityPieces > 0) costReduction / item.quantityPieces.toLong() else item.costPerPiecePaise,
           referenceType = "PURCHASE_RETURN",
           referenceId = returnId,
           movementDate = returnDate,
@@ -680,6 +888,32 @@ class ReturnRepository(
         operationReference = returnNumber,
         createdAt = now
       )
+    )
+
+    adjustmentEventDao.insert(
+      FinancialAdjustmentEventEntity(
+        eventType = FinancialAdjustmentEventType.PURCHASE_RETURN,
+        sourceEntityType = "PURCHASE_RETURN",
+        sourceEntityId = returnId,
+        relatedPartyType = PartyType.SUPPLIER,
+        relatedPartyId = invoice.supplierId,
+        effectiveDate = returnDate,
+        originalTransactionDate = invoice.originalInvoiceDate,
+        purchaseDeltaPaise = -totalReturnAmountPaise,
+        reason = cleanReason,
+        operationReference = returnNumber,
+        idempotencyKey = normalizedIdemKey,
+        createdAt = now
+      )
+    )
+
+    FinancialIdempotencyService.recordCommitted(
+      dao = operationDao,
+      scope = FinancialOperationScope.CREATE_PURCHASE_RETURN,
+      idempotencyKey = normalizedIdemKey,
+      payloadHash = payloadHash,
+      resultEntityType = "PURCHASE_RETURN",
+      resultEntityId = returnId
     )
 
     returnId

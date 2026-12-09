@@ -1,6 +1,8 @@
 package com.example.domain.engine
 
 import com.example.domain.model.Expense
+import com.example.domain.model.FinancialAdjustmentEvent
+import com.example.domain.model.FinancialInvoiceBaseline
 import com.example.domain.model.InvoiceStatus
 import com.example.domain.model.PartyType
 import com.example.domain.model.Product
@@ -20,6 +22,18 @@ data class ProfitLossSummary(
   val netProfitPaise: Long,
   val invoiceCount: Int,
   val totalPiecesSold: Int
+)
+
+data class BaselineEventPeriodSummary(
+  val baselineRevenuePaise: Long,
+  val adjustmentRevenueDeltaPaise: Long,
+  val netRevenuePaise: Long,
+  val baselineCogsPaise: Long,
+  val adjustmentCogsDeltaPaise: Long,
+  val netCogsPaise: Long,
+  val operatingExpensesPaise: Long,
+  val nonInventoryPurchaseChargesPaise: Long,
+  val netProfitPaise: Long
 )
 
 data class ProductSalesPerformance(
@@ -163,15 +177,21 @@ object BusinessReportEngine {
     val totalSalesRevenue = (itemSubtotal + invoiceNetAdjust - returnRevenueReduction).coerceAtLeast(0L)
 
     val grossCogs = relevantItems.sumOf { item ->
-      val costPerPiece = batchCostMap[item.batchId] ?: 0L
-      item.quantityPieces.toLong() * costPerPiece
+      if (item.allocatedCogsPaise > 0L) item.allocatedCogsPaise
+      else {
+        val costPerPiece = batchCostMap[item.batchId] ?: 0L
+        item.quantityPieces.toLong() * costPerPiece
+      }
     }
     // Only resellable items returned to saleable inventory reduce COGS; damaged/melted/expired remain write-off COGS
     val resellableReturnCogs = relevantReturnItems
       .filter { it.restoredToSaleableStock }
       .sumOf { retItem ->
-        val costPerPiece = batchCostMap[retItem.batchId] ?: 0L
-        retItem.quantityPieces.toLong() * costPerPiece
+        if (retItem.costRestoredToSaleablePaise > 0L) retItem.costRestoredToSaleablePaise
+        else {
+          val costPerPiece = batchCostMap[retItem.batchId] ?: 0L
+          retItem.quantityPieces.toLong() * costPerPiece
+        }
       }
     val totalCogs = (grossCogs - resellableReturnCogs).coerceAtLeast(0L)
 
@@ -212,8 +232,11 @@ object BusinessReportEngine {
       val pieces = items.sumOf { it.quantityPieces }
       val revenue = items.sumOf { it.lineTotalPaise }
       val cogs = items.sumOf { item ->
-        val cost = batchCostMap[item.batchId] ?: 0L
-        item.quantityPieces.toLong() * cost
+        if (item.allocatedCogsPaise > 0L) item.allocatedCogsPaise
+        else {
+          val cost = batchCostMap[item.batchId] ?: 0L
+          item.quantityPieces.toLong() * cost
+        }
       }
       val grossProfit = revenue - cogs
 
@@ -226,6 +249,54 @@ object BusinessReportEngine {
         grossProfitPaise = grossProfit
       )
     }.sortedByDescending { it.totalRevenuePaise }
+  }
+
+  /**
+   * Computes historical period performance using immutable invoice baselines anchored to
+   * [FinancialInvoiceBaseline.originalInvoiceDate] plus effective-date [FinancialAdjustmentEvent]s
+   * anchored to [FinancialAdjustmentEvent.effectiveDate], ensuring backdated edits/cancellations/returns
+   * never silently rewrite previously closed days.
+   */
+  fun calculateBaselineAndEventSummary(
+    baselines: List<FinancialInvoiceBaseline>,
+    adjustmentEvents: List<FinancialAdjustmentEvent>,
+    expenses: List<Expense>,
+    startDate: Long? = null,
+    endDate: Long? = null
+  ): BaselineEventPeriodSummary {
+    fun inWindow(ts: Long): Boolean =
+      (startDate == null || ts >= startDate) && (endDate == null || ts <= endDate)
+
+    val salesBaselines = baselines.filter { it.invoiceType == "SALES" && inWindow(it.originalInvoiceDate) }
+    val purchaseBaselines = baselines.filter { it.invoiceType == "PURCHASE" && inWindow(it.originalInvoiceDate) }
+    val periodEvents = adjustmentEvents.filter { inWindow(it.effectiveDate) }
+    val periodExpenses = expenses.filter { it.deletedAt == null && inWindow(it.expenseDate) }
+
+    val baseRev = salesBaselines.sumOf { it.originalTotalAmountPaise }
+    val adjRev = periodEvents.sumOf { it.revenueDeltaPaise }
+    val netRev = baseRev + adjRev
+
+    val baseCogs = salesBaselines.sumOf { it.originalCogsOrLandedCostPaise }
+    val adjCogs = periodEvents.sumOf { it.cogsDeltaPaise }
+    val netCogs = baseCogs + adjCogs
+
+    val opEx = periodExpenses.sumOf { it.amountPaise }
+    val nonInvPurchaseExpense = purchaseBaselines.sumOf { it.originalNonInventoryChargesPaise } +
+      periodEvents.sumOf { it.nonInventoryExpenseDeltaPaise }
+
+    val netProfit = (netRev - netCogs) - opEx - nonInvPurchaseExpense
+
+    return BaselineEventPeriodSummary(
+      baselineRevenuePaise = baseRev,
+      adjustmentRevenueDeltaPaise = adjRev,
+      netRevenuePaise = netRev,
+      baselineCogsPaise = baseCogs,
+      adjustmentCogsDeltaPaise = adjCogs,
+      netCogsPaise = netCogs,
+      operatingExpensesPaise = opEx,
+      nonInventoryPurchaseChargesPaise = nonInvPurchaseExpense,
+      netProfitPaise = netProfit
+    )
   }
 
   /**

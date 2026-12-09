@@ -237,7 +237,7 @@ class FirebaseSyncAndConflictTest {
     val backupJson = BackupRestoreService.exportDatabaseFromDatabase(localDb)
     val validation = BackupRestoreService.validateBackupJson(backupJson)
     assertTrue(validation.isValid)
-    assertEquals(5, validation.schemaVersion)
+    assertEquals(6, validation.schemaVersion)
     assertEquals(1, validation.customerCount)
     assertEquals(1, validation.salesCount)
     assertEquals(1, validation.auditLogCount)

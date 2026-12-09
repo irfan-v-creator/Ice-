@@ -78,4 +78,27 @@ object UnitConversionEngine {
   ): String {
     return fromTotalPieces(totalPieces, piecesPerBox, boxesPerCarton).toFormattedString()
   }
+
+  /**
+   * Computes total pieces in one Carton from Box and Carton ratios with overflow protection.
+   */
+  fun derivePiecesPerCarton(piecesPerBox: Int, boxesPerCarton: Int): Int {
+    validateRatios(piecesPerBox, boxesPerCarton)
+    val total = piecesPerBox.toLong() * boxesPerCarton.toLong()
+    require(total <= Int.MAX_VALUE) { "Pieces per carton overflows Int range: $total" }
+    return total.toInt()
+  }
+
+  /**
+   * Strictly derives Carton rate as Effective Box Rate * boxesPerCarton.
+   */
+  fun deriveCartonRateFromBox(boxRatePaise: Long, boxesPerCarton: Int): Long {
+    require(boxRatePaise >= 0L) { "Box rate cannot be negative: $boxRatePaise" }
+    require(boxesPerCarton > 0) { "Boxes per carton must be positive: $boxesPerCarton" }
+    return try {
+      Math.multiplyExact(boxRatePaise, boxesPerCarton.toLong())
+    } catch (e: ArithmeticException) {
+      throw IllegalArgumentException("Derived carton rate overflowed 64-bit integer range.", e)
+    }
+  }
 }

@@ -87,7 +87,7 @@ object FirestoreSyncMappers {
     "email" to email?.take(200),
     "displayName" to displayName?.take(120),
     "businessName" to businessName?.take(150),
-    "schemaVersion" to 5,
+    "schemaVersion" to 6,
     "lastSyncAtEpochMs" to lastSyncAtEpochMs.coerceAtLeast(0L),
     "createdAt" to FieldValue.serverTimestamp(),
     "updatedAt" to FieldValue.serverTimestamp()
@@ -102,7 +102,7 @@ object FirestoreSyncMappers {
     "email" to email?.take(200),
     "displayName" to displayName?.take(120),
     "businessName" to businessName?.take(150),
-    "schemaVersion" to 5,
+    "schemaVersion" to 6,
     "lastSyncAtEpochMs" to lastSyncAtEpochMs.coerceAtLeast(0L),
     "updatedAt" to FieldValue.serverTimestamp()
   ).filterValues { it != null }.mapValues { it.value!! }
@@ -117,6 +117,8 @@ object FirestoreSyncMappers {
         "category" to p.category.ifBlank { "Ice Cream" }.take(100),
         "defaultPurchasePricePaise" to p.defaultPurchasePricePaise.coerceAtLeast(0L),
         "defaultSellingPricePaise" to p.defaultSellingPricePaise.coerceAtLeast(0L),
+        "defaultPurchasePricePerBoxPaise" to p.defaultPurchasePricePerBoxPaise?.coerceAtLeast(0L),
+        "defaultSellingPricePerBoxPaise" to p.defaultSellingPricePerBoxPaise?.coerceAtLeast(0L),
         "minStockLevelPieces" to p.minStockLevelPieces.coerceAtLeast(0),
         "piecesPerBox" to (unit?.piecesPerBox ?: 1).coerceAtLeast(1),
         "boxesPerCarton" to (unit?.boxesPerCarton ?: 1).coerceAtLeast(1),
@@ -136,6 +138,8 @@ object FirestoreSyncMappers {
       category = strVal(data, "category"),
       defaultPurchasePricePaise = numLong(data, "defaultPurchasePricePaise"),
       defaultSellingPricePaise = numLong(data, "defaultSellingPricePaise"),
+      defaultPurchasePricePerBoxPaise = numLongOrNull(data, "defaultPurchasePricePerBoxPaise"),
+      defaultSellingPricePerBoxPaise = numLongOrNull(data, "defaultSellingPricePerBoxPaise"),
       minStockLevelPieces = numInt(data, "minStockLevelPieces"),
       isActive = boolVal(data, "active", true),
       createdAt = numLong(data, "localCreatedAtMs"),
@@ -227,7 +231,8 @@ object FirestoreSyncMappers {
         "localId" to cp.id,
         "customerLocalId" to cp.customerId,
         "productLocalId" to cp.productId,
-        "customSellingPricePaise" to cp.customSellingPricePaise.coerceAtLeast(0L),
+        "customSellingPricePaise" to cp.customSellingPricePaise?.coerceAtLeast(0L),
+        "customSellingPricePerBoxPaise" to cp.customSellingPricePerBoxPaise?.coerceAtLeast(0L),
         "localUpdatedAtMs" to updatedAtMs.coerceAtLeast(0L)
       )
     )
@@ -236,7 +241,8 @@ object FirestoreSyncMappers {
     id = numLong(data, "localId"),
     customerId = numLong(data, "customerLocalId"),
     productId = numLong(data, "productLocalId"),
-    customSellingPricePaise = numLong(data, "customSellingPricePaise")
+    customSellingPricePaise = numLongOrNull(data, "customSellingPricePaise"),
+    customSellingPricePerBoxPaise = numLongOrNull(data, "customSellingPricePerBoxPaise")
   )
 
   fun toProductSupplierFields(uid: String, ps: ProductSupplierEntity, updatedAtMs: Long): Pair<Map<String, Any>, String> =
@@ -247,7 +253,8 @@ object FirestoreSyncMappers {
         "productLocalId" to ps.productId,
         "supplierLocalId" to ps.supplierId,
         "supplierProductCode" to ps.supplierProductCode.take(100),
-        "purchaseCostPaise" to ps.purchaseCostPaise.coerceAtLeast(0L),
+        "purchaseCostPaise" to ps.purchaseCostPaise?.coerceAtLeast(0L),
+        "purchaseCostPerBoxPaise" to ps.purchaseCostPerBoxPaise?.coerceAtLeast(0L),
         "preferredSupplier" to ps.isPreferredSupplier,
         "localUpdatedAtMs" to updatedAtMs.coerceAtLeast(0L)
       )
@@ -258,7 +265,8 @@ object FirestoreSyncMappers {
     productId = numLong(data, "productLocalId"),
     supplierId = numLong(data, "supplierLocalId"),
     supplierProductCode = strVal(data, "supplierProductCode"),
-    purchaseCostPaise = numLong(data, "purchaseCostPaise"),
+    purchaseCostPaise = numLongOrNull(data, "purchaseCostPaise"),
+    purchaseCostPerBoxPaise = numLongOrNull(data, "purchaseCostPerBoxPaise"),
     isPreferredSupplier = boolVal(data, "preferredSupplier", false)
   )
 
@@ -275,25 +283,36 @@ object FirestoreSyncMappers {
         "initialQuantityPieces" to b.initialQuantityPieces.coerceAtLeast(0),
         "currentQuantityPieces" to b.currentQuantityPieces.coerceAtLeast(0),
         "purchaseCostPerPiecePaise" to b.purchaseCostPerPiecePaise.coerceAtLeast(0L),
+        "initialTotalPurchaseCostPaise" to b.initialTotalPurchaseCostPaise.coerceAtLeast(0L),
+        "remainingTotalCostPaise" to b.remainingTotalCostPaise.coerceAtLeast(0L),
+        "costProvenance" to b.costProvenance.name,
         "active" to b.isActive,
         "localCreatedAtMs" to b.createdAt.coerceAtLeast(0L),
         "localUpdatedAtMs" to maxOf(updatedAtMs, b.createdAt).coerceAtLeast(0L)
       )
     )
 
-  fun fromBatchDoc(data: Map<String, Any?>): ProductBatchEntity = ProductBatchEntity(
-    id = numLong(data, "localId"),
-    productId = numLong(data, "productLocalId"),
-    batchNumber = strVal(data, "batchNumber"),
-    purchaseInvoiceId = numLongOrNull(data, "purchaseInvoiceLocalId"),
-    purchaseDate = numLong(data, "purchaseDateEpochMs"),
-    expiryDate = numLong(data, "expiryDateEpochMs"),
-    initialQuantityPieces = numInt(data, "initialQuantityPieces"),
-    currentQuantityPieces = numInt(data, "currentQuantityPieces"),
-    purchaseCostPerPiecePaise = numLong(data, "purchaseCostPerPiecePaise"),
-    isActive = boolVal(data, "active", true),
-    createdAt = numLong(data, "localCreatedAtMs")
-  )
+  fun fromBatchDoc(data: Map<String, Any?>): ProductBatchEntity {
+    val initQty = numInt(data, "initialQuantityPieces")
+    val curQty = numInt(data, "currentQuantityPieces")
+    val costPerPc = numLong(data, "purchaseCostPerPiecePaise")
+    return ProductBatchEntity(
+      id = numLong(data, "localId"),
+      productId = numLong(data, "productLocalId"),
+      batchNumber = strVal(data, "batchNumber"),
+      purchaseInvoiceId = numLongOrNull(data, "purchaseInvoiceLocalId"),
+      purchaseDate = numLong(data, "purchaseDateEpochMs"),
+      expiryDate = numLong(data, "expiryDateEpochMs"),
+      initialQuantityPieces = initQty,
+      currentQuantityPieces = curQty,
+      purchaseCostPerPiecePaise = costPerPc,
+      initialTotalPurchaseCostPaise = numLongOrNull(data, "initialTotalPurchaseCostPaise") ?: (initQty.toLong() * costPerPc),
+      remainingTotalCostPaise = numLongOrNull(data, "remainingTotalCostPaise") ?: (curQty.toLong() * costPerPc),
+      costProvenance = safeEnum(data["costProvenance"], CostProvenance.LEGACY_V5_PIECE_COST),
+      isActive = boolVal(data, "active", true),
+      createdAt = numLong(data, "localCreatedAtMs")
+    )
+  }
 
   fun toStockMovementFields(uid: String, m: StockMovementEntity): Pair<Map<String, Any>, String> =
     businessFieldsWithHash(
@@ -341,7 +360,12 @@ object FirestoreSyncMappers {
         "discountValueRaw" to inv.discountValueRaw.coerceAtLeast(0L),
         "discountAmountPaise" to inv.discountAmountPaise.coerceAtLeast(0L),
         "additionalChargesPaise" to inv.additionalChargesPaise.coerceAtLeast(0L),
+        "capitalizedAcquisitionChargesPaise" to inv.capitalizedAcquisitionChargesPaise.coerceAtLeast(0L),
+        "nonInventoryChargesPaise" to inv.nonInventoryChargesPaise.coerceAtLeast(0L),
+        "chargeClassificationProvenance" to inv.chargeClassificationProvenance.name,
         "totalAmountPaise" to inv.totalAmountPaise.coerceAtLeast(0L),
+        "originalTotalAmountPaise" to inv.originalTotalAmountPaise.coerceAtLeast(0L),
+        "originalInvoiceDateEpochMs" to inv.originalInvoiceDate.coerceAtLeast(0L),
         "paidAmountPaise" to inv.paidAmountPaise.coerceAtLeast(0L),
         "paymentStatus" to inv.paymentStatus.name,
         "paymentMethod" to inv.paymentMethod?.name,
@@ -354,6 +378,7 @@ object FirestoreSyncMappers {
         "partyAddressSnapshot" to inv.partyAddressSnapshot.take(300),
         "cancelledAtEpochMs" to inv.cancelledAt?.coerceAtLeast(0L),
         "cancellationReason" to inv.cancellationReason?.take(500),
+        "idempotencyKey" to inv.idempotencyKey?.takeIf { it.isNotBlank() }?.take(160),
         "localCreatedAtMs" to inv.createdAt.coerceAtLeast(0L),
         "localUpdatedAtMs" to maxOf(inv.updatedAt, inv.createdAt).coerceAtLeast(0L)
       )
@@ -361,13 +386,16 @@ object FirestoreSyncMappers {
 
   fun fromPurchaseInvoiceDoc(data: Map<String, Any?>): PurchaseInvoiceEntity {
     val created = numLong(data, "localCreatedAtMs")
+    val total = numLong(data, "totalAmountPaise")
+    val invDate = numLong(data, "invoiceDateEpochMs")
+    val addCharges = numLong(data, "additionalChargesPaise")
     return PurchaseInvoiceEntity(
       id = numLong(data, "localId"),
       invoiceNumber = strVal(data, "invoiceNumber"),
       supplierId = numLong(data, "supplierLocalId"),
-      invoiceDate = numLong(data, "invoiceDateEpochMs"),
+      invoiceDate = invDate,
       dueDate = numLong(data, "dueDateEpochMs"),
-      totalAmountPaise = numLong(data, "totalAmountPaise"),
+      totalAmountPaise = total,
       paidAmountPaise = numLong(data, "paidAmountPaise"),
       paymentStatus = safeEnum(data["paymentStatus"], PaymentStatus.UNPAID),
       paymentMethod = safeEnumOrNull<PaymentMethod>(data["paymentMethod"]),
@@ -378,7 +406,13 @@ object FirestoreSyncMappers {
       discountType = safeEnum(data["discountType"], DiscountType.NONE),
       discountValueRaw = numLong(data, "discountValueRaw"),
       discountAmountPaise = numLong(data, "discountAmountPaise"),
-      additionalChargesPaise = numLong(data, "additionalChargesPaise"),
+      additionalChargesPaise = addCharges,
+      capitalizedAcquisitionChargesPaise = numLong(data, "capitalizedAcquisitionChargesPaise"),
+      nonInventoryChargesPaise = numLong(data, "nonInventoryChargesPaise"),
+      chargeClassificationProvenance = safeEnum(
+        data["chargeClassificationProvenance"],
+        if (addCharges > 0L) ChargeClassificationProvenance.LEGACY_UNCLASSIFIED else ChargeClassificationProvenance.NONE
+      ),
       invoiceStatus = safeEnum(data["invoiceStatus"], InvoiceStatus.ACTIVE),
       cancelledAt = numLongOrNull(data, "cancelledAtEpochMs"),
       cancellationReason = data["cancellationReason"] as? String,
@@ -386,7 +420,10 @@ object FirestoreSyncMappers {
       updatedAt = numLong(data, "localUpdatedAtMs", created),
       partyNameSnapshot = strVal(data, "partyNameSnapshot"),
       partyPhoneSnapshot = strVal(data, "partyPhoneSnapshot"),
-      partyAddressSnapshot = strVal(data, "partyAddressSnapshot")
+      partyAddressSnapshot = strVal(data, "partyAddressSnapshot"),
+      originalTotalAmountPaise = numLongOrNull(data, "originalTotalAmountPaise") ?: total,
+      originalInvoiceDate = numLongOrNull(data, "originalInvoiceDateEpochMs") ?: invDate,
+      idempotencyKey = data["idempotencyKey"] as? String
     )
   }
 
@@ -407,25 +444,50 @@ object FirestoreSyncMappers {
         "unitQuantity" to item.unitQuantity.coerceAtLeast(1),
         "unitRatePaise" to item.unitRatePaise.coerceAtLeast(0L),
         "itemDiscountPaise" to item.itemDiscountPaise.coerceAtLeast(0L),
+        "allocatedInvoiceDiscountPaise" to item.allocatedInvoiceDiscountPaise.coerceAtLeast(0L),
+        "allocatedAcquisitionChargePaise" to item.allocatedAcquisitionChargePaise.coerceAtLeast(0L),
+        "effectiveLandedTotalCostPaise" to item.effectiveLandedTotalCostPaise.coerceAtLeast(0L),
+        "nonInventoryExpenseReclassifiedPaise" to item.nonInventoryExpenseReclassifiedPaise.coerceAtLeast(0L),
+        "piecesPerBoxSnapshot" to item.piecesPerBoxSnapshot,
+        "boxesPerCartonSnapshot" to item.boxesPerCartonSnapshot,
+        "packSizeProvenance" to item.packSizeProvenance.name,
+        "returnedQuantityPieces" to item.returnedQuantityPieces.coerceAtLeast(0),
+        "returnedCreditAmountPaise" to item.returnedCreditAmountPaise.coerceAtLeast(0L),
         "localUpdatedAtMs" to updatedAtMs.coerceAtLeast(0L)
       )
     )
 
-  fun fromPurchaseInvoiceItemDoc(data: Map<String, Any?>): PurchaseInvoiceItemEntity = PurchaseInvoiceItemEntity(
-    id = numLong(data, "localId"),
-    purchaseInvoiceId = numLong(data, "purchaseInvoiceLocalId"),
-    productId = numLong(data, "productLocalId"),
-    batchNumber = strVal(data, "batchNumber"),
-    expiryDate = numLong(data, "expiryDateEpochMs"),
-    quantityPieces = numInt(data, "quantityPieces", 1),
-    costPerPiecePaise = numLong(data, "costPerPiecePaise"),
-    lineTotalPaise = numLong(data, "lineTotalPaise"),
-    productNameSnapshot = strVal(data, "productNameSnapshot"),
-    unitType = safeEnum(data["unitType"], UnitType.PIECE),
-    unitQuantity = numInt(data, "unitQuantity", 1),
-    unitRatePaise = numLong(data, "unitRatePaise"),
-    itemDiscountPaise = numLong(data, "itemDiscountPaise")
-  )
+  fun fromPurchaseInvoiceItemDoc(data: Map<String, Any?>): PurchaseInvoiceItemEntity {
+    val lineTotal = numLong(data, "lineTotalPaise")
+    val unitType = safeEnum(data["unitType"], UnitType.PIECE)
+    return PurchaseInvoiceItemEntity(
+      id = numLong(data, "localId"),
+      purchaseInvoiceId = numLong(data, "purchaseInvoiceLocalId"),
+      productId = numLong(data, "productLocalId"),
+      batchNumber = strVal(data, "batchNumber"),
+      expiryDate = numLong(data, "expiryDateEpochMs"),
+      quantityPieces = numInt(data, "quantityPieces", 1),
+      costPerPiecePaise = numLong(data, "costPerPiecePaise"),
+      lineTotalPaise = lineTotal,
+      productNameSnapshot = strVal(data, "productNameSnapshot"),
+      unitType = unitType,
+      unitQuantity = numInt(data, "unitQuantity", 1),
+      unitRatePaise = numLong(data, "unitRatePaise"),
+      itemDiscountPaise = numLong(data, "itemDiscountPaise"),
+      allocatedInvoiceDiscountPaise = numLong(data, "allocatedInvoiceDiscountPaise"),
+      allocatedAcquisitionChargePaise = numLong(data, "allocatedAcquisitionChargePaise"),
+      effectiveLandedTotalCostPaise = numLongOrNull(data, "effectiveLandedTotalCostPaise") ?: lineTotal,
+      nonInventoryExpenseReclassifiedPaise = numLong(data, "nonInventoryExpenseReclassifiedPaise"),
+      piecesPerBoxSnapshot = (data["piecesPerBoxSnapshot"] as? Number)?.toInt(),
+      boxesPerCartonSnapshot = (data["boxesPerCartonSnapshot"] as? Number)?.toInt(),
+      packSizeProvenance = safeEnum(
+        data["packSizeProvenance"],
+        if (unitType == UnitType.PIECE) PackSizeProvenance.NOT_APPLICABLE_PIECE else PackSizeProvenance.UNAVAILABLE_LEGACY
+      ),
+      returnedQuantityPieces = numInt(data, "returnedQuantityPieces"),
+      returnedCreditAmountPaise = numLong(data, "returnedCreditAmountPaise")
+    )
+  }
 
   fun toSalesInvoiceFields(uid: String, inv: SalesInvoiceEntity): Pair<Map<String, Any>, String> =
     businessFieldsWithHash(
@@ -442,6 +504,8 @@ object FirestoreSyncMappers {
         "discountAmountPaise" to inv.discountAmountPaise.coerceAtLeast(0L),
         "additionalChargesPaise" to inv.additionalChargesPaise.coerceAtLeast(0L),
         "totalAmountPaise" to inv.totalAmountPaise.coerceAtLeast(0L),
+        "originalTotalAmountPaise" to inv.originalTotalAmountPaise.coerceAtLeast(0L),
+        "originalInvoiceDateEpochMs" to inv.originalInvoiceDate.coerceAtLeast(0L),
         "paidAmountPaise" to inv.paidAmountPaise.coerceAtLeast(0L),
         "paymentStatus" to inv.paymentStatus.name,
         "paymentMethod" to inv.paymentMethod?.name,
@@ -454,6 +518,7 @@ object FirestoreSyncMappers {
         "partyAddressSnapshot" to inv.partyAddressSnapshot.take(300),
         "cancelledAtEpochMs" to inv.cancelledAt?.coerceAtLeast(0L),
         "cancellationReason" to inv.cancellationReason?.take(500),
+        "idempotencyKey" to inv.idempotencyKey?.takeIf { it.isNotBlank() }?.take(160),
         "localCreatedAtMs" to inv.createdAt.coerceAtLeast(0L),
         "localUpdatedAtMs" to maxOf(inv.updatedAt, inv.createdAt).coerceAtLeast(0L)
       )
@@ -461,13 +526,15 @@ object FirestoreSyncMappers {
 
   fun fromSalesInvoiceDoc(data: Map<String, Any?>): SalesInvoiceEntity {
     val created = numLong(data, "localCreatedAtMs")
+    val total = numLong(data, "totalAmountPaise")
+    val invDate = numLong(data, "invoiceDateEpochMs")
     return SalesInvoiceEntity(
       id = numLong(data, "localId"),
       invoiceNumber = strVal(data, "invoiceNumber"),
       customerId = numLong(data, "customerLocalId"),
-      invoiceDate = numLong(data, "invoiceDateEpochMs"),
+      invoiceDate = invDate,
       dueDate = numLong(data, "dueDateEpochMs"),
-      totalAmountPaise = numLong(data, "totalAmountPaise"),
+      totalAmountPaise = total,
       paidAmountPaise = numLong(data, "paidAmountPaise"),
       paymentStatus = safeEnum(data["paymentStatus"], PaymentStatus.UNPAID),
       paymentMethod = safeEnumOrNull<PaymentMethod>(data["paymentMethod"]),
@@ -486,7 +553,10 @@ object FirestoreSyncMappers {
       updatedAt = numLong(data, "localUpdatedAtMs", created),
       partyNameSnapshot = strVal(data, "partyNameSnapshot"),
       partyPhoneSnapshot = strVal(data, "partyPhoneSnapshot"),
-      partyAddressSnapshot = strVal(data, "partyAddressSnapshot")
+      partyAddressSnapshot = strVal(data, "partyAddressSnapshot"),
+      originalTotalAmountPaise = numLongOrNull(data, "originalTotalAmountPaise") ?: total,
+      originalInvoiceDate = numLongOrNull(data, "originalInvoiceDateEpochMs") ?: invDate,
+      idempotencyKey = data["idempotencyKey"] as? String
     )
   }
 
@@ -506,22 +576,63 @@ object FirestoreSyncMappers {
         "unitQuantity" to item.unitQuantity.coerceAtLeast(1),
         "unitRatePaise" to item.unitRatePaise.coerceAtLeast(0L),
         "itemDiscountPaise" to item.itemDiscountPaise.coerceAtLeast(0L),
+        "lineGroupId" to item.lineGroupId.take(120),
+        "logicalUnitType" to item.logicalUnitType.name,
+        "logicalUnitQuantity" to item.logicalUnitQuantity.coerceAtLeast(0),
+        "logicalUnitRatePaise" to item.logicalUnitRatePaise.coerceAtLeast(0L),
+        "allocatedInvoiceDiscountPaise" to item.allocatedInvoiceDiscountPaise.coerceAtLeast(0L),
+        "netRefundableLineTotalPaise" to item.netRefundableLineTotalPaise.coerceAtLeast(0L),
+        "allocatedCogsPaise" to item.allocatedCogsPaise.coerceAtLeast(0L),
+        "cogsProvenance" to item.cogsProvenance.name,
+        "piecesPerBoxSnapshot" to item.piecesPerBoxSnapshot,
+        "boxesPerCartonSnapshot" to item.boxesPerCartonSnapshot,
+        "packSizeProvenance" to item.packSizeProvenance.name,
+        "returnedQuantityPieces" to item.returnedQuantityPieces.coerceAtLeast(0),
+        "returnedCreditAmountPaise" to item.returnedCreditAmountPaise.coerceAtLeast(0L),
+        "returnedTotalCogsConsumedPaise" to item.returnedTotalCogsConsumedPaise.coerceAtLeast(0L),
+        "returnedSaleableCogsRestoredPaise" to item.returnedSaleableCogsRestoredPaise.coerceAtLeast(0L),
+        "returnedNonSaleableCogsPaise" to item.returnedNonSaleableCogsPaise.coerceAtLeast(0L),
         "localUpdatedAtMs" to updatedAtMs.coerceAtLeast(0L)
       )
     )
 
-  fun fromSalesInvoiceItemDoc(data: Map<String, Any?>): SalesInvoiceItemEntity = SalesInvoiceItemEntity(
-    id = numLong(data, "localId"),
-    salesInvoiceId = numLong(data, "salesInvoiceLocalId"),
-    productId = numLong(data, "productLocalId"),
-    batchId = numLong(data, "batchLocalId"),
-    quantityPieces = numInt(data, "quantityPieces", 1),
-    unitPricePaise = numLong(data, "unitPricePaise"),
-    lineTotalPaise = numLong(data, "lineTotalPaise"),
-    productNameSnapshot = strVal(data, "productNameSnapshot"),
-    unitType = safeEnum(data["unitType"], UnitType.PIECE),
-    unitQuantity = numInt(data, "unitQuantity", 1),
-    unitRatePaise = numLong(data, "unitRatePaise"),
-    itemDiscountPaise = numLong(data, "itemDiscountPaise")
-  )
+  fun fromSalesInvoiceItemDoc(data: Map<String, Any?>): SalesInvoiceItemEntity {
+    val lineTotal = numLong(data, "lineTotalPaise")
+    val unitType = safeEnum(data["unitType"], UnitType.PIECE)
+    val unitQty = numInt(data, "unitQuantity", 1)
+    val unitRate = numLong(data, "unitRatePaise")
+    return SalesInvoiceItemEntity(
+      id = numLong(data, "localId"),
+      salesInvoiceId = numLong(data, "salesInvoiceLocalId"),
+      productId = numLong(data, "productLocalId"),
+      batchId = numLong(data, "batchLocalId"),
+      quantityPieces = numInt(data, "quantityPieces", 1),
+      unitPricePaise = numLong(data, "unitPricePaise"),
+      lineTotalPaise = lineTotal,
+      productNameSnapshot = strVal(data, "productNameSnapshot"),
+      unitType = unitType,
+      unitQuantity = unitQty,
+      unitRatePaise = unitRate,
+      itemDiscountPaise = numLong(data, "itemDiscountPaise"),
+      lineGroupId = strVal(data, "lineGroupId"),
+      logicalUnitType = safeEnum(data["logicalUnitType"], unitType),
+      logicalUnitQuantity = numInt(data, "logicalUnitQuantity", unitQty),
+      logicalUnitRatePaise = numLongOrNull(data, "logicalUnitRatePaise") ?: unitRate,
+      allocatedInvoiceDiscountPaise = numLong(data, "allocatedInvoiceDiscountPaise"),
+      netRefundableLineTotalPaise = numLongOrNull(data, "netRefundableLineTotalPaise") ?: lineTotal,
+      allocatedCogsPaise = numLong(data, "allocatedCogsPaise"),
+      cogsProvenance = safeEnum(data["cogsProvenance"], CostProvenance.LEGACY_V5_PIECE_COST),
+      piecesPerBoxSnapshot = (data["piecesPerBoxSnapshot"] as? Number)?.toInt(),
+      boxesPerCartonSnapshot = (data["boxesPerCartonSnapshot"] as? Number)?.toInt(),
+      packSizeProvenance = safeEnum(
+        data["packSizeProvenance"],
+        if (unitType == UnitType.PIECE) PackSizeProvenance.NOT_APPLICABLE_PIECE else PackSizeProvenance.UNAVAILABLE_LEGACY
+      ),
+      returnedQuantityPieces = numInt(data, "returnedQuantityPieces"),
+      returnedCreditAmountPaise = numLong(data, "returnedCreditAmountPaise"),
+      returnedTotalCogsConsumedPaise = numLong(data, "returnedTotalCogsConsumedPaise"),
+      returnedSaleableCogsRestoredPaise = numLong(data, "returnedSaleableCogsRestoredPaise"),
+      returnedNonSaleableCogsPaise = numLong(data, "returnedNonSaleableCogsPaise")
+    )
+  }
 }

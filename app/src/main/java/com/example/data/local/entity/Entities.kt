@@ -5,11 +5,16 @@ import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
 import com.example.domain.model.AuditOperationType
+import com.example.domain.model.ChargeClassificationProvenance
+import com.example.domain.model.CostProvenance
 import com.example.domain.model.CreditDebitNoteType
 import com.example.domain.model.DiscountType
 import com.example.domain.model.ExpenseCategory
+import com.example.domain.model.FinancialAdjustmentEventType
+import com.example.domain.model.FinancialOperationScope
 import com.example.domain.model.InvoiceStatus
 import com.example.domain.model.NoteStatus
+import com.example.domain.model.PackSizeProvenance
 import com.example.domain.model.PartyType
 import com.example.domain.model.PaymentAllocationType
 import com.example.domain.model.PaymentMethod
@@ -36,7 +41,9 @@ data class ProductEntity(
   val minStockLevelPieces: Int,
   val isActive: Boolean = true,
   val createdAt: Long = System.currentTimeMillis(),
-  val deletedAt: Long? = null
+  val deletedAt: Long? = null,
+  val defaultPurchasePricePerBoxPaise: Long? = null,
+  val defaultSellingPricePerBoxPaise: Long? = null
 )
 
 @Entity(
@@ -81,8 +88,9 @@ data class ProductSupplierEntity(
   val productId: Long,
   val supplierId: Long,
   val supplierProductCode: String = "",
-  val purchaseCostPaise: Long,
-  val isPreferredSupplier: Boolean = false
+  val purchaseCostPaise: Long? = null,
+  val isPreferredSupplier: Boolean = false,
+  val purchaseCostPerBoxPaise: Long? = null
 )
 
 @Entity(
@@ -145,7 +153,8 @@ data class CustomerProductPriceEntity(
   @PrimaryKey(autoGenerate = true) val id: Long = 0,
   val customerId: Long,
   val productId: Long,
-  val customSellingPricePaise: Long
+  val customSellingPricePaise: Long? = null,
+  val customSellingPricePerBoxPaise: Long? = null
 )
 
 @Entity(
@@ -232,7 +241,10 @@ data class ProductBatchEntity(
   val currentQuantityPieces: Int,
   val purchaseCostPerPiecePaise: Long,
   val isActive: Boolean = true,
-  val createdAt: Long = System.currentTimeMillis()
+  val createdAt: Long = System.currentTimeMillis(),
+  val initialTotalPurchaseCostPaise: Long = initialQuantityPieces.toLong() * purchaseCostPerPiecePaise,
+  val remainingTotalCostPaise: Long = currentQuantityPieces.toLong() * purchaseCostPerPiecePaise,
+  val costProvenance: CostProvenance = CostProvenance.EXACT_V6
 )
 
 @Entity(
@@ -271,7 +283,13 @@ data class StockMovementEntity(
       onDelete = ForeignKey.RESTRICT
     )
   ],
-  indices = [Index("invoiceNumber", unique = true), Index("supplierId"), Index("invoiceDate"), Index("dueDate")]
+  indices = [
+    Index("invoiceNumber", unique = true),
+    Index("supplierId"),
+    Index("invoiceDate"),
+    Index("dueDate"),
+    Index("idempotencyKey", unique = true)
+  ]
 )
 data class PurchaseInvoiceEntity(
   @PrimaryKey(autoGenerate = true) val id: Long = 0,
@@ -298,7 +316,13 @@ data class PurchaseInvoiceEntity(
   val updatedAt: Long = createdAt,
   val partyNameSnapshot: String = "",
   val partyPhoneSnapshot: String = "",
-  val partyAddressSnapshot: String = ""
+  val partyAddressSnapshot: String = "",
+  val capitalizedAcquisitionChargesPaise: Long = 0L,
+  val nonInventoryChargesPaise: Long = 0L,
+  val chargeClassificationProvenance: ChargeClassificationProvenance = ChargeClassificationProvenance.NONE,
+  val originalTotalAmountPaise: Long = totalAmountPaise,
+  val originalInvoiceDate: Long = invoiceDate,
+  val idempotencyKey: String? = null
 )
 
 @Entity(
@@ -332,7 +356,16 @@ data class PurchaseInvoiceItemEntity(
   val unitType: UnitType = UnitType.PIECE,
   val unitQuantity: Int = quantityPieces,
   val unitRatePaise: Long = costPerPiecePaise,
-  val itemDiscountPaise: Long = 0L
+  val itemDiscountPaise: Long = 0L,
+  val allocatedInvoiceDiscountPaise: Long = 0L,
+  val allocatedAcquisitionChargePaise: Long = 0L,
+  val effectiveLandedTotalCostPaise: Long = lineTotalPaise,
+  val nonInventoryExpenseReclassifiedPaise: Long = 0L,
+  val piecesPerBoxSnapshot: Int? = null,
+  val boxesPerCartonSnapshot: Int? = null,
+  val packSizeProvenance: PackSizeProvenance = PackSizeProvenance.NOT_APPLICABLE_PIECE,
+  val returnedQuantityPieces: Int = 0,
+  val returnedCreditAmountPaise: Long = 0L
 )
 
 @Entity(
@@ -345,7 +378,13 @@ data class PurchaseInvoiceItemEntity(
       onDelete = ForeignKey.RESTRICT
     )
   ],
-  indices = [Index("invoiceNumber", unique = true), Index("customerId"), Index("invoiceDate"), Index("dueDate")]
+  indices = [
+    Index("invoiceNumber", unique = true),
+    Index("customerId"),
+    Index("invoiceDate"),
+    Index("dueDate"),
+    Index("idempotencyKey", unique = true)
+  ]
 )
 data class SalesInvoiceEntity(
   @PrimaryKey(autoGenerate = true) val id: Long = 0,
@@ -372,7 +411,10 @@ data class SalesInvoiceEntity(
   val updatedAt: Long = createdAt,
   val partyNameSnapshot: String = "",
   val partyPhoneSnapshot: String = "",
-  val partyAddressSnapshot: String = ""
+  val partyAddressSnapshot: String = "",
+  val originalTotalAmountPaise: Long = totalAmountPaise,
+  val originalInvoiceDate: Long = invoiceDate,
+  val idempotencyKey: String? = null
 )
 
 @Entity(
@@ -405,12 +447,28 @@ data class SalesInvoiceItemEntity(
   val unitType: UnitType = UnitType.PIECE,
   val unitQuantity: Int = quantityPieces,
   val unitRatePaise: Long = unitPricePaise,
-  val itemDiscountPaise: Long = 0L
+  val itemDiscountPaise: Long = 0L,
+  val lineGroupId: String = "",
+  val logicalUnitType: UnitType = unitType,
+  val logicalUnitQuantity: Int = unitQuantity,
+  val logicalUnitRatePaise: Long = unitRatePaise,
+  val allocatedInvoiceDiscountPaise: Long = 0L,
+  val netRefundableLineTotalPaise: Long = lineTotalPaise,
+  val allocatedCogsPaise: Long = 0L,
+  val cogsProvenance: CostProvenance = CostProvenance.EXACT_V6,
+  val piecesPerBoxSnapshot: Int? = null,
+  val boxesPerCartonSnapshot: Int? = null,
+  val packSizeProvenance: PackSizeProvenance = PackSizeProvenance.NOT_APPLICABLE_PIECE,
+  val returnedQuantityPieces: Int = 0,
+  val returnedCreditAmountPaise: Long = 0L,
+  val returnedTotalCogsConsumedPaise: Long = 0L,
+  val returnedSaleableCogsRestoredPaise: Long = 0L,
+  val returnedNonSaleableCogsPaise: Long = 0L
 )
 
 @Entity(
   tableName = "expenses",
-  indices = [Index("category"), Index("expenseDate")]
+  indices = [Index("category"), Index("expenseDate"), Index("idempotencyKey", unique = true)]
 )
 data class ExpenseEntity(
   @PrimaryKey(autoGenerate = true) val id: Long = 0,
@@ -421,7 +479,8 @@ data class ExpenseEntity(
   val referenceNumber: String = "",
   val notes: String = "",
   val createdAt: Long = System.currentTimeMillis(),
-  val deletedAt: Long? = null
+  val deletedAt: Long? = null,
+  val idempotencyKey: String? = null
 )
 
 @Entity(
@@ -565,7 +624,10 @@ data class SalesReturnItemEntity(
   val unitPricePaise: Long,
   val lineTotalPaise: Long,
   val condition: ReturnCondition,
-  val restoredToSaleableStock: Boolean
+  val restoredToSaleableStock: Boolean,
+  val costConsumedPaise: Long = 0L,
+  val costRestoredToSaleablePaise: Long = 0L,
+  val costNonSaleablePaise: Long = 0L
 )
 
 @Entity(
@@ -729,4 +791,82 @@ data class FinancialAuditLogEntity(
   val createdAt: Long = System.currentTimeMillis()
 )
 
+// ==========================================
+// Phase 1 (V6) Entities: Baselines, Adjustment Events & Idempotency Operations
+// ==========================================
+
+@Entity(
+  tableName = "financial_invoice_baselines",
+  indices = [
+    Index(value = ["invoiceType", "invoiceId"], unique = true),
+    Index("originalInvoiceDate"),
+    Index(value = ["partyType", "partyId"])
+  ]
+)
+data class FinancialInvoiceBaselineEntity(
+  @PrimaryKey(autoGenerate = true) val id: Long = 0,
+  val invoiceType: String,
+  val invoiceId: Long,
+  val invoiceNumberSnapshot: String,
+  val partyType: PartyType,
+  val partyId: Long,
+  val partyNameSnapshot: String,
+  val originalInvoiceDate: Long,
+  val originalSubtotalPaise: Long,
+  val originalDiscountAmountPaise: Long,
+  val originalAdditionalChargesPaise: Long,
+  val originalCapitalizedChargesPaise: Long = 0L,
+  val originalNonInventoryChargesPaise: Long = 0L,
+  val originalTotalAmountPaise: Long,
+  val originalCogsOrLandedCostPaise: Long = 0L,
+  val provenance: String,
+  val lineSummaryJson: String = "[]",
+  val createdAt: Long = System.currentTimeMillis()
+)
+
+@Entity(
+  tableName = "financial_adjustment_events",
+  indices = [
+    Index("effectiveDate"),
+    Index("originalTransactionDate"),
+    Index(value = ["sourceEntityType", "sourceEntityId"]),
+    Index("idempotencyKey", unique = true)
+  ]
+)
+data class FinancialAdjustmentEventEntity(
+  @PrimaryKey(autoGenerate = true) val id: Long = 0,
+  val eventType: FinancialAdjustmentEventType,
+  val sourceEntityType: String,
+  val sourceEntityId: Long,
+  val relatedPartyType: PartyType? = null,
+  val relatedPartyId: Long? = null,
+  val effectiveDate: Long,
+  val originalTransactionDate: Long,
+  val revenueDeltaPaise: Long = 0L,
+  val purchaseDeltaPaise: Long = 0L,
+  val cogsDeltaPaise: Long = 0L,
+  val nonInventoryExpenseDeltaPaise: Long = 0L,
+  val reason: String,
+  val operationReference: String = "",
+  val idempotencyKey: String? = null,
+  val createdAt: Long = System.currentTimeMillis()
+)
+
+@Entity(
+  tableName = "financial_operations",
+  indices = [
+    Index(value = ["operationScope", "idempotencyKey"], unique = true),
+    Index("createdAt")
+  ]
+)
+data class FinancialOperationEntity(
+  @PrimaryKey(autoGenerate = true) val id: Long = 0,
+  val operationScope: FinancialOperationScope,
+  val idempotencyKey: String,
+  val payloadHash: String,
+  val status: String = "COMMITTED",
+  val resultEntityType: String,
+  val resultEntityId: Long,
+  val createdAt: Long = System.currentTimeMillis()
+)
 

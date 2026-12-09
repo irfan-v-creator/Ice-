@@ -167,9 +167,12 @@ class CustomerViewModel(
     viewModelScope.launch {
       try {
         val loadedPrices = customerRepository.getCustomPricesSync(customer.id)
-          .associate { cp ->
-            cp.productId to SubledgerCalculationEngine.formatPaiseForInput(cp.customSellingPricePaise)
+          .mapNotNull { cp ->
+            cp.customSellingPricePaise?.let { piecePaise ->
+              cp.productId to SubledgerCalculationEngine.formatPaiseForInput(piecePaise)
+            }
           }
+          .toMap()
         if (_formState.value.id == customer.id) {
           _formState.value = _formState.value.copy(
             customPrices = loadedPrices,

@@ -2,6 +2,7 @@ package com.example.data.local
 
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import java.math.BigInteger
 
 object DatabaseMigrations {
 
@@ -964,6 +965,693 @@ object DatabaseMigrations {
       db.execSQL("CREATE INDEX IF NOT EXISTS `index_financial_audit_logs_entityType_entityId` ON `financial_audit_logs` (`entityType`, `entityId`)")
       db.execSQL("CREATE INDEX IF NOT EXISTS `index_financial_audit_logs_relatedPartyType_relatedPartyId` ON `financial_audit_logs` (`relatedPartyType`, `relatedPartyId`)")
       db.execSQL("CREATE INDEX IF NOT EXISTS `index_financial_audit_logs_createdAt` ON `financial_audit_logs` (`createdAt`)")
+    }
+  }
+
+  val MIGRATION_5_6 = object : Migration(5, 6) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+      // 1. Products: independent optional box prices
+      db.execSQL("ALTER TABLE `products` ADD COLUMN `defaultPurchasePricePerBoxPaise` INTEGER")
+      db.execSQL("ALTER TABLE `products` ADD COLUMN `defaultSellingPricePerBoxPaise` INTEGER")
+
+      // 2. Rebuild product_suppliers: purchaseCostPaise becomes nullable, add purchaseCostPerBoxPaise (preserving 0L vs null)
+      db.execSQL(
+        """
+        CREATE TABLE IF NOT EXISTS `product_suppliers_v6` (
+          `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+          `productId` INTEGER NOT NULL,
+          `supplierId` INTEGER NOT NULL,
+          `supplierProductCode` TEXT NOT NULL,
+          `purchaseCostPaise` INTEGER,
+          `isPreferredSupplier` INTEGER NOT NULL,
+          `purchaseCostPerBoxPaise` INTEGER,
+          FOREIGN KEY(`productId`) REFERENCES `products`(`id`) ON UPDATE NO ACTION ON DELETE RESTRICT,
+          FOREIGN KEY(`supplierId`) REFERENCES `suppliers`(`id`) ON UPDATE NO ACTION ON DELETE RESTRICT
+        )
+        """.trimIndent()
+      )
+      db.execSQL(
+        """
+        INSERT INTO `product_suppliers_v6` (
+          `id`, `productId`, `supplierId`, `supplierProductCode`,
+          `purchaseCostPaise`, `isPreferredSupplier`, `purchaseCostPerBoxPaise`
+        )
+        SELECT `id`, `productId`, `supplierId`, `supplierProductCode`,
+               `purchaseCostPaise`, `isPreferredSupplier`, NULL
+        FROM `product_suppliers`
+        """.trimIndent()
+      )
+      db.execSQL("DROP TABLE `product_suppliers`")
+      db.execSQL("ALTER TABLE `product_suppliers_v6` RENAME TO `product_suppliers`")
+      db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_product_suppliers_productId_supplierId` ON `product_suppliers` (`productId`, `supplierId`)")
+      db.execSQL("CREATE INDEX IF NOT EXISTS `index_product_suppliers_supplierId` ON `product_suppliers` (`supplierId`)")
+
+      // 3. Rebuild customer_product_prices: customSellingPricePaise becomes nullable, add customSellingPricePerBoxPaise
+      db.execSQL(
+        """
+        CREATE TABLE IF NOT EXISTS `customer_product_prices_v6` (
+          `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+          `customerId` INTEGER NOT NULL,
+          `productId` INTEGER NOT NULL,
+          `customSellingPricePaise` INTEGER,
+          `customSellingPricePerBoxPaise` INTEGER,
+          FOREIGN KEY(`customerId`) REFERENCES `customers`(`id`) ON UPDATE NO ACTION ON DELETE RESTRICT,
+          FOREIGN KEY(`productId`) REFERENCES `products`(`id`) ON UPDATE NO ACTION ON DELETE RESTRICT
+        )
+        """.trimIndent()
+      )
+      db.execSQL(
+        """
+        INSERT INTO `customer_product_prices_v6` (
+          `id`, `customerId`, `productId`, `customSellingPricePaise`, `customSellingPricePerBoxPaise`
+        )
+        SELECT `id`, `customerId`, `productId`, `customSellingPricePaise`, NULL
+        FROM `customer_product_prices`
+        """.trimIndent()
+      )
+      db.execSQL("DROP TABLE `customer_product_prices`")
+      db.execSQL("ALTER TABLE `customer_product_prices_v6` RENAME TO `customer_product_prices`")
+      db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_customer_product_prices_customerId_productId` ON `customer_product_prices` (`customerId`, `productId`)")
+      db.execSQL("CREATE INDEX IF NOT EXISTS `index_customer_product_prices_productId` ON `customer_product_prices` (`productId`)")
+
+      // 4. product_batches: exact batch cost conservation & provenance
+      db.execSQL("ALTER TABLE `product_batches` ADD COLUMN `initialTotalPurchaseCostPaise` INTEGER NOT NULL DEFAULT 0")
+      db.execSQL("ALTER TABLE `product_batches` ADD COLUMN `remainingTotalCostPaise` INTEGER NOT NULL DEFAULT 0")
+      db.execSQL("ALTER TABLE `product_batches` ADD COLUMN `costProvenance` TEXT NOT NULL DEFAULT 'LEGACY_V5_PIECE_COST'")
+      db.execSQL(
+        """
+        UPDATE `product_batches`
+        SET `initialTotalPurchaseCostPaise` = `initialQuantityPieces` * `purchaseCostPerPiecePaise`,
+            `remainingTotalCostPaise` = `currentQuantityPieces` * `purchaseCostPerPiecePaise`,
+            `costProvenance` = 'LEGACY_V5_PIECE_COST'
+        """.trimIndent()
+      )
+
+      // 5. purchase_invoices: charge classification, original baseline snapshots, idempotencyKey
+      db.execSQL("ALTER TABLE `purchase_invoices` ADD COLUMN `capitalizedAcquisitionChargesPaise` INTEGER NOT NULL DEFAULT 0")
+      db.execSQL("ALTER TABLE `purchase_invoices` ADD COLUMN `nonInventoryChargesPaise` INTEGER NOT NULL DEFAULT 0")
+      db.execSQL("ALTER TABLE `purchase_invoices` ADD COLUMN `chargeClassificationProvenance` TEXT NOT NULL DEFAULT 'NONE'")
+      db.execSQL("ALTER TABLE `purchase_invoices` ADD COLUMN `originalTotalAmountPaise` INTEGER NOT NULL DEFAULT 0")
+      db.execSQL("ALTER TABLE `purchase_invoices` ADD COLUMN `originalInvoiceDate` INTEGER NOT NULL DEFAULT 0")
+      db.execSQL("ALTER TABLE `purchase_invoices` ADD COLUMN `idempotencyKey` TEXT")
+      db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_purchase_invoices_idempotencyKey` ON `purchase_invoices` (`idempotencyKey`)")
+      db.execSQL(
+        """
+        UPDATE `purchase_invoices`
+        SET `originalTotalAmountPaise` = `totalAmountPaise`,
+            `originalInvoiceDate` = `invoiceDate`,
+            `chargeClassificationProvenance` = CASE
+              WHEN `additionalChargesPaise` > 0 THEN 'LEGACY_UNCLASSIFIED'
+              ELSE 'NONE'
+            END
+        """.trimIndent()
+      )
+
+      // 6. purchase_invoice_items: landed cost, pack-size recovery (never touching product_units), return counters
+      db.execSQL("ALTER TABLE `purchase_invoice_items` ADD COLUMN `allocatedInvoiceDiscountPaise` INTEGER NOT NULL DEFAULT 0")
+      db.execSQL("ALTER TABLE `purchase_invoice_items` ADD COLUMN `allocatedAcquisitionChargePaise` INTEGER NOT NULL DEFAULT 0")
+      db.execSQL("ALTER TABLE `purchase_invoice_items` ADD COLUMN `effectiveLandedTotalCostPaise` INTEGER NOT NULL DEFAULT 0")
+      db.execSQL("ALTER TABLE `purchase_invoice_items` ADD COLUMN `nonInventoryExpenseReclassifiedPaise` INTEGER NOT NULL DEFAULT 0")
+      db.execSQL("ALTER TABLE `purchase_invoice_items` ADD COLUMN `piecesPerBoxSnapshot` INTEGER")
+      db.execSQL("ALTER TABLE `purchase_invoice_items` ADD COLUMN `boxesPerCartonSnapshot` INTEGER")
+      db.execSQL("ALTER TABLE `purchase_invoice_items` ADD COLUMN `packSizeProvenance` TEXT NOT NULL DEFAULT 'NOT_APPLICABLE_PIECE'")
+      db.execSQL("ALTER TABLE `purchase_invoice_items` ADD COLUMN `returnedQuantityPieces` INTEGER NOT NULL DEFAULT 0")
+      db.execSQL("ALTER TABLE `purchase_invoice_items` ADD COLUMN `returnedCreditAmountPaise` INTEGER NOT NULL DEFAULT 0")
+      db.execSQL(
+        """
+        UPDATE `purchase_invoice_items`
+        SET `effectiveLandedTotalCostPaise` = `lineTotalPaise`,
+            `piecesPerBoxSnapshot` = CASE
+              WHEN `unitType` = 'BOX' AND `unitQuantity` > 0 AND `quantityPieces` > 0 AND (`quantityPieces` % `unitQuantity`) = 0
+              THEN (`quantityPieces` / `unitQuantity`)
+              ELSE NULL
+            END,
+            `boxesPerCartonSnapshot` = NULL,
+            `packSizeProvenance` = CASE
+              WHEN `unitType` = 'PIECE' THEN 'NOT_APPLICABLE_PIECE'
+              WHEN `unitType` = 'BOX' AND `unitQuantity` > 0 AND `quantityPieces` > 0 AND (`quantityPieces` % `unitQuantity`) = 0
+              THEN 'RECOVERED_VERIFIABLE'
+              ELSE 'UNAVAILABLE_LEGACY'
+            END
+        """.trimIndent()
+      )
+      backfillPurchaseDiscountsAndReturnsV5(db)
+
+      // 7. sales_invoices: original baseline snapshots & idempotencyKey
+      db.execSQL("ALTER TABLE `sales_invoices` ADD COLUMN `originalTotalAmountPaise` INTEGER NOT NULL DEFAULT 0")
+      db.execSQL("ALTER TABLE `sales_invoices` ADD COLUMN `originalInvoiceDate` INTEGER NOT NULL DEFAULT 0")
+      db.execSQL("ALTER TABLE `sales_invoices` ADD COLUMN `idempotencyKey` TEXT")
+      db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_sales_invoices_idempotencyKey` ON `sales_invoices` (`idempotencyKey`)")
+      db.execSQL(
+        """
+        UPDATE `sales_invoices`
+        SET `originalTotalAmountPaise` = `totalAmountPaise`,
+            `originalInvoiceDate` = `invoiceDate`
+        """.trimIndent()
+      )
+
+      // 8. sales_invoice_items & sales_return_items: logical lines, discount, COGS, pack-size recovery, return backfill
+      db.execSQL("ALTER TABLE `sales_invoice_items` ADD COLUMN `lineGroupId` TEXT NOT NULL DEFAULT ''")
+      db.execSQL("ALTER TABLE `sales_invoice_items` ADD COLUMN `logicalUnitType` TEXT NOT NULL DEFAULT 'PIECE'")
+      db.execSQL("ALTER TABLE `sales_invoice_items` ADD COLUMN `logicalUnitQuantity` INTEGER NOT NULL DEFAULT 0")
+      db.execSQL("ALTER TABLE `sales_invoice_items` ADD COLUMN `logicalUnitRatePaise` INTEGER NOT NULL DEFAULT 0")
+      db.execSQL("ALTER TABLE `sales_invoice_items` ADD COLUMN `allocatedInvoiceDiscountPaise` INTEGER NOT NULL DEFAULT 0")
+      db.execSQL("ALTER TABLE `sales_invoice_items` ADD COLUMN `netRefundableLineTotalPaise` INTEGER NOT NULL DEFAULT 0")
+      db.execSQL("ALTER TABLE `sales_invoice_items` ADD COLUMN `allocatedCogsPaise` INTEGER NOT NULL DEFAULT 0")
+      db.execSQL("ALTER TABLE `sales_invoice_items` ADD COLUMN `cogsProvenance` TEXT NOT NULL DEFAULT 'LEGACY_V5_PIECE_COST'")
+      db.execSQL("ALTER TABLE `sales_invoice_items` ADD COLUMN `piecesPerBoxSnapshot` INTEGER")
+      db.execSQL("ALTER TABLE `sales_invoice_items` ADD COLUMN `boxesPerCartonSnapshot` INTEGER")
+      db.execSQL("ALTER TABLE `sales_invoice_items` ADD COLUMN `packSizeProvenance` TEXT NOT NULL DEFAULT 'NOT_APPLICABLE_PIECE'")
+      db.execSQL("ALTER TABLE `sales_invoice_items` ADD COLUMN `returnedQuantityPieces` INTEGER NOT NULL DEFAULT 0")
+      db.execSQL("ALTER TABLE `sales_invoice_items` ADD COLUMN `returnedCreditAmountPaise` INTEGER NOT NULL DEFAULT 0")
+      db.execSQL("ALTER TABLE `sales_invoice_items` ADD COLUMN `returnedTotalCogsConsumedPaise` INTEGER NOT NULL DEFAULT 0")
+      db.execSQL("ALTER TABLE `sales_invoice_items` ADD COLUMN `returnedSaleableCogsRestoredPaise` INTEGER NOT NULL DEFAULT 0")
+      db.execSQL("ALTER TABLE `sales_invoice_items` ADD COLUMN `returnedNonSaleableCogsPaise` INTEGER NOT NULL DEFAULT 0")
+
+      db.execSQL(
+        """
+        UPDATE `sales_invoice_items`
+        SET `lineGroupId` = 'legacy-sii-' || `id`,
+            `logicalUnitType` = `unitType`,
+            `logicalUnitQuantity` = `unitQuantity`,
+            `logicalUnitRatePaise` = `unitRatePaise`,
+            `netRefundableLineTotalPaise` = `lineTotalPaise`,
+            `allocatedCogsPaise` = COALESCE(
+              (SELECT pb.`purchaseCostPerPiecePaise` FROM `product_batches` pb WHERE pb.`id` = `sales_invoice_items`.`batchId`),
+              0
+            ) * `quantityPieces`,
+            `cogsProvenance` = 'LEGACY_V5_PIECE_COST',
+            `piecesPerBoxSnapshot` = CASE
+              WHEN `unitType` = 'BOX' AND `unitQuantity` > 0 AND `quantityPieces` > 0 AND (`quantityPieces` % `unitQuantity`) = 0
+              THEN (`quantityPieces` / `unitQuantity`)
+              ELSE NULL
+            END,
+            `boxesPerCartonSnapshot` = NULL,
+            `packSizeProvenance` = CASE
+              WHEN `unitType` = 'PIECE' THEN 'NOT_APPLICABLE_PIECE'
+              WHEN `unitType` = 'BOX' AND `unitQuantity` > 0 AND `quantityPieces` > 0 AND (`quantityPieces` % `unitQuantity`) = 0
+              THEN 'RECOVERED_VERIFIABLE'
+              ELSE 'UNAVAILABLE_LEGACY'
+            END
+        """.trimIndent()
+      )
+
+      db.execSQL("ALTER TABLE `sales_return_items` ADD COLUMN `costConsumedPaise` INTEGER NOT NULL DEFAULT 0")
+      db.execSQL("ALTER TABLE `sales_return_items` ADD COLUMN `costRestoredToSaleablePaise` INTEGER NOT NULL DEFAULT 0")
+      db.execSQL("ALTER TABLE `sales_return_items` ADD COLUMN `costNonSaleablePaise` INTEGER NOT NULL DEFAULT 0")
+
+      backfillSalesDiscountsAndReturnsV5(db)
+
+      // 9. expenses: idempotencyKey
+      db.execSQL("ALTER TABLE `expenses` ADD COLUMN `idempotencyKey` TEXT")
+      db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_expenses_idempotencyKey` ON `expenses` (`idempotencyKey`)")
+
+      // 10. Create financial_invoice_baselines
+      db.execSQL(
+        """
+        CREATE TABLE IF NOT EXISTS `financial_invoice_baselines` (
+          `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+          `invoiceType` TEXT NOT NULL,
+          `invoiceId` INTEGER NOT NULL,
+          `invoiceNumberSnapshot` TEXT NOT NULL,
+          `partyType` TEXT NOT NULL,
+          `partyId` INTEGER NOT NULL,
+          `partyNameSnapshot` TEXT NOT NULL,
+          `originalInvoiceDate` INTEGER NOT NULL,
+          `originalSubtotalPaise` INTEGER NOT NULL,
+          `originalDiscountAmountPaise` INTEGER NOT NULL,
+          `originalAdditionalChargesPaise` INTEGER NOT NULL,
+          `originalCapitalizedChargesPaise` INTEGER NOT NULL,
+          `originalNonInventoryChargesPaise` INTEGER NOT NULL,
+          `originalTotalAmountPaise` INTEGER NOT NULL,
+          `originalCogsOrLandedCostPaise` INTEGER NOT NULL,
+          `provenance` TEXT NOT NULL,
+          `lineSummaryJson` TEXT NOT NULL,
+          `createdAt` INTEGER NOT NULL
+        )
+        """.trimIndent()
+      )
+      db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_financial_invoice_baselines_invoiceType_invoiceId` ON `financial_invoice_baselines` (`invoiceType`, `invoiceId`)")
+      db.execSQL("CREATE INDEX IF NOT EXISTS `index_financial_invoice_baselines_originalInvoiceDate` ON `financial_invoice_baselines` (`originalInvoiceDate`)")
+      db.execSQL("CREATE INDEX IF NOT EXISTS `index_financial_invoice_baselines_partyType_partyId` ON `financial_invoice_baselines` (`partyType`, `partyId`)")
+
+      // 11. Create financial_adjustment_events
+      db.execSQL(
+        """
+        CREATE TABLE IF NOT EXISTS `financial_adjustment_events` (
+          `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+          `eventType` TEXT NOT NULL,
+          `sourceEntityType` TEXT NOT NULL,
+          `sourceEntityId` INTEGER NOT NULL,
+          `relatedPartyType` TEXT,
+          `relatedPartyId` INTEGER,
+          `effectiveDate` INTEGER NOT NULL,
+          `originalTransactionDate` INTEGER NOT NULL,
+          `revenueDeltaPaise` INTEGER NOT NULL,
+          `purchaseDeltaPaise` INTEGER NOT NULL,
+          `cogsDeltaPaise` INTEGER NOT NULL,
+          `nonInventoryExpenseDeltaPaise` INTEGER NOT NULL,
+          `reason` TEXT NOT NULL,
+          `operationReference` TEXT NOT NULL,
+          `idempotencyKey` TEXT,
+          `createdAt` INTEGER NOT NULL
+        )
+        """.trimIndent()
+      )
+      db.execSQL("CREATE INDEX IF NOT EXISTS `index_financial_adjustment_events_effectiveDate` ON `financial_adjustment_events` (`effectiveDate`)")
+      db.execSQL("CREATE INDEX IF NOT EXISTS `index_financial_adjustment_events_originalTransactionDate` ON `financial_adjustment_events` (`originalTransactionDate`)")
+      db.execSQL("CREATE INDEX IF NOT EXISTS `index_financial_adjustment_events_sourceEntityType_sourceEntityId` ON `financial_adjustment_events` (`sourceEntityType`, `sourceEntityId`)")
+      db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_financial_adjustment_events_idempotencyKey` ON `financial_adjustment_events` (`idempotencyKey`)")
+
+      // 12. Create financial_operations
+      db.execSQL(
+        """
+        CREATE TABLE IF NOT EXISTS `financial_operations` (
+          `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+          `operationScope` TEXT NOT NULL,
+          `idempotencyKey` TEXT NOT NULL,
+          `payloadHash` TEXT NOT NULL,
+          `status` TEXT NOT NULL,
+          `resultEntityType` TEXT NOT NULL,
+          `resultEntityId` INTEGER NOT NULL,
+          `createdAt` INTEGER NOT NULL
+        )
+        """.trimIndent()
+      )
+      db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_financial_operations_operationScope_idempotencyKey` ON `financial_operations` (`operationScope`, `idempotencyKey`)")
+      db.execSQL("CREATE INDEX IF NOT EXISTS `index_financial_operations_createdAt` ON `financial_operations` (`createdAt`)")
+
+      // 13. Backfill immutable baselines & verifiable V5 return adjustment events
+      backfillV5BaselinesAndReturnEvents(db)
+    }
+
+    private fun backfillPurchaseDiscountsAndReturnsV5(db: SupportSQLiteDatabase) {
+      val invoiceCursor = db.query(
+        "SELECT `id`, `discountAmountPaise` FROM `purchase_invoices` WHERE `discountAmountPaise` > 0"
+      )
+      val invoiceDiscounts = mutableListOf<Pair<Long, Long>>()
+      invoiceCursor.use { c ->
+        while (c.moveToNext()) {
+          invoiceDiscounts += c.getLong(0) to c.getLong(1)
+        }
+      }
+      for ((invoiceId, discount) in invoiceDiscounts) {
+        val items = mutableListOf<Pair<Long, Long>>()
+        db.query(
+          "SELECT `id`, `lineTotalPaise` FROM `purchase_invoice_items` WHERE `purchaseInvoiceId` = ? ORDER BY `id` ASC",
+          arrayOf<Any>(invoiceId)
+        ).use { c ->
+          while (c.moveToNext()) {
+            items += c.getLong(0) to c.getLong(1).coerceAtLeast(0L)
+          }
+        }
+        if (items.isEmpty()) continue
+        val allocated = allocateProRataDeterministic(discount, items.map { it.second })
+        items.forEachIndexed { idx, (itemId, lineTotal) ->
+          val itemDiscount = allocated[idx].coerceAtMost(lineTotal)
+          val landed = (lineTotal - itemDiscount).coerceAtLeast(0L)
+          db.execSQL(
+            "UPDATE `purchase_invoice_items` SET `allocatedInvoiceDiscountPaise` = ?, `effectiveLandedTotalCostPaise` = ? WHERE `id` = ?",
+            arrayOf<Any>(itemDiscount, landed, itemId)
+          )
+        }
+      }
+
+      // Backfill cumulative purchase returns onto purchase_invoice_items
+      val prCursor = db.query(
+        """
+        SELECT pri.`originalPurchaseInvoiceItemId`, pr.`purchaseInvoiceId`, pri.`productId`,
+               pri.`batchNumberSnapshot`, pri.`quantityPieces`, pri.`lineTotalPaise`
+        FROM `purchase_return_items` pri
+        INNER JOIN `purchase_returns` pr ON pr.`id` = pri.`purchaseReturnId`
+        ORDER BY pr.`returnDate` ASC, pri.`id` ASC
+        """.trimIndent()
+      )
+      prCursor.use { c ->
+        while (c.moveToNext()) {
+          val origId = if (c.isNull(0)) null else c.getLong(0)
+          val invoiceId = c.getLong(1)
+          val productId = c.getLong(2)
+          val batchNo = c.getString(3) ?: ""
+          val qty = c.getInt(4).coerceAtLeast(0)
+          val lineTotal = c.getLong(5).coerceAtLeast(0L)
+
+          val targetItemId = origId ?: db.query(
+            """
+            SELECT `id` FROM `purchase_invoice_items`
+            WHERE `purchaseInvoiceId` = ? AND `productId` = ?
+            ORDER BY CASE WHEN `batchNumber` = ? THEN 0 ELSE 1 END, `id` ASC
+            LIMIT 1
+            """.trimIndent(),
+            arrayOf<Any>(invoiceId, productId, batchNo)
+          ).use { ic -> if (ic.moveToFirst()) ic.getLong(0) else null }
+
+          if (targetItemId != null) {
+            db.execSQL(
+              """
+              UPDATE `purchase_invoice_items`
+              SET `returnedQuantityPieces` = `returnedQuantityPieces` + ?,
+                  `returnedCreditAmountPaise` = `returnedCreditAmountPaise` + ?
+              WHERE `id` = ?
+              """.trimIndent(),
+              arrayOf<Any>(qty, lineTotal, targetItemId)
+            )
+          }
+        }
+      }
+    }
+
+    private fun backfillSalesDiscountsAndReturnsV5(db: SupportSQLiteDatabase) {
+      val invoiceCursor = db.query(
+        "SELECT `id`, `discountAmountPaise` FROM `sales_invoices` WHERE `discountAmountPaise` > 0"
+      )
+      val invoiceDiscounts = mutableListOf<Pair<Long, Long>>()
+      invoiceCursor.use { c ->
+        while (c.moveToNext()) {
+          invoiceDiscounts += c.getLong(0) to c.getLong(1)
+        }
+      }
+      for ((invoiceId, discount) in invoiceDiscounts) {
+        val items = mutableListOf<Pair<Long, Long>>()
+        db.query(
+          "SELECT `id`, `lineTotalPaise` FROM `sales_invoice_items` WHERE `salesInvoiceId` = ? ORDER BY `id` ASC",
+          arrayOf<Any>(invoiceId)
+        ).use { c ->
+          while (c.moveToNext()) {
+            items += c.getLong(0) to c.getLong(1).coerceAtLeast(0L)
+          }
+        }
+        if (items.isEmpty()) continue
+        val allocated = allocateProRataDeterministic(discount, items.map { it.second })
+        items.forEachIndexed { idx, (itemId, lineTotal) ->
+          val itemDiscount = allocated[idx].coerceAtMost(lineTotal)
+          val netRefundable = (lineTotal - itemDiscount).coerceAtLeast(0L)
+          db.execSQL(
+            "UPDATE `sales_invoice_items` SET `allocatedInvoiceDiscountPaise` = ?, `netRefundableLineTotalPaise` = ? WHERE `id` = ?",
+            arrayOf<Any>(itemDiscount, netRefundable, itemId)
+          )
+        }
+      }
+
+      // Backfill cumulative sales returns & per-return COGS conservation
+      data class ReturnRow(
+        val returnItemId: Long,
+        val origItemId: Long?,
+        val invoiceId: Long,
+        val productId: Long,
+        val batchId: Long,
+        val qty: Int,
+        val lineTotal: Long,
+        val restoredToSaleable: Boolean
+      )
+      val returnRows = mutableListOf<ReturnRow>()
+      db.query(
+        """
+        SELECT sri.`id`, sri.`originalSalesInvoiceItemId`, sr.`salesInvoiceId`, sri.`productId`,
+               sri.`batchId`, sri.`quantityPieces`, sri.`lineTotalPaise`, sri.`restoredToSaleableStock`
+        FROM `sales_return_items` sri
+        INNER JOIN `sales_returns` sr ON sr.`id` = sri.`salesReturnId`
+        ORDER BY sr.`returnDate` ASC, sri.`id` ASC
+        """.trimIndent()
+      ).use { c ->
+        while (c.moveToNext()) {
+          returnRows += ReturnRow(
+            returnItemId = c.getLong(0),
+            origItemId = if (c.isNull(1)) null else c.getLong(1),
+            invoiceId = c.getLong(2),
+            productId = c.getLong(3),
+            batchId = c.getLong(4),
+            qty = c.getInt(5).coerceAtLeast(0),
+            lineTotal = c.getLong(6).coerceAtLeast(0L),
+            restoredToSaleable = c.getInt(7) == 1
+          )
+        }
+      }
+
+      for (row in returnRows) {
+        val targetItemId = row.origItemId ?: db.query(
+          """
+          SELECT `id` FROM `sales_invoice_items`
+          WHERE `salesInvoiceId` = ? AND `productId` = ?
+          ORDER BY CASE WHEN `batchId` = ? THEN 0 ELSE 1 END, `id` ASC
+          LIMIT 1
+          """.trimIndent(),
+          arrayOf<Any>(row.invoiceId, row.productId, row.batchId)
+        ).use { ic -> if (ic.moveToFirst()) ic.getLong(0) else null }
+
+        val costConsumed = if (targetItemId != null) {
+          val poolInfo = db.query(
+            """
+            SELECT `quantityPieces`, `returnedQuantityPieces`, `allocatedCogsPaise`, `returnedTotalCogsConsumedPaise`
+            FROM `sales_invoice_items` WHERE `id` = ? LIMIT 1
+            """.trimIndent(),
+            arrayOf<Any>(targetItemId)
+          ).use { ic ->
+            if (ic.moveToFirst()) {
+              val origQty = ic.getInt(0)
+              val prevRetQty = ic.getInt(1)
+              val origCogs = ic.getLong(2)
+              val prevRetCogs = ic.getLong(3)
+              Triple(
+                (origQty - prevRetQty).coerceAtLeast(0),
+                (origCogs - prevRetCogs).coerceAtLeast(0L),
+                origQty
+              )
+            } else null
+          }
+          if (poolInfo != null && poolInfo.first > 0 && row.qty > 0) {
+            val remQty = poolInfo.first
+            val remCogs = poolInfo.second
+            val returnSlice = row.qty.coerceAtMost(remQty)
+            if (returnSlice == remQty) {
+              remCogs
+            } else {
+              (BigInteger.valueOf(remCogs)
+                .multiply(BigInteger.valueOf(returnSlice.toLong()))
+                .divide(BigInteger.valueOf(remQty.toLong()))).toLong()
+            }
+          } else {
+            val batchCost = db.query(
+              "SELECT `purchaseCostPerPiecePaise` FROM `product_batches` WHERE `id` = ? LIMIT 1",
+              arrayOf<Any>(row.batchId)
+            ).use { bc -> if (bc.moveToFirst()) bc.getLong(0) else 0L }
+            batchCost * row.qty.toLong()
+          }
+        } else {
+          val batchCost = db.query(
+            "SELECT `purchaseCostPerPiecePaise` FROM `product_batches` WHERE `id` = ? LIMIT 1",
+            arrayOf<Any>(row.batchId)
+          ).use { bc -> if (bc.moveToFirst()) bc.getLong(0) else 0L }
+          batchCost * row.qty.toLong()
+        }
+
+        val restoredCogs = if (row.restoredToSaleable) costConsumed else 0L
+        val nonSaleableCogs = if (row.restoredToSaleable) 0L else costConsumed
+
+        db.execSQL(
+          """
+          UPDATE `sales_return_items`
+          SET `costConsumedPaise` = ?,
+              `costRestoredToSaleablePaise` = ?,
+              `costNonSaleablePaise` = ?
+          WHERE `id` = ?
+          """.trimIndent(),
+          arrayOf<Any>(costConsumed, restoredCogs, nonSaleableCogs, row.returnItemId)
+        )
+
+        if (targetItemId != null) {
+          db.execSQL(
+            """
+            UPDATE `sales_invoice_items`
+            SET `returnedQuantityPieces` = `returnedQuantityPieces` + ?,
+                `returnedCreditAmountPaise` = `returnedCreditAmountPaise` + ?,
+                `returnedTotalCogsConsumedPaise` = `returnedTotalCogsConsumedPaise` + ?,
+                `returnedSaleableCogsRestoredPaise` = `returnedSaleableCogsRestoredPaise` + ?,
+                `returnedNonSaleableCogsPaise` = `returnedNonSaleableCogsPaise` + ?
+            WHERE `id` = ?
+            """.trimIndent(),
+            arrayOf<Any>(
+              row.qty,
+              row.lineTotal,
+              costConsumed,
+              restoredCogs,
+              nonSaleableCogs,
+              targetItemId
+            )
+          )
+        }
+      }
+    }
+
+    private fun backfillV5BaselinesAndReturnEvents(db: SupportSQLiteDatabase) {
+      db.execSQL(
+        """
+        INSERT OR IGNORE INTO `financial_invoice_baselines` (
+          `invoiceType`, `invoiceId`, `invoiceNumberSnapshot`, `partyType`, `partyId`,
+          `partyNameSnapshot`, `originalInvoiceDate`, `originalSubtotalPaise`,
+          `originalDiscountAmountPaise`, `originalAdditionalChargesPaise`,
+          `originalCapitalizedChargesPaise`, `originalNonInventoryChargesPaise`,
+          `originalTotalAmountPaise`, `originalCogsOrLandedCostPaise`,
+          `provenance`, `lineSummaryJson`, `createdAt`
+        )
+        SELECT
+          'SALES',
+          si.`id`,
+          si.`invoiceNumber`,
+          'CUSTOMER',
+          si.`customerId`,
+          si.`partyNameSnapshot`,
+          si.`invoiceDate`,
+          si.`subtotalPaise`,
+          si.`discountAmountPaise`,
+          si.`additionalChargesPaise`,
+          0,
+          0,
+          si.`totalAmountPaise`,
+          COALESCE((SELECT SUM(sii.`allocatedCogsPaise`) FROM `sales_invoice_items` sii WHERE sii.`salesInvoiceId` = si.`id`), 0),
+          CASE
+            WHEN si.`revisionVersion` = 1 AND si.`invoiceStatus` = 'ACTIVE' THEN 'LEGACY_V5_UNEDITED'
+            ELSE 'LEGACY_V5_PRE_EDIT_UNAVAILABLE'
+          END,
+          '[]',
+          si.`createdAt`
+        FROM `sales_invoices` si
+        """.trimIndent()
+      )
+
+      db.execSQL(
+        """
+        INSERT OR IGNORE INTO `financial_invoice_baselines` (
+          `invoiceType`, `invoiceId`, `invoiceNumberSnapshot`, `partyType`, `partyId`,
+          `partyNameSnapshot`, `originalInvoiceDate`, `originalSubtotalPaise`,
+          `originalDiscountAmountPaise`, `originalAdditionalChargesPaise`,
+          `originalCapitalizedChargesPaise`, `originalNonInventoryChargesPaise`,
+          `originalTotalAmountPaise`, `originalCogsOrLandedCostPaise`,
+          `provenance`, `lineSummaryJson`, `createdAt`
+        )
+        SELECT
+          'PURCHASE',
+          pi.`id`,
+          pi.`invoiceNumber`,
+          'SUPPLIER',
+          pi.`supplierId`,
+          pi.`partyNameSnapshot`,
+          pi.`invoiceDate`,
+          pi.`subtotalPaise`,
+          pi.`discountAmountPaise`,
+          pi.`additionalChargesPaise`,
+          pi.`capitalizedAcquisitionChargesPaise`,
+          pi.`nonInventoryChargesPaise`,
+          pi.`totalAmountPaise`,
+          COALESCE((SELECT SUM(pii.`effectiveLandedTotalCostPaise`) FROM `purchase_invoice_items` pii WHERE pii.`purchaseInvoiceId` = pi.`id`), 0),
+          CASE
+            WHEN pi.`revisionVersion` = 1 AND pi.`invoiceStatus` = 'ACTIVE' THEN 'LEGACY_V5_UNEDITED'
+            ELSE 'LEGACY_V5_PRE_EDIT_UNAVAILABLE'
+          END,
+          '[]',
+          pi.`createdAt`
+        FROM `purchase_invoices` pi
+        """.trimIndent()
+      )
+
+      // Verifiable V5 sales return events
+      db.execSQL(
+        """
+        INSERT OR IGNORE INTO `financial_adjustment_events` (
+          `eventType`, `sourceEntityType`, `sourceEntityId`, `relatedPartyType`, `relatedPartyId`,
+          `effectiveDate`, `originalTransactionDate`, `revenueDeltaPaise`, `purchaseDeltaPaise`,
+          `cogsDeltaPaise`, `nonInventoryExpenseDeltaPaise`, `reason`, `operationReference`,
+          `idempotencyKey`, `createdAt`
+        )
+        SELECT
+          'SALE_RETURN',
+          'SALES_RETURN',
+          sr.`id`,
+          'CUSTOMER',
+          sr.`customerId`,
+          sr.`returnDate`,
+          COALESCE((SELECT si.`invoiceDate` FROM `sales_invoices` si WHERE si.`id` = sr.`salesInvoiceId`), sr.`returnDate`),
+          -sr.`totalReturnAmountPaise`,
+          0,
+          -COALESCE((SELECT SUM(sri.`costRestoredToSaleablePaise`) FROM `sales_return_items` sri WHERE sri.`salesReturnId` = sr.`id`), 0),
+          0,
+          sr.`reason`,
+          sr.`returnNumber`,
+          'legacy-v5-sr-' || sr.`id`,
+          sr.`createdAt`
+        FROM `sales_returns` sr
+        """.trimIndent()
+      )
+
+      // Verifiable V5 purchase return events
+      db.execSQL(
+        """
+        INSERT OR IGNORE INTO `financial_adjustment_events` (
+          `eventType`, `sourceEntityType`, `sourceEntityId`, `relatedPartyType`, `relatedPartyId`,
+          `effectiveDate`, `originalTransactionDate`, `revenueDeltaPaise`, `purchaseDeltaPaise`,
+          `cogsDeltaPaise`, `nonInventoryExpenseDeltaPaise`, `reason`, `operationReference`,
+          `idempotencyKey`, `createdAt`
+        )
+        SELECT
+          'PURCHASE_RETURN',
+          'PURCHASE_RETURN',
+          pr.`id`,
+          'SUPPLIER',
+          pr.`supplierId`,
+          pr.`returnDate`,
+          COALESCE((SELECT pi.`invoiceDate` FROM `purchase_invoices` pi WHERE pi.`id` = pr.`purchaseInvoiceId`), pr.`returnDate`),
+          0,
+          -pr.`totalReturnAmountPaise`,
+          0,
+          0,
+          pr.`reason`,
+          pr.`returnNumber`,
+          'legacy-v5-pr-' || pr.`id`,
+          pr.`createdAt`
+        FROM `purchase_returns` pr
+        """.trimIndent()
+      )
+    }
+
+    private fun allocateProRataDeterministic(totalToAllocate: Long, weights: List<Long>): List<Long> {
+      if (weights.isEmpty()) return emptyList()
+      if (totalToAllocate <= 0L) return List(weights.size) { 0L }
+      val totalWeight = weights.sumOf { it.coerceAtLeast(0L) }
+      if (totalWeight <= 0L) {
+        val count = weights.size.toLong()
+        val base = totalToAllocate / count
+        var rem = (totalToAllocate % count).toInt()
+        return List(weights.size) { idx ->
+          if (idx < rem) base + 1L else base
+        }
+      }
+      val totalBig = BigInteger.valueOf(totalToAllocate)
+      val weightSumBig = BigInteger.valueOf(totalWeight)
+      val floors = LongArray(weights.size)
+      val remainders = Array(weights.size) { idx -> idx to BigInteger.ZERO }
+      var sumFloor = 0L
+      weights.forEachIndexed { idx, w ->
+        val safeW = BigInteger.valueOf(w.coerceAtLeast(0L))
+        val prod = totalBig.multiply(safeW)
+        val divRem = prod.divideAndRemainder(weightSumBig)
+        val fl = divRem[0].toLong()
+        floors[idx] = fl
+        sumFloor += fl
+        remainders[idx] = idx to divRem[1]
+      }
+      var leftover = (totalToAllocate - sumFloor).toInt()
+      if (leftover > 0) {
+        val sorted = remainders.sortedWith(
+          compareByDescending<Pair<Int, BigInteger>> { it.second }.thenBy { it.first }
+        )
+        var i = 0
+        while (leftover > 0 && i < sorted.size) {
+          floors[sorted[i].first] += 1L
+          leftover--
+          i++
+        }
+      }
+      return floors.toList()
     }
   }
 }

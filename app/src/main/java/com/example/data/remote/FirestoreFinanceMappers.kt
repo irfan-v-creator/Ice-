@@ -162,7 +162,10 @@ object FirestoreFinanceMappers {
         "unitPricePaise" to item.unitPricePaise.coerceAtLeast(0L),
         "lineTotalPaise" to item.lineTotalPaise.coerceAtLeast(0L),
         "condition" to item.condition.name,
-        "restoredToSaleableStock" to item.restoredToSaleableStock
+        "restoredToSaleableStock" to item.restoredToSaleableStock,
+        "costConsumedPaise" to item.costConsumedPaise.coerceAtLeast(0L),
+        "costRestoredToSaleablePaise" to item.costRestoredToSaleablePaise.coerceAtLeast(0L),
+        "costNonSaleablePaise" to item.costNonSaleablePaise.coerceAtLeast(0L)
       )
     )
 
@@ -177,7 +180,10 @@ object FirestoreFinanceMappers {
     unitPricePaise = numLong(data, "unitPricePaise"),
     lineTotalPaise = numLong(data, "lineTotalPaise"),
     condition = safeEnum(data["condition"], ReturnCondition.RESELLABLE),
-    restoredToSaleableStock = boolVal(data, "restoredToSaleableStock", false)
+    restoredToSaleableStock = boolVal(data, "restoredToSaleableStock", false),
+    costConsumedPaise = numLong(data, "costConsumedPaise"),
+    costRestoredToSaleablePaise = numLong(data, "costRestoredToSaleablePaise"),
+    costNonSaleablePaise = numLong(data, "costNonSaleablePaise")
   )
 
   fun toPurchaseReturnFields(uid: String, r: PurchaseReturnEntity): Pair<Map<String, Any>, String> =
@@ -379,6 +385,7 @@ object FirestoreFinanceMappers {
         "paymentMethod" to e.paymentMethod.name,
         "referenceNumber" to e.referenceNumber.take(120),
         "notes" to e.notes.take(1000),
+        "idempotencyKey" to e.idempotencyKey?.takeIf { it.isNotBlank() }?.take(160),
         "localCreatedAtMs" to e.createdAt.coerceAtLeast(0L),
         "deletedAtEpochMs" to e.deletedAt?.coerceAtLeast(0L)
       )
@@ -393,7 +400,8 @@ object FirestoreFinanceMappers {
     referenceNumber = strVal(data, "referenceNumber"),
     notes = strVal(data, "notes"),
     createdAt = numLong(data, "localCreatedAtMs"),
-    deletedAt = numLongOrNull(data, "deletedAtEpochMs")
+    deletedAt = numLongOrNull(data, "deletedAtEpochMs"),
+    idempotencyKey = data["idempotencyKey"] as? String
   )
 
   fun toPaymentReminderFields(uid: String, r: CustomerPaymentReminderEntity): Pair<Map<String, Any>, String> =
@@ -475,5 +483,119 @@ object FirestoreFinanceMappers {
   fun fromAppSettingDoc(data: Map<String, Any?>): AppSettingEntity = AppSettingEntity(
     key = strVal(data, "settingKey"),
     value = strVal(data, "settingValue")
+  )
+
+  fun toFinancialBaselineFields(uid: String, b: FinancialInvoiceBaselineEntity): Pair<Map<String, Any>, String> =
+    FirestoreSyncMappers.businessFieldsWithHash(
+      linkedMapOf(
+        "userId" to uid,
+        "localId" to b.id,
+        "invoiceType" to b.invoiceType,
+        "invoiceLocalId" to b.invoiceId,
+        "invoiceNumberSnapshot" to b.invoiceNumberSnapshot.take(80),
+        "partyType" to b.partyType.name,
+        "partyLocalId" to b.partyId,
+        "partyNameSnapshot" to b.partyNameSnapshot.take(200),
+        "originalInvoiceDateEpochMs" to b.originalInvoiceDate.coerceAtLeast(0L),
+        "originalSubtotalPaise" to b.originalSubtotalPaise.coerceAtLeast(0L),
+        "originalDiscountAmountPaise" to b.originalDiscountAmountPaise.coerceAtLeast(0L),
+        "originalAdditionalChargesPaise" to b.originalAdditionalChargesPaise.coerceAtLeast(0L),
+        "originalCapitalizedChargesPaise" to b.originalCapitalizedChargesPaise.coerceAtLeast(0L),
+        "originalNonInventoryChargesPaise" to b.originalNonInventoryChargesPaise.coerceAtLeast(0L),
+        "originalTotalAmountPaise" to b.originalTotalAmountPaise.coerceAtLeast(0L),
+        "originalCogsOrLandedCostPaise" to b.originalCogsOrLandedCostPaise.coerceAtLeast(0L),
+        "provenance" to b.provenance.take(80),
+        "lineSummaryJson" to b.lineSummaryJson.take(16000),
+        "localCreatedAtMs" to b.createdAt.coerceAtLeast(0L)
+      )
+    )
+
+  fun fromFinancialBaselineDoc(data: Map<String, Any?>): FinancialInvoiceBaselineEntity = FinancialInvoiceBaselineEntity(
+    id = numLong(data, "localId"),
+    invoiceType = strVal(data, "invoiceType", "SALES"),
+    invoiceId = numLong(data, "invoiceLocalId"),
+    invoiceNumberSnapshot = strVal(data, "invoiceNumberSnapshot"),
+    partyType = safeEnum(data["partyType"], PartyType.CUSTOMER),
+    partyId = numLong(data, "partyLocalId"),
+    partyNameSnapshot = strVal(data, "partyNameSnapshot"),
+    originalInvoiceDate = numLong(data, "originalInvoiceDateEpochMs"),
+    originalSubtotalPaise = numLong(data, "originalSubtotalPaise"),
+    originalDiscountAmountPaise = numLong(data, "originalDiscountAmountPaise"),
+    originalAdditionalChargesPaise = numLong(data, "originalAdditionalChargesPaise"),
+    originalCapitalizedChargesPaise = numLong(data, "originalCapitalizedChargesPaise"),
+    originalNonInventoryChargesPaise = numLong(data, "originalNonInventoryChargesPaise"),
+    originalTotalAmountPaise = numLong(data, "originalTotalAmountPaise"),
+    originalCogsOrLandedCostPaise = numLong(data, "originalCogsOrLandedCostPaise"),
+    provenance = strVal(data, "provenance", "EXACT_V6"),
+    lineSummaryJson = strVal(data, "lineSummaryJson", "[]"),
+    createdAt = numLong(data, "localCreatedAtMs")
+  )
+
+  fun toFinancialAdjustmentEventFields(uid: String, ev: FinancialAdjustmentEventEntity): Pair<Map<String, Any>, String> =
+    FirestoreSyncMappers.businessFieldsWithHash(
+      linkedMapOf(
+        "userId" to uid,
+        "localId" to ev.id,
+        "eventType" to ev.eventType.name,
+        "sourceEntityType" to ev.sourceEntityType.take(80),
+        "sourceEntityId" to ev.sourceEntityId,
+        "relatedPartyType" to ev.relatedPartyType?.name,
+        "relatedPartyLocalId" to ev.relatedPartyId?.coerceAtLeast(0L),
+        "effectiveDateEpochMs" to ev.effectiveDate.coerceAtLeast(0L),
+        "originalTransactionDateEpochMs" to ev.originalTransactionDate.coerceAtLeast(0L),
+        "revenueDeltaPaise" to ev.revenueDeltaPaise,
+        "purchaseDeltaPaise" to ev.purchaseDeltaPaise,
+        "cogsDeltaPaise" to ev.cogsDeltaPaise,
+        "nonInventoryExpenseDeltaPaise" to ev.nonInventoryExpenseDeltaPaise,
+        "reason" to ev.reason.take(500),
+        "operationReference" to ev.operationReference.take(160),
+        "idempotencyKey" to ev.idempotencyKey?.takeIf { it.isNotBlank() }?.take(160),
+        "localCreatedAtMs" to ev.createdAt.coerceAtLeast(0L)
+      )
+    )
+
+  fun fromFinancialAdjustmentEventDoc(data: Map<String, Any?>): FinancialAdjustmentEventEntity = FinancialAdjustmentEventEntity(
+    id = numLong(data, "localId"),
+    eventType = safeEnum(data["eventType"], FinancialAdjustmentEventType.SALES_INVOICE_EDIT),
+    sourceEntityType = strVal(data, "sourceEntityType"),
+    sourceEntityId = numLong(data, "sourceEntityId"),
+    relatedPartyType = safeEnumOrNull<PartyType>(data["relatedPartyType"]),
+    relatedPartyId = numLongOrNull(data, "relatedPartyLocalId"),
+    effectiveDate = numLong(data, "effectiveDateEpochMs"),
+    originalTransactionDate = numLong(data, "originalTransactionDateEpochMs"),
+    revenueDeltaPaise = numLong(data, "revenueDeltaPaise"),
+    purchaseDeltaPaise = numLong(data, "purchaseDeltaPaise"),
+    cogsDeltaPaise = numLong(data, "cogsDeltaPaise"),
+    nonInventoryExpenseDeltaPaise = numLong(data, "nonInventoryExpenseDeltaPaise"),
+    reason = strVal(data, "reason"),
+    operationReference = strVal(data, "operationReference"),
+    idempotencyKey = data["idempotencyKey"] as? String,
+    createdAt = numLong(data, "localCreatedAtMs")
+  )
+
+  fun toFinancialOperationFields(uid: String, op: FinancialOperationEntity): Pair<Map<String, Any>, String> =
+    FirestoreSyncMappers.businessFieldsWithHash(
+      linkedMapOf(
+        "userId" to uid,
+        "localId" to op.id,
+        "operationScope" to op.operationScope.name,
+        "idempotencyKey" to op.idempotencyKey.take(160),
+        "payloadHash" to op.payloadHash.take(128),
+        "status" to op.status.take(40),
+        "resultEntityType" to op.resultEntityType.take(80),
+        "resultEntityId" to op.resultEntityId,
+        "localCreatedAtMs" to op.createdAt.coerceAtLeast(0L)
+      )
+    )
+
+  fun fromFinancialOperationDoc(data: Map<String, Any?>): FinancialOperationEntity = FinancialOperationEntity(
+    id = numLong(data, "localId"),
+    operationScope = safeEnum(data["operationScope"], FinancialOperationScope.CREATE_SALES_INVOICE),
+    idempotencyKey = strVal(data, "idempotencyKey"),
+    payloadHash = strVal(data, "payloadHash"),
+    status = strVal(data, "status", "COMMITTED"),
+    resultEntityType = strVal(data, "resultEntityType"),
+    resultEntityId = numLong(data, "resultEntityId"),
+    createdAt = numLong(data, "localCreatedAtMs")
   )
 }

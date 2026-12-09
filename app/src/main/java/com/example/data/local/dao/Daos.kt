@@ -13,7 +13,10 @@ import com.example.data.local.entity.CustomerPaymentReminderEntity
 import com.example.data.local.entity.CustomerPaymentReminderInvoiceEntity
 import com.example.data.local.entity.CustomerProductPriceEntity
 import com.example.data.local.entity.ExpenseEntity
+import com.example.data.local.entity.FinancialAdjustmentEventEntity
 import com.example.data.local.entity.FinancialAuditLogEntity
+import com.example.data.local.entity.FinancialInvoiceBaselineEntity
+import com.example.data.local.entity.FinancialOperationEntity
 import com.example.data.local.entity.PaymentAllocationEntity
 import com.example.data.local.entity.ProductBatchEntity
 import com.example.data.local.entity.ProductEntity
@@ -31,6 +34,7 @@ import com.example.data.local.entity.SalesReturnItemEntity
 import com.example.data.local.entity.StockMovementEntity
 import com.example.data.local.entity.SubledgerEntryEntity
 import com.example.data.local.entity.SupplierEntity
+import com.example.domain.model.FinancialOperationScope
 import com.example.domain.model.NoteStatus
 import com.example.domain.model.PartyType
 import com.example.domain.model.PaymentAllocationType
@@ -394,6 +398,9 @@ interface PurchaseInvoiceDao {
   @Query("SELECT * FROM purchase_invoices WHERE id = :id")
   suspend fun getById(id: Long): PurchaseInvoiceEntity?
 
+  @Query("SELECT * FROM purchase_invoices WHERE idempotencyKey = :key LIMIT 1")
+  suspend fun getByIdempotencyKey(key: String): PurchaseInvoiceEntity?
+
   @Query("SELECT * FROM purchase_invoices WHERE supplierId = :supplierId AND invoiceStatus = 'ACTIVE' AND paymentStatus != 'PAID' ORDER BY invoiceDate ASC, id ASC")
   suspend fun getUnpaidForSupplier(supplierId: Long): List<PurchaseInvoiceEntity>
 
@@ -421,11 +428,17 @@ interface PurchaseInvoiceItemDao {
   @Query("SELECT * FROM purchase_invoice_items WHERE purchaseInvoiceId = :invoiceId")
   suspend fun getItemsForInvoiceSync(invoiceId: Long): List<PurchaseInvoiceItemEntity>
 
+  @Query("SELECT * FROM purchase_invoice_items WHERE id = :id LIMIT 1")
+  suspend fun getByIdSync(id: Long): PurchaseInvoiceItemEntity?
+
   @Query("SELECT * FROM purchase_invoice_items ORDER BY id ASC")
   suspend fun getAllItemsSync(): List<PurchaseInvoiceItemEntity>
 
   @Insert(onConflict = OnConflictStrategy.ABORT)
   suspend fun insertAll(items: List<PurchaseInvoiceItemEntity>)
+
+  @Update
+  suspend fun update(item: PurchaseInvoiceItemEntity)
 
   @Query("DELETE FROM purchase_invoice_items WHERE purchaseInvoiceId = :invoiceId")
   suspend fun deleteForInvoice(invoiceId: Long)
@@ -447,6 +460,9 @@ interface SalesInvoiceDao {
 
   @Query("SELECT * FROM sales_invoices WHERE id = :id")
   suspend fun getById(id: Long): SalesInvoiceEntity?
+
+  @Query("SELECT * FROM sales_invoices WHERE idempotencyKey = :key LIMIT 1")
+  suspend fun getByIdempotencyKey(key: String): SalesInvoiceEntity?
 
   @Query("SELECT * FROM sales_invoices WHERE customerId = :customerId AND invoiceStatus = 'ACTIVE' AND paymentStatus != 'PAID' ORDER BY invoiceDate ASC, id ASC")
   suspend fun getUnpaidForCustomer(customerId: Long): List<SalesInvoiceEntity>
@@ -475,6 +491,12 @@ interface SalesInvoiceItemDao {
   @Query("SELECT * FROM sales_invoice_items WHERE salesInvoiceId = :invoiceId")
   suspend fun getItemsForInvoiceSync(invoiceId: Long): List<SalesInvoiceItemEntity>
 
+  @Query("SELECT * FROM sales_invoice_items WHERE id = :id LIMIT 1")
+  suspend fun getByIdSync(id: Long): SalesInvoiceItemEntity?
+
+  @Query("SELECT * FROM sales_invoice_items WHERE lineGroupId = :lineGroupId ORDER BY id ASC")
+  suspend fun getByLineGroupSync(lineGroupId: String): List<SalesInvoiceItemEntity>
+
   @Query("SELECT * FROM sales_invoice_items")
   fun getAllItems(): Flow<List<SalesInvoiceItemEntity>>
 
@@ -483,6 +505,9 @@ interface SalesInvoiceItemDao {
 
   @Insert(onConflict = OnConflictStrategy.ABORT)
   suspend fun insertAll(items: List<SalesInvoiceItemEntity>)
+
+  @Update
+  suspend fun update(item: SalesInvoiceItemEntity)
 
   @Query("DELETE FROM sales_invoice_items WHERE salesInvoiceId = :invoiceId")
   suspend fun deleteForInvoice(invoiceId: Long)
@@ -507,6 +532,9 @@ interface ExpenseDao {
 
   @Query("SELECT * FROM expenses WHERE id = :id LIMIT 1")
   suspend fun getByIdSync(id: Long): ExpenseEntity?
+
+  @Query("SELECT * FROM expenses WHERE idempotencyKey = :key LIMIT 1")
+  suspend fun getByIdempotencyKey(key: String): ExpenseEntity?
 
   @Query("UPDATE expenses SET deletedAt = :deletedAt WHERE id = :id")
   suspend fun softDelete(id: Long, deletedAt: Long = System.currentTimeMillis())
@@ -750,4 +778,60 @@ interface FinancialAuditLogDao {
   suspend fun insert(log: FinancialAuditLogEntity): Long
 }
 
+// ==========================================
+// Phase 1 (V6) DAOs: Baselines, Adjustment Events & Idempotency Operations
+// ==========================================
+
+@Dao
+interface FinancialInvoiceBaselineDao {
+  // Append-only immutable baseline: NO @Update or @Delete operations permitted.
+  @Query("SELECT * FROM financial_invoice_baselines WHERE invoiceType = :invoiceType AND invoiceId = :invoiceId LIMIT 1")
+  suspend fun getByInvoiceSync(invoiceType: String, invoiceId: Long): FinancialInvoiceBaselineEntity?
+
+  @Query("SELECT * FROM financial_invoice_baselines ORDER BY id ASC")
+  fun observeAll(): Flow<List<FinancialInvoiceBaselineEntity>>
+
+  @Query("SELECT * FROM financial_invoice_baselines ORDER BY id ASC")
+  suspend fun getAllSync(): List<FinancialInvoiceBaselineEntity>
+
+  @Insert(onConflict = OnConflictStrategy.IGNORE)
+  suspend fun insert(baseline: FinancialInvoiceBaselineEntity): Long
+}
+
+@Dao
+interface FinancialAdjustmentEventDao {
+  // Append-only ledger event: NO @Update or @Delete operations permitted.
+  @Query("SELECT * FROM financial_adjustment_events ORDER BY effectiveDate DESC, id DESC")
+  fun observeAll(): Flow<List<FinancialAdjustmentEventEntity>>
+
+  @Query("SELECT * FROM financial_adjustment_events WHERE effectiveDate BETWEEN :startDate AND :endDate ORDER BY effectiveDate ASC, id ASC")
+  fun observeBetweenEffectiveDates(startDate: Long, endDate: Long): Flow<List<FinancialAdjustmentEventEntity>>
+
+  @Query("SELECT * FROM financial_adjustment_events WHERE effectiveDate BETWEEN :startDate AND :endDate ORDER BY effectiveDate ASC, id ASC")
+  suspend fun getBetweenEffectiveDatesSync(startDate: Long, endDate: Long): List<FinancialAdjustmentEventEntity>
+
+  @Query("SELECT * FROM financial_adjustment_events WHERE sourceEntityType = :sourceEntityType AND sourceEntityId = :sourceEntityId ORDER BY effectiveDate ASC, id ASC")
+  suspend fun getForSourceSync(sourceEntityType: String, sourceEntityId: Long): List<FinancialAdjustmentEventEntity>
+
+  @Query("SELECT * FROM financial_adjustment_events WHERE idempotencyKey = :key LIMIT 1")
+  suspend fun getByIdempotencyKey(key: String): FinancialAdjustmentEventEntity?
+
+  @Query("SELECT * FROM financial_adjustment_events ORDER BY id ASC")
+  suspend fun getAllSync(): List<FinancialAdjustmentEventEntity>
+
+  @Insert(onConflict = OnConflictStrategy.ABORT)
+  suspend fun insert(event: FinancialAdjustmentEventEntity): Long
+}
+
+@Dao
+interface FinancialOperationDao {
+  @Query("SELECT * FROM financial_operations WHERE operationScope = :scope AND idempotencyKey = :key LIMIT 1")
+  suspend fun getByScopeAndKeySync(scope: FinancialOperationScope, key: String): FinancialOperationEntity?
+
+  @Query("SELECT * FROM financial_operations ORDER BY id ASC")
+  suspend fun getAllSync(): List<FinancialOperationEntity>
+
+  @Insert(onConflict = OnConflictStrategy.ABORT)
+  suspend fun insert(operation: FinancialOperationEntity): Long
+}
 

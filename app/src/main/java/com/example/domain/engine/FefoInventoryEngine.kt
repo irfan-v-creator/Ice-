@@ -98,8 +98,14 @@ object FefoInventoryEngine {
     return InventoryValuationSummary(
       sellablePieces = sellable.sumOf { it.currentQuantityPieces },
       expiredPieces = expired.sumOf { it.currentQuantityPieces },
-      sellableValuePaise = sellable.sumOf { it.currentQuantityPieces.toLong() * it.purchaseCostPerPiecePaise },
-      expiredValuePaise = expired.sumOf { it.currentQuantityPieces.toLong() * it.purchaseCostPerPiecePaise }
+      sellableValuePaise = sellable.sumOf { batch ->
+        if (batch.remainingTotalCostPaise >= 0L) batch.remainingTotalCostPaise
+        else batch.currentQuantityPieces.toLong() * batch.purchaseCostPerPiecePaise
+      },
+      expiredValuePaise = expired.sumOf { batch ->
+        if (batch.remainingTotalCostPaise >= 0L) batch.remainingTotalCostPaise
+        else batch.currentQuantityPieces.toLong() * batch.purchaseCostPerPiecePaise
+      }
     )
   }
 

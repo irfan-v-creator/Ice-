@@ -10,7 +10,10 @@ import com.example.data.local.dao.CustomerDao
 import com.example.data.local.dao.CustomerPaymentReminderDao
 import com.example.data.local.dao.CustomerProductPriceDao
 import com.example.data.local.dao.ExpenseDao
+import com.example.data.local.dao.FinancialAdjustmentEventDao
 import com.example.data.local.dao.FinancialAuditLogDao
+import com.example.data.local.dao.FinancialInvoiceBaselineDao
+import com.example.data.local.dao.FinancialOperationDao
 import com.example.data.local.dao.PaymentAllocationDao
 import com.example.data.local.dao.ProductBatchDao
 import com.example.data.local.dao.ProductDao
@@ -33,7 +36,10 @@ import com.example.data.local.entity.CustomerPaymentReminderEntity
 import com.example.data.local.entity.CustomerPaymentReminderInvoiceEntity
 import com.example.data.local.entity.CustomerProductPriceEntity
 import com.example.data.local.entity.ExpenseEntity
+import com.example.data.local.entity.FinancialAdjustmentEventEntity
 import com.example.data.local.entity.FinancialAuditLogEntity
+import com.example.data.local.entity.FinancialInvoiceBaselineEntity
+import com.example.data.local.entity.FinancialOperationEntity
 import com.example.data.local.entity.PaymentAllocationEntity
 import com.example.data.local.entity.ProductBatchEntity
 import com.example.data.local.entity.ProductEntity
@@ -80,9 +86,13 @@ import com.example.data.local.entity.SupplierEntity
     PurchaseReturnItemEntity::class,
     CreditDebitNoteEntity::class,
     RefundRecordEntity::class,
-    FinancialAuditLogEntity::class
+    FinancialAuditLogEntity::class,
+    // Phase 1 (V6) Entities:
+    FinancialInvoiceBaselineEntity::class,
+    FinancialAdjustmentEventEntity::class,
+    FinancialOperationEntity::class
   ],
-  version = 5,
+  version = 6,
   exportSchema = true
 )
 abstract class IceTrackDatabase : RoomDatabase() {
@@ -114,7 +124,13 @@ abstract class IceTrackDatabase : RoomDatabase() {
   abstract fun refundRecordDao(): RefundRecordDao
   abstract fun financialAuditLogDao(): FinancialAuditLogDao
 
+  // Phase 1 (V6) DAOs
+  abstract fun financialInvoiceBaselineDao(): FinancialInvoiceBaselineDao
+  abstract fun financialAdjustmentEventDao(): FinancialAdjustmentEventDao
+  abstract fun financialOperationDao(): FinancialOperationDao
+
   companion object {
+    const val CURRENT_SCHEMA_VERSION = 6
     const val LEGACY_GLOBAL_DB_NAME = "icetrack_database.db"
 
     private val openInstances = mutableMapOf<String, IceTrackDatabase>()
@@ -137,18 +153,42 @@ abstract class IceTrackDatabase : RoomDatabase() {
       require(trimmedUid.isNotEmpty()) { "Cannot open business database without a valid authenticated UID." }
       val uidHash = DatabaseIntegrityManager.uidToSafeHash(trimmedUid)
       val dbName = DatabaseIntegrityManager.uidBusinessDbName(trimmedUid)
+      val appContext = context.applicationContext
       return synchronized(openInstances) {
         val existing = openInstances[uidHash]
         if (existing != null && existing.isOpen) {
           existing
         } else {
-          val built = buildRoomDatabase(context.applicationContext, dbName)
-          val report = DatabaseIntegrityManager.verifyIntegrity(built.openHelper.writableDatabase)
-          if (!report.isHealthy) {
-            runCatching { built.close() }
+          val preBackup = PreMigrationRecoveryManager.prepareBackupBeforeOpenIfNeeded(
+            context = appContext,
+            uidHash = uidHash,
+            dbName = dbName,
+            targetVersion = CURRENT_SCHEMA_VERSION
+          ).getOrElse { err ->
             throw IllegalStateException(
-              "Database integrity verification failed for account ($uidHash): ${report.integrityMessage}, fkViolations=${report.foreignKeyViolationCount}"
+              "Pre-migration WAL checkpoint & safety backup failed for account ($uidHash): ${err.message}",
+              err
             )
+          }
+
+          val built = buildRoomDatabase(appContext, dbName)
+          try {
+            val report = DatabaseIntegrityManager.verifyIntegrity(built.openHelper.writableDatabase)
+            if (!report.isHealthy) {
+              throw IllegalStateException(
+                "Database integrity verification failed for account ($uidHash): ${report.integrityMessage}, fkViolations=${report.foreignKeyViolationCount}"
+              )
+            }
+          } catch (t: Throwable) {
+            runCatching { built.close() }
+            if (preBackup != null) {
+              PreMigrationRecoveryManager.restoreSnapshotOnFailure(
+                context = appContext,
+                expectedUidHash = uidHash,
+                metadata = preBackup
+              )
+            }
+            throw t
           }
           openInstances[uidHash] = built
           built
@@ -173,7 +213,16 @@ abstract class IceTrackDatabase : RoomDatabase() {
     }
 
     internal fun openMigratedLegacyDatabase(context: Context): IceTrackDatabase {
-      return buildRoomDatabase(context.applicationContext, LEGACY_GLOBAL_DB_NAME)
+      val appContext = context.applicationContext
+      PreMigrationRecoveryManager.prepareBackupBeforeOpenIfNeeded(
+        context = appContext,
+        uidHash = "legacy_global",
+        dbName = LEGACY_GLOBAL_DB_NAME,
+        targetVersion = CURRENT_SCHEMA_VERSION
+      ).getOrElse { err ->
+        throw IllegalStateException("Legacy pre-migration backup failed: ${err.message}", err)
+      }
+      return buildRoomDatabase(appContext, LEGACY_GLOBAL_DB_NAME)
     }
 
     internal fun buildRoomDatabase(context: Context, dbName: String): IceTrackDatabase {
@@ -187,7 +236,8 @@ abstract class IceTrackDatabase : RoomDatabase() {
           DatabaseMigrations.MIGRATION_1_2,
           DatabaseMigrations.MIGRATION_2_3,
           DatabaseMigrations.MIGRATION_3_4,
-          DatabaseMigrations.MIGRATION_4_5
+          DatabaseMigrations.MIGRATION_4_5,
+          DatabaseMigrations.MIGRATION_5_6
         )
         .build()
     }

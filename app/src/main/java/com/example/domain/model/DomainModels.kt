@@ -24,7 +24,9 @@ data class Product(
   val defaultSellingPricePaise: Long,
   val minStockLevelPieces: Int,
   val isActive: Boolean = true,
-  val createdAt: Long = System.currentTimeMillis()
+  val createdAt: Long = System.currentTimeMillis(),
+  val defaultPurchasePricePerBoxPaise: Long? = null,
+  val defaultSellingPricePerBoxPaise: Long? = null
 )
 
 data class ProductUnit(
@@ -41,8 +43,9 @@ data class ProductSupplier(
   val productId: Long,
   val supplierId: Long,
   val supplierProductCode: String = "",
-  val purchaseCostPaise: Long,
-  val isPreferredSupplier: Boolean = false
+  val purchaseCostPaise: Long? = null,
+  val isPreferredSupplier: Boolean = false,
+  val purchaseCostPerBoxPaise: Long? = null
 )
 
 data class Supplier(
@@ -77,7 +80,8 @@ data class CustomerProductPrice(
   val id: Long = 0,
   val customerId: Long,
   val productId: Long,
-  val customSellingPricePaise: Long
+  val customSellingPricePaise: Long? = null,
+  val customSellingPricePerBoxPaise: Long? = null
 )
 
 data class SubledgerEntry(
@@ -132,7 +136,10 @@ data class ProductBatch(
   val currentQuantityPieces: Int,
   val purchaseCostPerPiecePaise: Long,
   val isActive: Boolean = true,
-  val createdAt: Long = System.currentTimeMillis()
+  val createdAt: Long = System.currentTimeMillis(),
+  val initialTotalPurchaseCostPaise: Long = initialQuantityPieces.toLong() * purchaseCostPerPiecePaise,
+  val remainingTotalCostPaise: Long = currentQuantityPieces.toLong() * purchaseCostPerPiecePaise,
+  val costProvenance: CostProvenance = CostProvenance.EXACT_V6
 ) {
   val isExpired: Boolean get() = expiryDate <= System.currentTimeMillis()
 }
@@ -176,7 +183,13 @@ data class PurchaseInvoice(
   val updatedAt: Long = createdAt,
   val partyNameSnapshot: String = "",
   val partyPhoneSnapshot: String = "",
-  val partyAddressSnapshot: String = ""
+  val partyAddressSnapshot: String = "",
+  val capitalizedAcquisitionChargesPaise: Long = 0L,
+  val nonInventoryChargesPaise: Long = 0L,
+  val chargeClassificationProvenance: ChargeClassificationProvenance = ChargeClassificationProvenance.NONE,
+  val originalTotalAmountPaise: Long = totalAmountPaise,
+  val originalInvoiceDate: Long = invoiceDate,
+  val idempotencyKey: String? = null
 ) {
   val balanceDuePaise: Long
     get() = if (invoiceStatus == InvoiceStatus.CANCELLED) 0L else (totalAmountPaise - paidAmountPaise).coerceAtLeast(0L)
@@ -195,7 +208,16 @@ data class PurchaseInvoiceItem(
   val unitType: UnitType = UnitType.PIECE,
   val unitQuantity: Int = quantityPieces,
   val unitRatePaise: Long = costPerPiecePaise,
-  val itemDiscountPaise: Long = 0L
+  val itemDiscountPaise: Long = 0L,
+  val allocatedInvoiceDiscountPaise: Long = 0L,
+  val allocatedAcquisitionChargePaise: Long = 0L,
+  val effectiveLandedTotalCostPaise: Long = lineTotalPaise,
+  val nonInventoryExpenseReclassifiedPaise: Long = 0L,
+  val piecesPerBoxSnapshot: Int? = null,
+  val boxesPerCartonSnapshot: Int? = null,
+  val packSizeProvenance: PackSizeProvenance = PackSizeProvenance.NOT_APPLICABLE_PIECE,
+  val returnedQuantityPieces: Int = 0,
+  val returnedCreditAmountPaise: Long = 0L
 )
 
 data class SalesInvoice(
@@ -223,7 +245,10 @@ data class SalesInvoice(
   val updatedAt: Long = createdAt,
   val partyNameSnapshot: String = "",
   val partyPhoneSnapshot: String = "",
-  val partyAddressSnapshot: String = ""
+  val partyAddressSnapshot: String = "",
+  val originalTotalAmountPaise: Long = totalAmountPaise,
+  val originalInvoiceDate: Long = invoiceDate,
+  val idempotencyKey: String? = null
 ) {
   val balanceDuePaise: Long
     get() = if (invoiceStatus == InvoiceStatus.CANCELLED) 0L else (totalAmountPaise - paidAmountPaise).coerceAtLeast(0L)
@@ -241,7 +266,23 @@ data class SalesInvoiceItem(
   val unitType: UnitType = UnitType.PIECE,
   val unitQuantity: Int = quantityPieces,
   val unitRatePaise: Long = unitPricePaise,
-  val itemDiscountPaise: Long = 0L
+  val itemDiscountPaise: Long = 0L,
+  val lineGroupId: String = "",
+  val logicalUnitType: UnitType = unitType,
+  val logicalUnitQuantity: Int = unitQuantity,
+  val logicalUnitRatePaise: Long = unitRatePaise,
+  val allocatedInvoiceDiscountPaise: Long = 0L,
+  val netRefundableLineTotalPaise: Long = lineTotalPaise,
+  val allocatedCogsPaise: Long = 0L,
+  val cogsProvenance: CostProvenance = CostProvenance.EXACT_V6,
+  val piecesPerBoxSnapshot: Int? = null,
+  val boxesPerCartonSnapshot: Int? = null,
+  val packSizeProvenance: PackSizeProvenance = PackSizeProvenance.NOT_APPLICABLE_PIECE,
+  val returnedQuantityPieces: Int = 0,
+  val returnedCreditAmountPaise: Long = 0L,
+  val returnedTotalCogsConsumedPaise: Long = 0L,
+  val returnedSaleableCogsRestoredPaise: Long = 0L,
+  val returnedNonSaleableCogsPaise: Long = 0L
 )
 
 data class Expense(
@@ -253,7 +294,8 @@ data class Expense(
   val referenceNumber: String = "",
   val notes: String = "",
   val createdAt: Long = System.currentTimeMillis(),
-  val deletedAt: Long? = null
+  val deletedAt: Long? = null,
+  val idempotencyKey: String? = null
 )
 
 data class CustomerPaymentReminder(
@@ -317,7 +359,10 @@ data class SalesReturnItem(
   val unitPricePaise: Long,
   val lineTotalPaise: Long,
   val condition: ReturnCondition,
-  val restoredToSaleableStock: Boolean
+  val restoredToSaleableStock: Boolean,
+  val costConsumedPaise: Long = 0L,
+  val costRestoredToSaleablePaise: Long = 0L,
+  val costNonSaleablePaise: Long = 0L
 )
 
 data class PurchaseReturn(
@@ -434,4 +479,57 @@ data class PurchaseInvoiceDetail(
   val totalReturnedAmountPaise: Long = 0L
 )
 
+// ==========================================
+// Phase 1 (V6) Financial Integrity Domain Models
+// ==========================================
 
+data class FinancialInvoiceBaseline(
+  val id: Long = 0,
+  val invoiceType: String,
+  val invoiceId: Long,
+  val invoiceNumberSnapshot: String,
+  val partyType: PartyType,
+  val partyId: Long,
+  val partyNameSnapshot: String,
+  val originalInvoiceDate: Long,
+  val originalSubtotalPaise: Long,
+  val originalDiscountAmountPaise: Long,
+  val originalAdditionalChargesPaise: Long,
+  val originalCapitalizedChargesPaise: Long = 0L,
+  val originalNonInventoryChargesPaise: Long = 0L,
+  val originalTotalAmountPaise: Long,
+  val originalCogsOrLandedCostPaise: Long = 0L,
+  val provenance: String,
+  val lineSummaryJson: String = "[]",
+  val createdAt: Long = System.currentTimeMillis()
+)
+
+data class FinancialAdjustmentEvent(
+  val id: Long = 0,
+  val eventType: FinancialAdjustmentEventType,
+  val sourceEntityType: String,
+  val sourceEntityId: Long,
+  val relatedPartyType: PartyType? = null,
+  val relatedPartyId: Long? = null,
+  val effectiveDate: Long,
+  val originalTransactionDate: Long,
+  val revenueDeltaPaise: Long = 0L,
+  val purchaseDeltaPaise: Long = 0L,
+  val cogsDeltaPaise: Long = 0L,
+  val nonInventoryExpenseDeltaPaise: Long = 0L,
+  val reason: String,
+  val operationReference: String = "",
+  val idempotencyKey: String? = null,
+  val createdAt: Long = System.currentTimeMillis()
+)
+
+data class FinancialOperation(
+  val id: Long = 0,
+  val operationScope: FinancialOperationScope,
+  val idempotencyKey: String,
+  val payloadHash: String,
+  val status: String = "COMMITTED",
+  val resultEntityType: String,
+  val resultEntityId: Long,
+  val createdAt: Long = System.currentTimeMillis()
+)

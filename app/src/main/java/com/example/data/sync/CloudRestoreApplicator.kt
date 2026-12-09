@@ -38,7 +38,10 @@ object CloudRestoreApplicator {
     val paymentReminders: List<CustomerPaymentReminderEntity> = emptyList(),
     val paymentReminderInvoices: List<CustomerPaymentReminderInvoiceEntity> = emptyList(),
     val appSettings: List<AppSettingEntity> = emptyList(),
-    val auditLogs: List<FinancialAuditLogEntity> = emptyList()
+    val auditLogs: List<FinancialAuditLogEntity> = emptyList(),
+    val financialBaselines: List<FinancialInvoiceBaselineEntity> = emptyList(),
+    val financialAdjustmentEvents: List<FinancialAdjustmentEventEntity> = emptyList(),
+    val financialOperations: List<FinancialOperationEntity> = emptyList()
   ) {
     fun totalCount(): Int =
       products.size + suppliers.size + customers.size + customerPrices.size +
@@ -48,7 +51,8 @@ object CloudRestoreApplicator {
         purchaseReturns.size + purchaseReturnItems.size + subledgerEntries.size +
         paymentAllocations.size + creditDebitNotes.size + refundRecords.size +
         expenses.size + paymentReminders.size + paymentReminderInvoices.size +
-        appSettings.size + auditLogs.size
+        appSettings.size + auditLogs.size + financialBaselines.size +
+        financialAdjustmentEvents.size + financialOperations.size
   }
 
   suspend fun applyBundleTransactionally(
@@ -177,6 +181,26 @@ object CloudRestoreApplicator {
       bundle.auditLogs.forEach { log ->
         if (log.id !in existingAuditIds) db.financialAuditLogDao().insert(log)
       }
+
+      // 8. V6 Baselines, Adjustment Events & Operations
+      val existingBaselineKeys = db.financialInvoiceBaselineDao().getAllSync().map { it.invoiceType to it.invoiceId }.toSet()
+      bundle.financialBaselines.forEach { b ->
+        if ((b.invoiceType to b.invoiceId) !in existingBaselineKeys) {
+          db.financialInvoiceBaselineDao().insert(b)
+        }
+      }
+
+      val existingEventIds = db.financialAdjustmentEventDao().getAllSync().map { it.id }.toSet()
+      bundle.financialAdjustmentEvents.forEach { ev ->
+        if (ev.id !in existingEventIds) db.financialAdjustmentEventDao().insert(ev)
+      }
+
+      val existingOpKeys = db.financialOperationDao().getAllSync().map { it.operationScope to it.idempotencyKey }.toSet()
+      bundle.financialOperations.forEach { op ->
+        if ((op.operationScope to op.idempotencyKey) !in existingOpKeys) {
+          db.financialOperationDao().insert(op)
+        }
+      }
     }
   }
 
@@ -209,6 +233,9 @@ object CloudRestoreApplicator {
     "payment_reminder_invoices" -> bundle.copy(paymentReminderInvoices = bundle.paymentReminderInvoices + FirestoreFinanceMappers.fromPaymentReminderInvoiceDoc(payload))
     "app_settings" -> bundle.copy(appSettings = bundle.appSettings + FirestoreFinanceMappers.fromAppSettingDoc(payload))
     "financial_audit_logs" -> bundle.copy(auditLogs = bundle.auditLogs + FirestoreFinanceMappers.fromAuditLogDoc(payload))
+    "financial_invoice_baselines" -> bundle.copy(financialBaselines = bundle.financialBaselines + FirestoreFinanceMappers.fromFinancialBaselineDoc(payload))
+    "financial_adjustment_events" -> bundle.copy(financialAdjustmentEvents = bundle.financialAdjustmentEvents + FirestoreFinanceMappers.fromFinancialAdjustmentEventDoc(payload))
+    "financial_operations" -> bundle.copy(financialOperations = bundle.financialOperations + FirestoreFinanceMappers.fromFinancialOperationDoc(payload))
     else -> bundle
   }
 }

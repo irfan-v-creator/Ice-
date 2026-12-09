@@ -730,7 +730,7 @@ class Phase3FinanceAndMigrationTest {
     val json = BackupRestoreService.exportDatabaseFromDatabase(db)
     val validation = BackupRestoreService.validateBackupJson(json)
     assertTrue(validation.isValid)
-    assertEquals(5, validation.schemaVersion)
+    assertEquals(6, validation.schemaVersion)
     assertEquals(1, validation.returnCount)
     assertTrue(validation.noteCount >= 1)
     assertTrue(validation.auditLogCount >= 1)

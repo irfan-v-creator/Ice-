@@ -536,6 +536,39 @@ internal class SyncCollectionSpec(
             )
           }
         }
+      ),
+      SyncCollectionSpec(
+        collectionName = "financial_invoice_baselines",
+        appendOnly = true,
+        immutableUpdateKeys = emptySet(),
+        loadLocalRows = { uid, db, _ ->
+          db.financialInvoiceBaselineDao().getAllSync().map { b ->
+            val (fields, hash) = FirestoreFinanceMappers.toFinancialBaselineFields(uid, b)
+            LocalSyncRow(b.id.toString(), b.id, b.id.toString(), "Baseline ${b.invoiceNumberSnapshot}", fields, hash, b.createdAt, 1)
+          }
+        }
+      ),
+      SyncCollectionSpec(
+        collectionName = "financial_adjustment_events",
+        appendOnly = true,
+        immutableUpdateKeys = emptySet(),
+        loadLocalRows = { uid, db, _ ->
+          db.financialAdjustmentEventDao().getAllSync().map { ev ->
+            val (fields, hash) = FirestoreFinanceMappers.toFinancialAdjustmentEventFields(uid, ev)
+            LocalSyncRow(ev.id.toString(), ev.id, ev.id.toString(), "Event ${ev.eventType.name} #${ev.id}", fields, hash, ev.createdAt, 1)
+          }
+        }
+      ),
+      SyncCollectionSpec(
+        collectionName = "financial_operations",
+        appendOnly = true,
+        immutableUpdateKeys = emptySet(),
+        loadLocalRows = { uid, db, _ ->
+          db.financialOperationDao().getAllSync().map { op ->
+            val (fields, hash) = FirestoreFinanceMappers.toFinancialOperationFields(uid, op)
+            LocalSyncRow(op.id.toString(), op.id, op.id.toString(), "Op ${op.operationScope.name} #${op.id}", fields, hash, op.createdAt, 1)
+          }
+        }
       )
     )
 
