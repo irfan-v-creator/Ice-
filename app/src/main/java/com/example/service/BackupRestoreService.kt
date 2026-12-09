@@ -80,6 +80,7 @@ data class BackupValidationResult(
 object BackupRestoreService {
 
   const val CURRENT_SCHEMA_VERSION = 6
+  const val EXPORTED_TABLE_COUNT = 28
 
   suspend fun exportDatabaseFromDatabase(db: IceTrackDatabase): String {
     return exportDatabaseToJson(

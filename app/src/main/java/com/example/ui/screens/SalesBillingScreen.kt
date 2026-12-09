@@ -61,7 +61,9 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import java.util.UUID
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -129,6 +131,7 @@ private data class PendingSaleCreditOverride(
   val discountType: DiscountType,
   val discountValueRaw: Long,
   val additionalChargesPaise: Long,
+  val idempotencyKey: String,
   val assessment: CreditLimitAssessment
 )
 
@@ -158,6 +161,7 @@ fun SalesBillingScreen(
   var showEditDetailDialog by remember { mutableStateOf(false) }
   var showReturnDetailDialog by remember { mutableStateOf(false) }
   var showCancelDetailDialog by remember { mutableStateOf(false) }
+  var newSaleIdempotencyKey by rememberSaveable { mutableStateOf(UUID.randomUUID().toString()) }
   var pendingEditCreditOverride by remember {
     mutableStateOf<Pair<InvoiceLifecycleRepository.EditSalesInvoiceRequest, CreditLimitAssessment>?>(null)
   }
@@ -173,6 +177,7 @@ fun SalesBillingScreen(
         onClick = {
           overrideFailureError = null
           pendingCreditOverride = null
+          newSaleIdempotencyKey = UUID.randomUUID().toString()
           showNewSaleDialog = true
         },
         containerColor = FigmaTeal,
@@ -321,6 +326,7 @@ fun SalesBillingScreen(
           discountType = discountType,
           discountValueRaw = discountRaw,
           additionalChargesPaise = chargesPaise,
+          idempotencyKey = newSaleIdempotencyKey,
           onCreditLimitExceeded = { assessment ->
             pendingCreditOverride = PendingSaleCreditOverride(
               customerId = customerId,
@@ -336,12 +342,14 @@ fun SalesBillingScreen(
               discountType = discountType,
               discountValueRaw = discountRaw,
               additionalChargesPaise = chargesPaise,
+              idempotencyKey = newSaleIdempotencyKey,
               assessment = assessment
             )
           },
           onSuccess = {
             pendingCreditOverride = null
             overrideFailureError = null
+            newSaleIdempotencyKey = UUID.randomUUID().toString()
             showNewSaleDialog = false
           },
           onError = onError
@@ -386,9 +394,11 @@ fun SalesBillingScreen(
               discountType = pending.discountType,
               discountValueRaw = pending.discountValueRaw,
               additionalChargesPaise = pending.additionalChargesPaise,
+              idempotencyKey = pending.idempotencyKey,
               onSuccess = {
                 pendingCreditOverride = null
                 overrideFailureError = null
+                newSaleIdempotencyKey = UUID.randomUUID().toString()
                 showNewSaleDialog = false
               },
               onError = { err ->
@@ -415,6 +425,8 @@ fun SalesBillingScreen(
 
   // Receive Customer Payment Dialog
   showCustomerPaymentDialog?.let { currentCustomer ->
+    val advanceIdemKey = rememberSaveable(currentCustomer.id) { UUID.randomUUID().toString() }
+    val advanceAppliedAt = rememberSaveable(currentCustomer.id) { System.currentTimeMillis() }
     ReceiveCustomerPaymentDialog(
       customer = currentCustomer,
       allCustomers = customers,
@@ -430,6 +442,8 @@ fun SalesBillingScreen(
           useManualAllocation = useManual,
           manualInvoiceAllocations = manualInvoices,
           manualOpeningBalancePaise = manualOb,
+          appliedAt = advanceAppliedAt,
+          idempotencyKey = advanceIdemKey,
           onSuccess = { applied ->
             showCustomerPaymentDialog = null
             scope.launch {
@@ -450,6 +464,7 @@ fun SalesBillingScreen(
           useManualAllocation = useManual,
           manualInvoiceAllocations = manualInvoices,
           manualOpeningBalancePaise = manualOb,
+          idempotencyKey = opRef,
           onSuccess = { showCustomerPaymentDialog = null },
           onError = onError
         )
@@ -485,6 +500,7 @@ fun SalesBillingScreen(
     }
 
     if (showEditDetailDialog) {
+      val editIdemKey = rememberSaveable(detail.invoice.id, detail.invoice.revisionVersion) { UUID.randomUUID().toString() }
       EditSalesInvoiceDialog(
         detail = detail,
         customers = allCustomers.ifEmpty { customers },
@@ -503,10 +519,11 @@ fun SalesBillingScreen(
         },
         onSubmit = { req, onErr ->
           editExternalError = null
+          val reqWithKey = if (req.idempotencyKey.isNullOrBlank()) req.copy(idempotencyKey = editIdemKey) else req
           viewModel.editSalesInvoice(
-            request = req,
+            request = reqWithKey,
             onCreditLimitExceeded = { assessment ->
-              pendingEditCreditOverride = req to assessment
+              pendingEditCreditOverride = reqWithKey to assessment
             },
             onSuccess = {
               pendingEditCreditOverride = null
@@ -521,6 +538,7 @@ fun SalesBillingScreen(
     }
 
     if (showReturnDetailDialog) {
+      val returnIdemKey = rememberSaveable(detail.invoice.id, detail.invoice.revisionVersion) { UUID.randomUUID().toString() }
       SalesReturnDialog(
         detail = detail,
         isSubmitting = isSubmitting,
@@ -533,6 +551,7 @@ fun SalesBillingScreen(
             refundPaymentMethod = method,
             reason = reason,
             notes = notes,
+            idempotencyKey = returnIdemKey,
             onSuccess = {
               showReturnDetailDialog = false
               scope.launch { snackbarHostState.showSnackbar("Sales return recorded cleanly.") }
@@ -544,6 +563,7 @@ fun SalesBillingScreen(
     }
 
     if (showCancelDetailDialog) {
+      val cancelIdemKey = rememberSaveable(detail.invoice.id, detail.invoice.revisionVersion) { UUID.randomUUID().toString() }
       CancelInvoiceDialog(
         invoiceNumber = detail.invoice.invoiceNumber,
         paidAmountPaise = detail.invoice.paidAmountPaise,
@@ -555,6 +575,7 @@ fun SalesBillingScreen(
             invoiceId = detail.invoice.id,
             reason = reason,
             paymentMode = mode,
+            idempotencyKey = cancelIdemKey,
             onSuccess = {
               showCancelDetailDialog = false
               scope.launch { snackbarHostState.showSnackbar("Invoice #${detail.invoice.invoiceNumber} cancelled.") }
@@ -1550,7 +1571,7 @@ fun ReceiveCustomerPaymentDialog(
   var useManualAllocation by remember { mutableStateOf(false) }
   var manualObInput by remember(selectedCustId) { mutableStateOf("") }
   var manualInvInputs by remember(selectedCustId) { mutableStateOf<Map<Long, String>>(emptyMap()) }
-  val operationRef = remember { java.util.UUID.randomUUID().toString() }
+  val operationRef = rememberSaveable(customer.id) { UUID.randomUUID().toString() }
   var submitInFlight by remember { mutableStateOf(false) }
   var errorText by remember { mutableStateOf<String?>(null) }
 

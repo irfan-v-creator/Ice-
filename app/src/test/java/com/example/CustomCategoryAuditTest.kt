@@ -93,6 +93,8 @@ class CustomCategoryAuditTest {
     // 3. Tap "+ Create New Category" with empty input -> save blocked cleanly
     composeTestRule.onNodeWithTag("product_name_input").performScrollTo().performTextInput("Fruit Sundae")
     composeTestRule.onNodeWithTag("product_sku_input").performScrollTo().performTextInput("FS-01")
+    composeTestRule.onNodeWithTag("product_cost_input").performScrollTo().performTextInput("18")
+    composeTestRule.onNodeWithTag("product_price_input").performScrollTo().performTextInput("30")
     composeTestRule.onNodeWithTag("product_category_custom_chip").performScrollTo().performClick()
     composeTestRule.waitForIdle()
     composeTestRule.onNodeWithTag("save_product_btn").performClick()
@@ -126,6 +128,8 @@ class CustomCategoryAuditTest {
     composeTestRule.waitForIdle()
     composeTestRule.onNodeWithTag("product_name_input").performScrollTo().performTextInput("Berry Sundae")
     composeTestRule.onNodeWithTag("product_sku_input").performScrollTo().performTextInput("BS-02")
+    composeTestRule.onNodeWithTag("product_cost_input").performScrollTo().performTextInput("20")
+    composeTestRule.onNodeWithTag("product_price_input").performScrollTo().performTextInput("35")
     composeTestRule.onNodeWithTag("product_category_custom_chip").performScrollTo().performClick()
     composeTestRule.onNodeWithTag("product_category_custom_input").performScrollTo().performTextInput("sundaes")
     composeTestRule.onNodeWithTag("save_product_btn").performClick()

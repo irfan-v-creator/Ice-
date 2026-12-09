@@ -41,7 +41,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import java.util.UUID
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -347,6 +349,13 @@ fun SubledgerScreen(
 
         Spacer(modifier = Modifier.height(10.dp))
 
+        var customerAdvanceIdemKey by rememberSaveable(filteredCustomerId, partyAvailableAdvance) {
+          mutableStateOf(UUID.randomUUID().toString())
+        }
+        val customerAdvanceAppliedAt by rememberSaveable(filteredCustomerId, partyAvailableAdvance) {
+          mutableStateOf(System.currentTimeMillis())
+        }
+
         // Account Statement Summary Card
         AccountStatementSummaryCard(
           isCustomer = true,
@@ -379,7 +388,10 @@ fun SubledgerScreen(
             {
               salesViewModel.applyCustomerAdvance(
                 customerId = filteredCustomerId,
+                appliedAt = customerAdvanceAppliedAt,
+                idempotencyKey = customerAdvanceIdemKey,
                 onSuccess = { applied ->
+                  customerAdvanceIdemKey = UUID.randomUUID().toString()
                   scope.launch {
                     snackbarHostState.showSnackbar("Applied advance of ${SubledgerCalculationEngine.formatPaise(applied)}.")
                   }
@@ -453,6 +465,13 @@ fun SubledgerScreen(
 
         Spacer(modifier = Modifier.height(10.dp))
 
+        var supplierAdvanceIdemKey by rememberSaveable(filteredSupplierId, partyAvailableAdvance) {
+          mutableStateOf(UUID.randomUUID().toString())
+        }
+        val supplierAdvanceAppliedAt by rememberSaveable(filteredSupplierId, partyAvailableAdvance) {
+          mutableStateOf(System.currentTimeMillis())
+        }
+
         AccountStatementSummaryCard(
           isCustomer = false,
           netBalancePaise = supplierBalance,
@@ -484,7 +503,10 @@ fun SubledgerScreen(
             {
               purchaseViewModel.applySupplierAdvance(
                 supplierId = filteredSupplierId,
+                appliedAt = supplierAdvanceAppliedAt,
+                idempotencyKey = supplierAdvanceIdemKey,
                 onSuccess = { applied ->
+                  supplierAdvanceIdemKey = UUID.randomUUID().toString()
                   scope.launch {
                     snackbarHostState.showSnackbar("Applied advance of ${SubledgerCalculationEngine.formatPaise(applied)}.")
                   }
@@ -615,6 +637,12 @@ fun SubledgerScreen(
   // Statement direct Customer Payment Dialog
   showReceiveCustomerPaymentDialog?.let { targetCustomer ->
     if (salesViewModel != null) {
+      var dialogAdvanceIdemKey by rememberSaveable(targetCustomer.id, customerAdvances[targetCustomer.id] ?: 0L) {
+        mutableStateOf(UUID.randomUUID().toString())
+      }
+      val dialogAdvanceAppliedAt by rememberSaveable(targetCustomer.id, customerAdvances[targetCustomer.id] ?: 0L) {
+        mutableStateOf(System.currentTimeMillis())
+      }
       ReceiveCustomerPaymentDialog(
         customer = targetCustomer,
         allCustomers = vmCustomers.ifEmpty { listOf(targetCustomer) },
@@ -630,7 +658,10 @@ fun SubledgerScreen(
             useManualAllocation = useManual,
             manualInvoiceAllocations = manualInvoices,
             manualOpeningBalancePaise = manualOb,
+            appliedAt = dialogAdvanceAppliedAt,
+            idempotencyKey = dialogAdvanceIdemKey,
             onSuccess = { applied ->
+              dialogAdvanceIdemKey = UUID.randomUUID().toString()
               showReceiveCustomerPaymentDialog = null
               scope.launch {
                 snackbarHostState.showSnackbar("Applied advance of ${SubledgerCalculationEngine.formatPaise(applied)}.")
@@ -650,6 +681,7 @@ fun SubledgerScreen(
             useManualAllocation = useManual,
             manualInvoiceAllocations = manualInvoices,
             manualOpeningBalancePaise = manualOb,
+            idempotencyKey = opRef,
             onSuccess = {
               showReceiveCustomerPaymentDialog = null
               scope.launch { snackbarHostState.showSnackbar("Customer payment recorded.") }
@@ -664,6 +696,12 @@ fun SubledgerScreen(
   // Statement direct Supplier Payment Dialog
   showRecordSupplierPaymentDialog?.let { targetSupplier ->
     if (purchaseViewModel != null) {
+      var dialogSupAdvanceIdemKey by rememberSaveable(targetSupplier.id, supplierAdvances[targetSupplier.id] ?: 0L) {
+        mutableStateOf(UUID.randomUUID().toString())
+      }
+      val dialogSupAdvanceAppliedAt by rememberSaveable(targetSupplier.id, supplierAdvances[targetSupplier.id] ?: 0L) {
+        mutableStateOf(System.currentTimeMillis())
+      }
       RecordSupplierPaymentDialog(
         supplier = targetSupplier,
         allSuppliers = vmSuppliers.ifEmpty { listOf(targetSupplier) },
@@ -679,7 +717,10 @@ fun SubledgerScreen(
             useManualAllocation = useManual,
             manualInvoiceAllocations = manualInvoices,
             manualOpeningBalancePaise = manualOb,
+            appliedAt = dialogSupAdvanceAppliedAt,
+            idempotencyKey = dialogSupAdvanceIdemKey,
             onSuccess = { applied ->
+              dialogSupAdvanceIdemKey = UUID.randomUUID().toString()
               showRecordSupplierPaymentDialog = null
               scope.launch {
                 snackbarHostState.showSnackbar("Applied advance of ${SubledgerCalculationEngine.formatPaise(applied)}.")
@@ -699,6 +740,7 @@ fun SubledgerScreen(
             useManualAllocation = useManual,
             manualInvoiceAllocations = manualInvoices,
             manualOpeningBalancePaise = manualOb,
+            idempotencyKey = opRef,
             onSuccess = {
               showRecordSupplierPaymentDialog = null
               scope.launch { snackbarHostState.showSnackbar("Supplier payment recorded.") }
@@ -711,6 +753,7 @@ fun SubledgerScreen(
   }
 
   entryToReverse?.let { target ->
+    val reverseIdemKey = rememberSaveable(target.id) { UUID.randomUUID().toString() }
     AlertDialog(
       onDismissRequest = { entryToReverse = null },
       title = { Text("Reverse Payment #${target.id}", fontWeight = FontWeight.Bold, color = FigmaRed) },
@@ -756,6 +799,7 @@ fun SubledgerScreen(
               entryId = target.id,
               reason = reverseReason,
               strategy = reverseStrategy,
+              idempotencyKey = reverseIdemKey,
               onSuccess = { entryToReverse = null },
               onError = { reverseError = it }
             )

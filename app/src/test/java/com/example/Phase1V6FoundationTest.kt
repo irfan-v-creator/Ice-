@@ -11,6 +11,8 @@ import com.example.data.local.DatabaseIntegrityManager
 import com.example.data.local.DatabaseMigrations
 import com.example.data.local.IceTrackDatabase
 import com.example.data.local.PreMigrationRecoveryManager
+import com.example.data.sync.IceTrackSyncDatabase
+import com.example.data.sync.SyncRecordStateEntity
 import com.example.data.local.entity.ExpenseEntity
 import com.example.data.local.entity.FinancialAdjustmentEventEntity
 import com.example.data.local.entity.FinancialInvoiceBaselineEntity
@@ -32,6 +34,7 @@ import com.example.domain.engine.CostAllocationEngine
 import com.example.domain.engine.PricingResolutionEngine
 import com.example.domain.engine.PurchaseLineAllocationInput
 import com.example.domain.engine.SubledgerCalculationEngine
+import com.example.domain.engine.SyncStatus
 import com.example.domain.engine.UnitConversionEngine
 import com.example.domain.model.ChargeClassificationProvenance
 import com.example.domain.model.CostProvenance
@@ -716,115 +719,156 @@ class Phase1V6FoundationTest {
   // ---------------------------------------------------------------------------
   @Test
   fun migration5To6_preservesNullVsZeroRecoverablePackSizesAndChronologicalReturns() {
-    val dbName = "icetrack_v5_to_v6_test.db"
+    val uid = "v5-to-v6-migration-uid"
+    val syncDbName = DatabaseIntegrityManager.uidSyncDbName(uid)
+    val dbName = DatabaseIntegrityManager.uidBusinessDbName(uid)
     val now = 1_710_000_000_000L
 
-    migrationHelper.createDatabase(dbName, 5).apply {
-      // Product 1: NULL box prices (unconfigured); Product 2: explicit 0L box prices
-      execSQL(
-        "INSERT INTO products (id, name, sku, category, defaultPurchasePricePaise, defaultSellingPricePaise, minStockLevelPieces, isActive, createdAt, deletedAt) " +
-          "VALUES (1, 'NullBoxProd', 'NB-1', 'Cups', 500, 1000, 5, 1, $now, NULL), " +
-          "(2, 'ZeroBoxProd', 'ZB-2', 'Cones', 500, 1000, 5, 1, $now, NULL)"
-      )
-      // Deliberately set product_units piecesPerBox=99 to prove historical lines NEVER copy mutable product_units!
-      execSQL("INSERT INTO product_units (id, productId, piecesPerBox, boxesPerCarton) VALUES (1, 1, 99, 7), (2, 2, 88, 6)")
-      execSQL("INSERT INTO suppliers (id, name, contactPerson, phoneNumber, address, openingBalancePaise, openingBalanceDate, creditTermsDays, creditLimitPaise, isActive, createdAt, deletedAt) VALUES (1, 'Sup', 'S', '999', 'A', 0, $now, 15, 0, 1, $now, NULL)")
-      execSQL("INSERT INTO customers (id, shopName, ownerName, phoneNumber, address, openingBalancePaise, openingBalanceDate, creditLimitPaise, paymentTermsDays, isActive, createdAt, deletedAt) VALUES (1, 'Cust', 'C', '888', 'B', 0, $now, 0, 7, 1, $now, NULL)")
-      execSQL("INSERT INTO customer_product_prices (id, customerId, productId, customSellingPricePaise) VALUES (1, 1, 1, 950), (2, 1, 2, 0)")
-      execSQL("INSERT INTO product_suppliers (id, productId, supplierId, supplierProductCode, purchaseCostPaise, isPreferredSupplier) VALUES (1, 1, 1, 'S1', 450, 1), (2, 2, 1, 'S2', 0, 0)")
-
-      execSQL(
-        "INSERT INTO purchase_invoices (id, invoiceNumber, supplierId, invoiceDate, dueDate, totalAmountPaise, paidAmountPaise, paymentStatus, paymentMethod, notes, isConfirmed, createdAt, subtotalPaise, discountType, discountValueRaw, discountAmountPaise, additionalChargesPaise, invoiceStatus, cancelledAt, cancellationReason, revisionVersion, updatedAt, partyNameSnapshot, partyPhoneSnapshot, partyAddressSnapshot) " +
-          "VALUES (1, 'PUR-V5-1', 1, $now, ${now + dayMs}, 12000, 0, 'UNPAID', NULL, '', 1, $now, 12000, 'NONE', 0, 0, 0, 'ACTIVE', NULL, NULL, 1, $now, 'Sup', '999', 'A')"
-      )
-      execSQL(
-        "INSERT INTO product_batches (id, productId, batchNumber, purchaseInvoiceId, purchaseDate, expiryDate, initialQuantityPieces, currentQuantityPieces, purchaseCostPerPiecePaise, isActive, createdAt) " +
-          "VALUES (1, 1, 'B-V5', 1, $now, ${now + 30 * dayMs}, 24, 14, 500, 1, $now)"
-      )
-      execSQL(
-        "INSERT INTO purchase_invoice_items (id, purchaseInvoiceId, productId, batchNumber, expiryDate, quantityPieces, costPerPiecePaise, lineTotalPaise, productNameSnapshot, unitType, unitQuantity, unitRatePaise, itemDiscountPaise) " +
-          "VALUES (1, 1, 1, 'B-V5', ${now + 30 * dayMs}, 24, 500, 12000, 'NullBoxProd', 'BOX', 2, 6000, 0), " +
-          "(2, 1, 2, 'B-V5-C', ${now + 30 * dayMs}, 24, 500, 12000, 'ZeroBoxProd', 'CARTON', 1, 12000, 0)"
-      )
-      execSQL(
-        "INSERT INTO sales_invoices (id, invoiceNumber, customerId, invoiceDate, dueDate, totalAmountPaise, paidAmountPaise, paymentStatus, paymentMethod, notes, isConfirmed, createdAt, subtotalPaise, discountType, discountValueRaw, discountAmountPaise, additionalChargesPaise, invoiceStatus, cancelledAt, cancellationReason, revisionVersion, updatedAt, partyNameSnapshot, partyPhoneSnapshot, partyAddressSnapshot) " +
-          "VALUES (1, 'INV-V5-1', 1, $now, ${now + dayMs}, 10000, 0, 'UNPAID', NULL, '', 1, $now, 10000, 'NONE', 0, 0, 0, 'ACTIVE', NULL, NULL, 1, $now, 'Cust', '888', 'B')"
-      )
-      execSQL(
-        "INSERT INTO sales_invoice_items (id, salesInvoiceId, productId, batchId, quantityPieces, unitPricePaise, lineTotalPaise, productNameSnapshot, unitType, unitQuantity, unitRatePaise, itemDiscountPaise) " +
-          "VALUES (1, 1, 1, 1, 10, 1000, 10000, 'NullBoxProd', 'BOX', 1, 10000, 0)"
-      )
-      // Two chronological returns: 4 damaged, then 6 resellable
-      execSQL(
-        "INSERT INTO sales_returns (id, returnNumber, salesInvoiceId, customerId, returnDate, totalReturnAmountPaise, settlementType, creditNoteId, refundRecordId, subledgerEntryId, reason, notes, createdAt) " +
-          "VALUES (1, 'SR-V5-1', 1, 1, ${now + 1000L}, 4000, 'CREDIT_NOTE', NULL, NULL, NULL, 'Damaged', '', ${now + 1000L}), " +
-          "(2, 'SR-V5-2', 1, 1, ${now + 2000L}, 6000, 'CREDIT_NOTE', NULL, NULL, NULL, 'Good', '', ${now + 2000L})"
-      )
-      execSQL(
-        "INSERT INTO sales_return_items (id, salesReturnId, originalSalesInvoiceItemId, productId, batchId, productNameSnapshot, quantityPieces, unitPricePaise, lineTotalPaise, condition, restoredToSaleableStock) " +
-          "VALUES (1, 1, 1, 1, 1, 'NullBoxProd', 4, 1000, 4000, 'DAMAGED', 0), " +
-          "(2, 2, 1, 1, 1, 'NullBoxProd', 6, 1000, 6000, 'RESELLABLE', 1)"
-      )
-      close()
-    }
-
-    val migratedDb = migrationHelper.runMigrationsAndValidate(
-      dbName,
-      6,
-      true,
-      DatabaseMigrations.MIGRATION_5_6
-    )
-
-    // Verify NULL vs 0L preserved on products/prices/suppliers
-    migratedDb.query("SELECT defaultPurchasePricePerBoxPaise, defaultSellingPricePerBoxPaise FROM products WHERE id = 1").use { c ->
-      assertTrue(c.moveToFirst())
-      assertTrue(c.isNull(0))
-      assertTrue(c.isNull(1))
-    }
-    migratedDb.query("SELECT customSellingPricePaise, customSellingPricePerBoxPaise FROM customer_product_prices WHERE id = 2").use { c ->
-      assertTrue(c.moveToFirst())
-      assertEquals(0L, c.getLong(0))
-      assertTrue(c.isNull(1))
-    }
-
-    // Verify pack-size provenance: BOX divisible (24/2=12) -> RECOVERED_VERIFIABLE (NOT 99!); CARTON -> UNAVAILABLE_LEGACY
-    migratedDb.query("SELECT piecesPerBoxSnapshot, boxesPerCartonSnapshot, packSizeProvenance FROM purchase_invoice_items WHERE id = 1").use { c ->
-      assertTrue(c.moveToFirst())
-      assertEquals(12, c.getInt(0))
-      assertTrue(c.isNull(1))
-      assertEquals(PackSizeProvenance.RECOVERED_VERIFIABLE.name, c.getString(2))
-    }
-    migratedDb.query("SELECT piecesPerBoxSnapshot, boxesPerCartonSnapshot, packSizeProvenance FROM purchase_invoice_items WHERE id = 2").use { c ->
-      assertTrue(c.moveToFirst())
-      assertTrue(c.isNull(0))
-      assertTrue(c.isNull(1))
-      assertEquals(PackSizeProvenance.UNAVAILABLE_LEGACY.name, c.getString(2))
-    }
-
-    // Verify return COGS backfill + saleable restoration
-    migratedDb.query("SELECT returnedQuantityPieces, returnedTotalCogsConsumedPaise, returnedSaleableCogsRestoredPaise, returnedNonSaleableCogsPaise FROM sales_invoice_items WHERE id = 1").use { c ->
-      assertTrue(c.moveToFirst())
-      assertEquals(10, c.getInt(0))
-      assertEquals(5000L, c.getLong(1))
-      assertEquals(3000L, c.getLong(2))
-      assertEquals(2000L, c.getLong(3))
-    }
-
-    // Verify immutable baselines + adjustment events backfilled
-    migratedDb.query("SELECT invoiceType, provenance, originalTotalAmountPaise FROM financial_invoice_baselines ORDER BY id ASC").use { c ->
-      assertEquals(2, c.count)
-      assertTrue(c.moveToFirst())
-      assertEquals("SALES", c.getString(0))
-      assertEquals("LEGACY_V5_UNEDITED", c.getString(1))
-      assertEquals(10_000L, c.getLong(2))
-    }
-    migratedDb.query("SELECT COUNT(*) FROM financial_adjustment_events WHERE eventType = 'SALE_RETURN'").use { c ->
-      assertTrue(c.moveToFirst())
-      assertEquals(2, c.getInt(0))
-    }
-
-    migratedDb.close()
     context.deleteDatabase(dbName)
+    context.deleteDatabase(syncDbName)
+
+    // Seed pending sync queue in IceTrackSyncDatabase prior to business DB upgrade
+    val syncDb = IceTrackSyncDatabase.openForUid(context, uid)
+    try {
+      runBlocking {
+        syncDb.syncStateDao().upsertRecord(
+          SyncRecordStateEntity(
+            ownerUid = uid,
+            entityType = "SALES_INVOICE",
+            localKey = "INV-V5-1",
+            localId = 1L,
+            cloudDocId = "sales_1",
+            displayLabel = "INV-V5-1",
+            syncStatus = SyncStatus.PENDING_UPLOAD.name,
+            currentLocalHash = "hash-v5-pending",
+            localUpdatedAtMs = now
+          )
+        )
+      }
+
+      // Build genuine V5 schema from authentic V4 (4.json) + real MIGRATION_4_5 (without fabricating 5.json)
+      migrationHelper.createDatabase(dbName, 4).apply {
+        DatabaseMigrations.MIGRATION_4_5.migrate(this)
+        execSQL("PRAGMA user_version = 5")
+
+        // Product 1: NULL box prices (unconfigured); Product 2: explicit 0L piece cost on supplier
+        execSQL(
+          "INSERT INTO products (id, name, sku, category, defaultPurchasePricePaise, defaultSellingPricePaise, minStockLevelPieces, isActive, createdAt, deletedAt) " +
+            "VALUES (1, 'NullBoxProd', 'NB-1', 'Cups', 500, 1000, 5, 1, $now, NULL), " +
+            "(2, 'ZeroBoxProd', 'ZB-2', 'Cones', 500, 1000, 5, 1, $now, NULL)"
+        )
+        // Deliberately set product_units piecesPerBox=99 to prove historical lines NEVER copy mutable product_units!
+        execSQL("INSERT INTO product_units (id, productId, piecesPerBox, boxesPerCarton) VALUES (1, 1, 99, 7), (2, 2, 88, 6)")
+        execSQL("INSERT INTO suppliers (id, name, contactPerson, phoneNumber, address, openingBalancePaise, openingBalanceDate, creditTermsDays, creditLimitPaise, isActive, createdAt, deletedAt) VALUES (1, 'Sup', 'S', '999', 'A', 0, $now, 15, 0, 1, $now, NULL)")
+        execSQL("INSERT INTO customers (id, shopName, ownerName, phoneNumber, address, openingBalancePaise, openingBalanceDate, creditLimitPaise, paymentTermsDays, isActive, createdAt, deletedAt) VALUES (1, 'Cust', 'C', '888', 'B', 0, $now, 0, 7, 1, $now, NULL)")
+        execSQL("INSERT INTO customer_product_prices (id, customerId, productId, customSellingPricePaise) VALUES (1, 1, 1, 950), (2, 1, 2, 0)")
+        execSQL("INSERT INTO product_suppliers (id, productId, supplierId, supplierProductCode, purchaseCostPaise, isPreferredSupplier) VALUES (1, 1, 1, 'S1', 450, 1), (2, 2, 1, 'S2', 0, 0)")
+
+        execSQL(
+          "INSERT INTO purchase_invoices (id, invoiceNumber, supplierId, invoiceDate, dueDate, totalAmountPaise, paidAmountPaise, paymentStatus, paymentMethod, notes, isConfirmed, createdAt, subtotalPaise, discountType, discountValueRaw, discountAmountPaise, additionalChargesPaise, invoiceStatus, cancelledAt, cancellationReason, revisionVersion, updatedAt, partyNameSnapshot, partyPhoneSnapshot, partyAddressSnapshot) " +
+            "VALUES (1, 'PUR-V5-1', 1, $now, ${now + dayMs}, 12000, 0, 'UNPAID', NULL, '', 1, $now, 12000, 'NONE', 0, 0, 0, 'ACTIVE', NULL, NULL, 1, $now, 'Sup', '999', 'A')"
+        )
+        execSQL(
+          "INSERT INTO product_batches (id, productId, batchNumber, purchaseInvoiceId, purchaseDate, expiryDate, initialQuantityPieces, currentQuantityPieces, purchaseCostPerPiecePaise, isActive, createdAt) " +
+            "VALUES (1, 1, 'B-V5', 1, $now, ${now + 30 * dayMs}, 24, 14, 500, 1, $now)"
+        )
+        execSQL(
+          "INSERT INTO purchase_invoice_items (id, purchaseInvoiceId, productId, batchNumber, expiryDate, quantityPieces, costPerPiecePaise, lineTotalPaise, productNameSnapshot, unitType, unitQuantity, unitRatePaise, itemDiscountPaise) " +
+            "VALUES (1, 1, 1, 'B-V5', ${now + 30 * dayMs}, 24, 500, 12000, 'NullBoxProd', 'BOX', 2, 6000, 0), " +
+            "(2, 1, 2, 'B-V5-C', ${now + 30 * dayMs}, 24, 500, 12000, 'ZeroBoxProd', 'CARTON', 1, 12000, 0)"
+        )
+        execSQL(
+          "INSERT INTO sales_invoices (id, invoiceNumber, customerId, invoiceDate, dueDate, totalAmountPaise, paidAmountPaise, paymentStatus, paymentMethod, notes, isConfirmed, createdAt, subtotalPaise, discountType, discountValueRaw, discountAmountPaise, additionalChargesPaise, invoiceStatus, cancelledAt, cancellationReason, revisionVersion, updatedAt, partyNameSnapshot, partyPhoneSnapshot, partyAddressSnapshot) " +
+            "VALUES (1, 'INV-V5-1', 1, $now, ${now + dayMs}, 10000, 0, 'UNPAID', NULL, '', 1, $now, 10000, 'NONE', 0, 0, 0, 'ACTIVE', NULL, NULL, 1, $now, 'Cust', '888', 'B')"
+        )
+        execSQL(
+          "INSERT INTO sales_invoice_items (id, salesInvoiceId, productId, batchId, quantityPieces, unitPricePaise, lineTotalPaise, productNameSnapshot, unitType, unitQuantity, unitRatePaise, itemDiscountPaise) " +
+            "VALUES (1, 1, 1, 1, 10, 1000, 10000, 'NullBoxProd', 'BOX', 1, 10000, 0)"
+        )
+        // Two chronological returns: 4 damaged, then 6 resellable
+        execSQL(
+          "INSERT INTO sales_returns (id, returnNumber, salesInvoiceId, customerId, returnDate, totalReturnAmountPaise, settlementType, creditNoteId, refundRecordId, subledgerEntryId, reason, notes, createdAt) " +
+            "VALUES (1, 'SR-V5-1', 1, 1, ${now + 1000L}, 4000, 'CREDIT_NOTE', NULL, NULL, NULL, 'Damaged', '', ${now + 1000L}), " +
+            "(2, 'SR-V5-2', 1, 1, ${now + 2000L}, 6000, 'CREDIT_NOTE', NULL, NULL, NULL, 'Good', '', ${now + 2000L})"
+        )
+        execSQL(
+          "INSERT INTO sales_return_items (id, salesReturnId, originalSalesInvoiceItemId, productId, batchId, productNameSnapshot, quantityPieces, unitPricePaise, lineTotalPaise, condition, restoredToSaleableStock) " +
+            "VALUES (1, 1, 1, 1, 1, 'NullBoxProd', 4, 1000, 4000, 'DAMAGED', 0), " +
+            "(2, 2, 1, 1, 1, 'NullBoxProd', 6, 1000, 6000, 'RESELLABLE', 1)"
+        )
+        close()
+      }
+
+      val migratedDb = migrationHelper.runMigrationsAndValidate(
+        dbName,
+        6,
+        true,
+        DatabaseMigrations.MIGRATION_5_6
+      )
+
+      // Verify NULL vs 0L preserved on products/prices/suppliers
+      migratedDb.query("SELECT defaultPurchasePricePerBoxPaise, defaultSellingPricePerBoxPaise FROM products WHERE id = 1").use { c ->
+        assertTrue(c.moveToFirst())
+        assertTrue(c.isNull(0))
+        assertTrue(c.isNull(1))
+      }
+      migratedDb.query("SELECT customSellingPricePaise, customSellingPricePerBoxPaise FROM customer_product_prices WHERE id = 2").use { c ->
+        assertTrue(c.moveToFirst())
+        assertEquals(0L, c.getLong(0))
+        assertTrue(c.isNull(1))
+      }
+
+      // Verify pack-size provenance: BOX divisible (24/2=12) -> RECOVERED_VERIFIABLE (NOT 99!); CARTON -> UNAVAILABLE_LEGACY
+      migratedDb.query("SELECT piecesPerBoxSnapshot, boxesPerCartonSnapshot, packSizeProvenance FROM purchase_invoice_items WHERE id = 1").use { c ->
+        assertTrue(c.moveToFirst())
+        assertEquals(12, c.getInt(0))
+        assertTrue(c.isNull(1))
+        assertEquals(PackSizeProvenance.RECOVERED_VERIFIABLE.name, c.getString(2))
+      }
+      migratedDb.query("SELECT piecesPerBoxSnapshot, boxesPerCartonSnapshot, packSizeProvenance FROM purchase_invoice_items WHERE id = 2").use { c ->
+        assertTrue(c.moveToFirst())
+        assertTrue(c.isNull(0))
+        assertTrue(c.isNull(1))
+        assertEquals(PackSizeProvenance.UNAVAILABLE_LEGACY.name, c.getString(2))
+      }
+
+      // Verify return COGS backfill + saleable restoration
+      migratedDb.query("SELECT returnedQuantityPieces, returnedTotalCogsConsumedPaise, returnedSaleableCogsRestoredPaise, returnedNonSaleableCogsPaise FROM sales_invoice_items WHERE id = 1").use { c ->
+        assertTrue(c.moveToFirst())
+        assertEquals(10, c.getInt(0))
+        assertEquals(5000L, c.getLong(1))
+        assertEquals(3000L, c.getLong(2))
+        assertEquals(2000L, c.getLong(3))
+      }
+
+      // Verify immutable baselines + adjustment events backfilled
+      migratedDb.query("SELECT invoiceType, provenance, originalTotalAmountPaise FROM financial_invoice_baselines ORDER BY id ASC").use { c ->
+        assertEquals(2, c.count)
+        assertTrue(c.moveToFirst())
+        assertEquals("SALES", c.getString(0))
+        assertEquals("LEGACY_V5_UNEDITED", c.getString(1))
+        assertEquals(10_000L, c.getLong(2))
+      }
+      migratedDb.query("SELECT COUNT(*) FROM financial_adjustment_events WHERE eventType = 'SALE_RETURN'").use { c ->
+        assertTrue(c.moveToFirst())
+        assertEquals(2, c.getInt(0))
+      }
+
+      // Verify pending sync queue in IceTrackSyncDatabase survived business DB migration completely intact
+      runBlocking {
+        val pendingCount = syncDb.syncStateDao().countByStatusSync(uid, SyncStatus.PENDING_UPLOAD.name)
+        val pendingRecord = syncDb.syncStateDao().getRecordSync(uid, "SALES_INVOICE", "INV-V5-1")
+        assertEquals(1, pendingCount)
+        assertNotNull(pendingRecord)
+        assertEquals("hash-v5-pending", pendingRecord!!.currentLocalHash)
+      }
+
+      migratedDb.close()
+    } finally {
+      IceTrackSyncDatabase.closeForUid(uid)
+      context.deleteDatabase(dbName)
+      context.deleteDatabase(syncDbName)
+    }
   }
 
   // ---------------------------------------------------------------------------

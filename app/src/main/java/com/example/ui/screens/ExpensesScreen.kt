@@ -44,7 +44,9 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import java.util.UUID
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -79,6 +81,7 @@ fun ExpensesScreen(
   val expenses by viewModel.allExpenses.collectAsState()
   val isSubmitting by viewModel.isSubmitting.collectAsState()
   var showAddDialog by remember { mutableStateOf(false) }
+  var expenseIdemKey by rememberSaveable { mutableStateOf(UUID.randomUUID().toString()) }
   val snackbarHostState = remember { SnackbarHostState() }
   val scope = rememberCoroutineScope()
 
@@ -89,7 +92,10 @@ fun ExpensesScreen(
     snackbarHost = { SnackbarHost(snackbarHostState) },
     floatingActionButton = {
       FloatingActionButton(
-        onClick = { showAddDialog = true },
+        onClick = {
+          expenseIdemKey = UUID.randomUUID().toString()
+          showAddDialog = true
+        },
         containerColor = FigmaTeal,
         contentColor = FigmaWhite,
         modifier = Modifier.testTag("add_expense_fab")
@@ -145,10 +151,11 @@ fun ExpensesScreen(
           verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
           items(expenses, key = { it.id }) { expense ->
+            val deleteIdemKey = rememberSaveable(expense.id) { UUID.randomUUID().toString() }
             ExpenseItemCard(
               expense = expense,
               onDelete = {
-                viewModel.softDeleteExpense(expense.id) { err ->
+                viewModel.softDeleteExpense(expense.id, idempotencyKey = deleteIdemKey) { err ->
                   scope.launch { snackbarHostState.showSnackbar(err) }
                 }
               }
@@ -171,7 +178,11 @@ fun ExpensesScreen(
           paymentMethod = method,
           referenceNumber = ref,
           notes = notes,
-          onSuccess = { showAddDialog = false },
+          idempotencyKey = expenseIdemKey,
+          onSuccess = {
+            expenseIdemKey = UUID.randomUUID().toString()
+            showAddDialog = false
+          },
           onError = onError
         )
       }

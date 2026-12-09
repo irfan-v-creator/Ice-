@@ -127,6 +127,7 @@ class InventoryViewModel(
     batchId: Long,
     quantityPieces: Int,
     reason: String,
+    idempotencyKey: String? = null,
     onDone: () -> Unit = {},
     onError: (String) -> Unit = {}
   ) {
@@ -138,7 +139,8 @@ class InventoryViewModel(
           batchId = batchId,
           adjustmentPieces = quantityPieces,
           reason = reason,
-          movementType = StockMovementType.STOCK_ADJUSTMENT
+          movementType = StockMovementType.STOCK_ADJUSTMENT,
+          idempotencyKey = idempotencyKey
         )
         onDone()
       } catch (e: CancellationException) {

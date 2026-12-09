@@ -50,7 +50,9 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import java.util.UUID
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -280,6 +282,7 @@ fun InventoryStockScreen(
 
   // Stock Adjustment Dialog
   showAdjustmentDialog?.let { batch ->
+    val adjustIdemKey = rememberSaveable(batch.id) { UUID.randomUUID().toString() }
     StockAdjustmentDialog(
       batch = batch,
       isAdjusting = isAdjusting,
@@ -289,6 +292,7 @@ fun InventoryStockScreen(
           batchId = batch.id,
           quantityPieces = pieces,
           reason = reason,
+          idempotencyKey = adjustIdemKey,
           onDone = { showAdjustmentDialog = null },
           onError = onError
         )

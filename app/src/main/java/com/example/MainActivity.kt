@@ -270,7 +270,7 @@ private fun IsolatedSessionHost(
       val supplierViewModel: SupplierViewModel = viewModel(
         viewModelStoreOwner = session.viewModelStoreOwner,
         key = "supplier_$token",
-        factory = SupplierViewModel.Factory(session.supplierRepo, session.subledgerRepo)
+        factory = SupplierViewModel.Factory(session.supplierRepo, session.subledgerRepo, session.productRepo)
       )
       val customerViewModel: CustomerViewModel = viewModel(
         viewModelStoreOwner = session.viewModelStoreOwner,

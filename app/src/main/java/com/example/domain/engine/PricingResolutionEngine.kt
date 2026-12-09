@@ -16,12 +16,24 @@ data class ResolvedUnitRate(
   val derivedPieceEquivalentPaise: Long? = null
 )
 
+/**
+ * Resolved Piece / Box / Carton schedule for a Product (customer selling or supplier purchase).
+ */
+data class ResolvedUnitSchedule(
+  val piece: ResolvedUnitRate,
+  val box: ResolvedUnitRate,
+  val carton: ResolvedUnitRate
+)
+
 object PricingResolutionEngine {
 
   /**
    * Resolves Customer Selling Rate for PIECE, BOX, or CARTON:
-   * - PIECE: Customer custom piece price (if non-null) -> Product default selling piece price.
-   * - BOX:   Customer custom box price (if non-null) -> Product default selling box price (if non-null) -> Effective Piece * piecesPerBox.
+   * - PIECE:  Customer custom piece price (if non-null) -> Product default selling piece price.
+   * - BOX:    1. Customer custom box price (if non-null)
+   *           2. Customer custom piece price * piecesPerBox (if custom piece price is non-null)
+   *           3. Product default selling box price (if non-null)
+   *           4. Product default selling piece price * piecesPerBox
    * - CARTON: Strictly derived as (Effective Box Price) * boxesPerCarton. No independent Carton rate exists.
    *
    * Note: null = unconfigured; 0L = valid explicit zero price; negative values are rejected.
@@ -73,41 +85,56 @@ object PricingResolutionEngine {
 
       UnitType.BOX -> {
         val customBox = customerPrice?.customSellingPricePerBoxPaise
-        if (customBox != null) {
-          ResolvedUnitRate(
-            ratePaise = customBox,
-            unitType = UnitType.BOX,
-            sourceKind = PricingSourceKind.CUSTOMER_BOX_OVERRIDE,
-            piecesPerBoxUsed = productUnit?.piecesPerBox
-          )
-        } else if (product.defaultSellingPricePerBoxPaise != null) {
-          ResolvedUnitRate(
-            ratePaise = product.defaultSellingPricePerBoxPaise,
-            unitType = UnitType.BOX,
-            sourceKind = PricingSourceKind.PRODUCT_DEFAULT_BOX,
-            piecesPerBoxUsed = productUnit?.piecesPerBox
-          )
-        } else {
-          val unit = requireNotNull(productUnit) {
-            "Product unit conversion (piecesPerBox) is required to derive Box selling price for '${product.name}'."
+        val customPiece = customerPrice?.customSellingPricePaise
+        when {
+          customBox != null -> {
+            ResolvedUnitRate(
+              ratePaise = customBox,
+              unitType = UnitType.BOX,
+              sourceKind = PricingSourceKind.CUSTOMER_BOX_OVERRIDE,
+              piecesPerBoxUsed = productUnit?.piecesPerBox
+            )
           }
-          require(unit.piecesPerBox > 0) {
-            "piecesPerBox must be positive for '${product.name}' (got ${unit.piecesPerBox})."
+          customPiece != null -> {
+            val unit = requireNotNull(productUnit) {
+              "Product unit conversion (piecesPerBox) is required to derive Box selling price for '${product.name}'."
+            }
+            require(unit.piecesPerBox > 0) {
+              "piecesPerBox must be positive for '${product.name}' (got ${unit.piecesPerBox})."
+            }
+            val derivedBox = safeMultiply(customPiece, unit.piecesPerBox.toLong(), "Box selling price")
+            ResolvedUnitRate(
+              ratePaise = derivedBox,
+              unitType = UnitType.BOX,
+              sourceKind = PricingSourceKind.CUSTOMER_PIECE_DERIVED_BOX,
+              piecesPerBoxUsed = unit.piecesPerBox,
+              derivedPieceEquivalentPaise = customPiece
+            )
           }
-          val pieceResolved = resolveCustomerUnitPrice(product, productUnit, customerPrice, UnitType.PIECE)
-          val derivedBox = safeMultiply(pieceResolved.ratePaise, unit.piecesPerBox.toLong(), "Box selling price")
-          val derivedKind = if (pieceResolved.sourceKind == PricingSourceKind.CUSTOMER_PIECE_OVERRIDE) {
-            PricingSourceKind.CUSTOMER_PIECE_DERIVED_BOX
-          } else {
-            PricingSourceKind.PRODUCT_PIECE_DERIVED_BOX
+          product.defaultSellingPricePerBoxPaise != null -> {
+            ResolvedUnitRate(
+              ratePaise = product.defaultSellingPricePerBoxPaise,
+              unitType = UnitType.BOX,
+              sourceKind = PricingSourceKind.PRODUCT_DEFAULT_BOX,
+              piecesPerBoxUsed = productUnit?.piecesPerBox
+            )
           }
-          ResolvedUnitRate(
-            ratePaise = derivedBox,
-            unitType = UnitType.BOX,
-            sourceKind = derivedKind,
-            piecesPerBoxUsed = unit.piecesPerBox,
-            derivedPieceEquivalentPaise = pieceResolved.ratePaise
-          )
+          else -> {
+            val unit = requireNotNull(productUnit) {
+              "Product unit conversion (piecesPerBox) is required to derive Box selling price for '${product.name}'."
+            }
+            require(unit.piecesPerBox > 0) {
+              "piecesPerBox must be positive for '${product.name}' (got ${unit.piecesPerBox})."
+            }
+            val derivedBox = safeMultiply(product.defaultSellingPricePaise, unit.piecesPerBox.toLong(), "Box selling price")
+            ResolvedUnitRate(
+              ratePaise = derivedBox,
+              unitType = UnitType.BOX,
+              sourceKind = PricingSourceKind.PRODUCT_PIECE_DERIVED_BOX,
+              piecesPerBoxUsed = unit.piecesPerBox,
+              derivedPieceEquivalentPaise = product.defaultSellingPricePaise
+            )
+          }
         }
       }
 
@@ -132,9 +159,27 @@ object PricingResolutionEngine {
   }
 
   /**
+   * Resolves Customer Piece, Box, and Carton prices together using [resolveCustomerUnitPrice].
+   */
+  fun resolveCustomerSchedule(
+    product: Product,
+    productUnit: ProductUnit,
+    customerPrice: CustomerProductPrice? = null
+  ): ResolvedUnitSchedule {
+    return ResolvedUnitSchedule(
+      piece = resolveCustomerUnitPrice(product, productUnit, customerPrice, UnitType.PIECE),
+      box = resolveCustomerUnitPrice(product, productUnit, customerPrice, UnitType.BOX),
+      carton = resolveCustomerUnitPrice(product, productUnit, customerPrice, UnitType.CARTON)
+    )
+  }
+
+  /**
    * Resolves Supplier Purchase Cost for PIECE, BOX, or CARTON:
    * - PIECE:  ProductSupplier piece cost (if non-null) -> Product default purchase piece price.
-   * - BOX:    ProductSupplier box cost (if non-null) -> Product default purchase box price (if non-null) -> Effective Piece * piecesPerBox.
+   * - BOX:    1. ProductSupplier box cost (if non-null)
+   *           2. ProductSupplier piece cost * piecesPerBox (if supplier piece cost is non-null)
+   *           3. Product default purchase box price (if non-null)
+   *           4. Product default purchase piece price * piecesPerBox
    * - CARTON: Strictly derived as (Effective Box Cost) * boxesPerCarton. No independent Carton cost exists.
    *
    * Note: null = unconfigured; 0L = valid explicit zero cost; negative values are rejected.
@@ -186,41 +231,56 @@ object PricingResolutionEngine {
 
       UnitType.BOX -> {
         val supplierBox = supplierMapping?.purchaseCostPerBoxPaise
-        if (supplierBox != null) {
-          ResolvedUnitRate(
-            ratePaise = supplierBox,
-            unitType = UnitType.BOX,
-            sourceKind = PricingSourceKind.SUPPLIER_BOX_OVERRIDE,
-            piecesPerBoxUsed = productUnit?.piecesPerBox
-          )
-        } else if (product.defaultPurchasePricePerBoxPaise != null) {
-          ResolvedUnitRate(
-            ratePaise = product.defaultPurchasePricePerBoxPaise,
-            unitType = UnitType.BOX,
-            sourceKind = PricingSourceKind.PRODUCT_DEFAULT_BOX,
-            piecesPerBoxUsed = productUnit?.piecesPerBox
-          )
-        } else {
-          val unit = requireNotNull(productUnit) {
-            "Product unit conversion (piecesPerBox) is required to derive Box purchase cost for '${product.name}'."
+        val supplierPiece = supplierMapping?.purchaseCostPaise
+        when {
+          supplierBox != null -> {
+            ResolvedUnitRate(
+              ratePaise = supplierBox,
+              unitType = UnitType.BOX,
+              sourceKind = PricingSourceKind.SUPPLIER_BOX_OVERRIDE,
+              piecesPerBoxUsed = productUnit?.piecesPerBox
+            )
           }
-          require(unit.piecesPerBox > 0) {
-            "piecesPerBox must be positive for '${product.name}' (got ${unit.piecesPerBox})."
+          supplierPiece != null -> {
+            val unit = requireNotNull(productUnit) {
+              "Product unit conversion (piecesPerBox) is required to derive Box purchase cost for '${product.name}'."
+            }
+            require(unit.piecesPerBox > 0) {
+              "piecesPerBox must be positive for '${product.name}' (got ${unit.piecesPerBox})."
+            }
+            val derivedBox = safeMultiply(supplierPiece, unit.piecesPerBox.toLong(), "Box purchase cost")
+            ResolvedUnitRate(
+              ratePaise = derivedBox,
+              unitType = UnitType.BOX,
+              sourceKind = PricingSourceKind.SUPPLIER_PIECE_DERIVED_BOX,
+              piecesPerBoxUsed = unit.piecesPerBox,
+              derivedPieceEquivalentPaise = supplierPiece
+            )
           }
-          val pieceResolved = resolveSupplierUnitCost(product, productUnit, supplierMapping, UnitType.PIECE)
-          val derivedBox = safeMultiply(pieceResolved.ratePaise, unit.piecesPerBox.toLong(), "Box purchase cost")
-          val derivedKind = if (pieceResolved.sourceKind == PricingSourceKind.SUPPLIER_PIECE_OVERRIDE) {
-            PricingSourceKind.SUPPLIER_PIECE_DERIVED_BOX
-          } else {
-            PricingSourceKind.PRODUCT_PIECE_DERIVED_BOX
+          product.defaultPurchasePricePerBoxPaise != null -> {
+            ResolvedUnitRate(
+              ratePaise = product.defaultPurchasePricePerBoxPaise,
+              unitType = UnitType.BOX,
+              sourceKind = PricingSourceKind.PRODUCT_DEFAULT_BOX,
+              piecesPerBoxUsed = productUnit?.piecesPerBox
+            )
           }
-          ResolvedUnitRate(
-            ratePaise = derivedBox,
-            unitType = UnitType.BOX,
-            sourceKind = derivedKind,
-            piecesPerBoxUsed = unit.piecesPerBox,
-            derivedPieceEquivalentPaise = pieceResolved.ratePaise
-          )
+          else -> {
+            val unit = requireNotNull(productUnit) {
+              "Product unit conversion (piecesPerBox) is required to derive Box purchase cost for '${product.name}'."
+            }
+            require(unit.piecesPerBox > 0) {
+              "piecesPerBox must be positive for '${product.name}' (got ${unit.piecesPerBox})."
+            }
+            val derivedBox = safeMultiply(product.defaultPurchasePricePaise, unit.piecesPerBox.toLong(), "Box purchase cost")
+            ResolvedUnitRate(
+              ratePaise = derivedBox,
+              unitType = UnitType.BOX,
+              sourceKind = PricingSourceKind.PRODUCT_PIECE_DERIVED_BOX,
+              piecesPerBoxUsed = unit.piecesPerBox,
+              derivedPieceEquivalentPaise = product.defaultPurchasePricePaise
+            )
+          }
         }
       }
 
@@ -242,6 +302,21 @@ object PricingResolutionEngine {
         )
       }
     }
+  }
+
+  /**
+   * Resolves Supplier Piece, Box, and Carton costs together using [resolveSupplierUnitCost].
+   */
+  fun resolveSupplierSchedule(
+    product: Product,
+    productUnit: ProductUnit,
+    supplierMapping: ProductSupplier? = null
+  ): ResolvedUnitSchedule {
+    return ResolvedUnitSchedule(
+      piece = resolveSupplierUnitCost(product, productUnit, supplierMapping, UnitType.PIECE),
+      box = resolveSupplierUnitCost(product, productUnit, supplierMapping, UnitType.BOX),
+      carton = resolveSupplierUnitCost(product, productUnit, supplierMapping, UnitType.CARTON)
+    )
   }
 
   /**

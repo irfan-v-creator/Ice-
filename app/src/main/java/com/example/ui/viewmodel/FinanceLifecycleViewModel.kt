@@ -108,6 +108,7 @@ class FinanceLifecycleViewModel(
     entryId: Long,
     reason: String,
     strategy: AdvanceReversalStrategy,
+    idempotencyKey: String? = null,
     onSuccess: () -> Unit,
     onError: (String) -> Unit
   ) {
@@ -118,7 +119,8 @@ class FinanceLifecycleViewModel(
         subledgerRepo.reversePaymentTransaction(
           entryId = entryId,
           reason = reason,
-          advanceStrategy = strategy
+          advanceStrategy = strategy,
+          idempotencyKey = idempotencyKey
         )
         _statusMessage.value = "Payment #$entryId reversed cleanly."
         onSuccess()
@@ -141,6 +143,7 @@ class FinanceLifecycleViewModel(
     reason: String,
     notes: String,
     applyToDues: Boolean,
+    idempotencyKey: String? = null,
     onSuccess: () -> Unit,
     onError: (String) -> Unit
   ) {
@@ -156,7 +159,8 @@ class FinanceLifecycleViewModel(
           linkedInvoiceId = linkedInvoiceId,
           reason = reason,
           notes = notes,
-          applyToDues = applyToDues
+          applyToDues = applyToDues,
+          idempotencyKey = idempotencyKey
         )
         _statusMessage.value = "${noteType.displayName} issued (${SubledgerCalculationEngine.formatPaise(amountPaise)})."
         onSuccess()
@@ -170,12 +174,18 @@ class FinanceLifecycleViewModel(
     }
   }
 
-  fun applyNoteToInvoices(noteId: Long) {
+  fun applyNoteToInvoices(
+    noteId: Long,
+    idempotencyKey: String? = null
+  ) {
     if (_isSubmitting.value) return
     viewModelScope.launch {
       _isSubmitting.value = true
       try {
-        val applied = noteRepo.applyOpenNoteToInvoices(noteId)
+        val applied = noteRepo.applyOpenNoteToInvoices(
+          noteId = noteId,
+          idempotencyKey = idempotencyKey
+        )
         _statusMessage.value = if (applied > 0L) {
           "Applied ${SubledgerCalculationEngine.formatPaise(applied)} to unpaid invoices."
         } else {
@@ -195,6 +205,7 @@ class FinanceLifecycleViewModel(
     noteId: Long,
     paymentMethod: PaymentMethod,
     reason: String,
+    idempotencyKey: String? = null,
     onSuccess: () -> Unit,
     onError: (String) -> Unit
   ) {
@@ -203,7 +214,12 @@ class FinanceLifecycleViewModel(
       _isSubmitting.value = true
       try {
         refundRepo.let { /* recorded inside noteRepo */ }
-        noteRepo.settleOpenNoteAsRefundRecord(noteId, paymentMethod, reason)
+        noteRepo.settleOpenNoteAsRefundRecord(
+          noteId = noteId,
+          paymentMethod = paymentMethod,
+          reason = reason,
+          idempotencyKey = idempotencyKey
+        )
         _statusMessage.value = "Remaining note converted to refund record."
         onSuccess()
       } catch (e: CancellationException) {
@@ -219,6 +235,7 @@ class FinanceLifecycleViewModel(
   fun cancelUnusedNote(
     noteId: Long,
     reason: String,
+    idempotencyKey: String? = null,
     onSuccess: () -> Unit,
     onError: (String) -> Unit
   ) {
@@ -226,7 +243,11 @@ class FinanceLifecycleViewModel(
     viewModelScope.launch {
       _isSubmitting.value = true
       try {
-        noteRepo.cancelUnusedNote(noteId, reason)
+        noteRepo.cancelUnusedNote(
+          noteId = noteId,
+          reason = reason,
+          idempotencyKey = idempotencyKey
+        )
         _statusMessage.value = "Unused note cancelled cleanly."
         onSuccess()
       } catch (e: CancellationException) {
@@ -244,6 +265,7 @@ class FinanceLifecycleViewModel(
     paymentMethod: PaymentMethod,
     referenceNumber: String,
     reason: String,
+    idempotencyKey: String? = null,
     onSuccess: () -> Unit,
     onError: (String) -> Unit
   ) {
@@ -255,7 +277,8 @@ class FinanceLifecycleViewModel(
           refundRecordId = refundRecordId,
           paymentMethod = paymentMethod,
           referenceNumber = referenceNumber,
-          reason = reason
+          reason = reason,
+          idempotencyKey = idempotencyKey
         )
         _statusMessage.value = "Refund payout executed and posted to subledger."
         onSuccess()

@@ -62,7 +62,9 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import java.util.UUID
 import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -127,6 +129,7 @@ private data class PendingPurchaseCreditOverride(
   val discountType: DiscountType,
   val discountValueRaw: Long,
   val additionalChargesPaise: Long,
+  val idempotencyKey: String,
   val assessment: CreditLimitAssessment
 )
 
@@ -154,6 +157,7 @@ fun PurchaseManagementScreen(
   var showEditDetailDialog by remember { mutableStateOf(false) }
   var showReturnDetailDialog by remember { mutableStateOf(false) }
   var showCancelDetailDialog by remember { mutableStateOf(false) }
+  var newPurchaseIdempotencyKey by rememberSaveable { mutableStateOf(UUID.randomUUID().toString()) }
   val snackbarHostState = remember { SnackbarHostState() }
   val scope = rememberCoroutineScope()
 
@@ -165,6 +169,7 @@ fun PurchaseManagementScreen(
         onClick = {
           overrideFailureError = null
           pendingCreditOverride = null
+          newPurchaseIdempotencyKey = UUID.randomUUID().toString()
           showNewInvoiceDialog = true
         },
         containerColor = FigmaTeal,
@@ -307,6 +312,7 @@ fun PurchaseManagementScreen(
           discountType = discountType,
           discountValueRaw = discountRaw,
           additionalChargesPaise = chargesPaise,
+          idempotencyKey = newPurchaseIdempotencyKey,
           onCreditLimitExceeded = { assessment ->
             pendingCreditOverride = PendingPurchaseCreditOverride(
               supplierId = supplierId,
@@ -321,12 +327,14 @@ fun PurchaseManagementScreen(
               discountType = discountType,
               discountValueRaw = discountRaw,
               additionalChargesPaise = chargesPaise,
+              idempotencyKey = newPurchaseIdempotencyKey,
               assessment = assessment
             )
           },
           onSuccess = {
             pendingCreditOverride = null
             overrideFailureError = null
+            newPurchaseIdempotencyKey = UUID.randomUUID().toString()
             showNewInvoiceDialog = false
           },
           onError = onError
@@ -370,9 +378,11 @@ fun PurchaseManagementScreen(
               discountType = pending.discountType,
               discountValueRaw = pending.discountValueRaw,
               additionalChargesPaise = pending.additionalChargesPaise,
+              idempotencyKey = pending.idempotencyKey,
               onSuccess = {
                 pendingCreditOverride = null
                 overrideFailureError = null
+                newPurchaseIdempotencyKey = UUID.randomUUID().toString()
                 showNewInvoiceDialog = false
               },
               onError = { err ->
@@ -399,6 +409,8 @@ fun PurchaseManagementScreen(
 
   // Record Supplier Payment Dialog
   showPaymentDialog?.let { currentSupplier ->
+    val advanceIdemKey = rememberSaveable(currentSupplier.id) { UUID.randomUUID().toString() }
+    val advanceAppliedAt = rememberSaveable(currentSupplier.id) { System.currentTimeMillis() }
     RecordSupplierPaymentDialog(
       supplier = currentSupplier,
       allSuppliers = suppliers,
@@ -414,6 +426,8 @@ fun PurchaseManagementScreen(
           useManualAllocation = useManual,
           manualInvoiceAllocations = manualInvoices,
           manualOpeningBalancePaise = manualOb,
+          appliedAt = advanceAppliedAt,
+          idempotencyKey = advanceIdemKey,
           onSuccess = { applied ->
             showPaymentDialog = null
             scope.launch {
@@ -434,6 +448,7 @@ fun PurchaseManagementScreen(
           useManualAllocation = useManual,
           manualInvoiceAllocations = manualInvoices,
           manualOpeningBalancePaise = manualOb,
+          idempotencyKey = opRef,
           onSuccess = { showPaymentDialog = null },
           onError = onError
         )
@@ -465,6 +480,7 @@ fun PurchaseManagementScreen(
     }
 
     if (showEditDetailDialog) {
+      val editIdemKey = rememberSaveable(detail.invoice.id, detail.invoice.revisionVersion) { UUID.randomUUID().toString() }
       EditPurchaseInvoiceDialog(
         detail = detail,
         suppliers = allSuppliers.ifEmpty { suppliers },
@@ -473,8 +489,9 @@ fun PurchaseManagementScreen(
         onGetProductUnit = { productId -> viewModel.getProductUnit(productId) },
         onDismiss = { showEditDetailDialog = false },
         onSubmit = { req, onErr ->
+          val reqWithKey = if (req.idempotencyKey.isNullOrBlank()) req.copy(idempotencyKey = editIdemKey) else req
           viewModel.editPurchaseInvoice(
-            request = req,
+            request = reqWithKey,
             onSuccess = {
               showEditDetailDialog = false
               scope.launch { snackbarHostState.showSnackbar("Purchase #${detail.invoice.invoiceNumber} updated.") }
@@ -486,6 +503,7 @@ fun PurchaseManagementScreen(
     }
 
     if (showReturnDetailDialog) {
+      val returnIdemKey = rememberSaveable(detail.invoice.id, detail.invoice.revisionVersion) { UUID.randomUUID().toString() }
       PurchaseReturnDialog(
         detail = detail,
         isSubmitting = isSubmitting,
@@ -498,6 +516,7 @@ fun PurchaseManagementScreen(
             refundPaymentMethod = method,
             reason = reason,
             notes = notes,
+            idempotencyKey = returnIdemKey,
             onSuccess = {
               showReturnDetailDialog = false
               scope.launch { snackbarHostState.showSnackbar("Purchase return recorded cleanly.") }
@@ -509,6 +528,7 @@ fun PurchaseManagementScreen(
     }
 
     if (showCancelDetailDialog) {
+      val cancelIdemKey = rememberSaveable(detail.invoice.id, detail.invoice.revisionVersion) { UUID.randomUUID().toString() }
       CancelInvoiceDialog(
         invoiceNumber = detail.invoice.invoiceNumber,
         paidAmountPaise = detail.invoice.paidAmountPaise,
@@ -520,6 +540,7 @@ fun PurchaseManagementScreen(
             invoiceId = detail.invoice.id,
             reason = reason,
             paymentMode = mode,
+            idempotencyKey = cancelIdemKey,
             onSuccess = {
               showCancelDetailDialog = false
               scope.launch { snackbarHostState.showSnackbar("Purchase #${detail.invoice.invoiceNumber} cancelled.") }
@@ -1359,7 +1380,7 @@ fun RecordSupplierPaymentDialog(
   var useManualAllocation by remember { mutableStateOf(false) }
   var manualObInput by remember(selectedSupId) { mutableStateOf("") }
   var manualInvInputs by remember(selectedSupId) { mutableStateOf<Map<Long, String>>(emptyMap()) }
-  val operationRef = remember { java.util.UUID.randomUUID().toString() }
+  val operationRef = rememberSaveable(supplier.id) { UUID.randomUUID().toString() }
   var submitInFlight by remember { mutableStateOf(false) }
   var errorText by remember { mutableStateOf<String?>(null) }
 

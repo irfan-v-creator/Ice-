@@ -317,7 +317,7 @@ fun SettingsScreen(
         verticalArrangement = Arrangement.spacedBy(10.dp)
       ) {
         Text(
-          text = "Exports and restores all 25 SQLite tables including batches, subledger, returns, credit/debit notes, refunds, and financial audit logs.",
+          text = "Exports and restores all ${com.example.service.BackupRestoreService.EXPORTED_TABLE_COUNT} SQLite tables including batches, subledger, returns, credit/debit notes, refunds, financial baselines, adjustment events, operations, and audit logs.",
           style = MaterialTheme.typography.bodySmall,
           color = FigmaMuted
         )

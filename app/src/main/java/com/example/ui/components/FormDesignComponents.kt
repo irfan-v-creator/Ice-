@@ -703,3 +703,77 @@ fun formatUnitQuantitySummary(
     UnitType.CARTON -> "$unitQuantity Ctn ($quantityPieces pcs)"
   }
 }
+
+@Composable
+fun ZeroPriceConfirmationDialog(
+  zeroPriceLabels: List<String>,
+  onConfirm: () -> Unit,
+  onDismiss: () -> Unit
+) {
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    containerColor = FigmaWhite,
+    modifier = Modifier.testTag("zero_price_confirm_dialog"),
+    icon = {
+      Icon(
+        imageVector = Icons.Default.WarningAmber,
+        contentDescription = "Zero price warning",
+        tint = FigmaRed
+      )
+    },
+    title = {
+      Text(
+        text = "Confirm ₹0.00 Price",
+        style = MaterialTheme.typography.titleMedium,
+        color = FigmaInk
+      )
+    },
+    text = {
+      Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+          text = "You entered ₹0.00 (free or promotional rate) for:",
+          style = MaterialTheme.typography.bodyMedium,
+          color = FigmaInk
+        )
+        zeroPriceLabels.forEach { label ->
+          Text(
+            text = "• $label",
+            style = MaterialTheme.typography.bodySmall,
+            fontWeight = FontWeight.SemiBold,
+            color = FigmaNavy
+          )
+        }
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+          text = "Leave optional fields blank if you want them to use the default price instead. Save with ₹0.00?",
+          style = MaterialTheme.typography.bodySmall,
+          color = FigmaMuted
+        )
+      }
+    },
+    confirmButton = {
+      Button(
+        onClick = onConfirm,
+        colors = ButtonDefaults.buttonColors(containerColor = FigmaTeal, contentColor = FigmaWhite),
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier
+          .defaultMinSize(minHeight = 48.dp)
+          .testTag("confirm_zero_price_btn")
+      ) {
+        Text("Yes, Save ₹0.00", fontWeight = FontWeight.SemiBold)
+      }
+    },
+    dismissButton = {
+      OutlinedButton(
+        onClick = onDismiss,
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier
+          .defaultMinSize(minHeight = 48.dp)
+          .testTag("cancel_zero_price_btn")
+      ) {
+        Text("Go Back", color = FigmaMuted)
+      }
+    }
+  )
+}
+

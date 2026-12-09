@@ -63,12 +63,18 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.domain.engine.PricingResolutionEngine
 import com.example.domain.engine.SubledgerCalculationEngine
+import com.example.domain.model.PricingSourceKind
+import com.example.domain.model.Product
+import com.example.domain.model.ProductSupplier
+import com.example.domain.model.ProductUnit
 import com.example.ui.components.CurrencyText
 import com.example.ui.components.EmptyStateView
 import com.example.ui.components.FormErrorBanner
 import com.example.ui.components.FormSectionCard
 import com.example.ui.components.FullScreenFormModal
+import com.example.ui.components.ZeroPriceConfirmationDialog
 import com.example.ui.theme.FigmaBackground
 import com.example.ui.theme.FigmaInk
 import com.example.ui.theme.FigmaLine
@@ -92,6 +98,8 @@ fun SupplierListScreen(
   val includeArchived by viewModel.includeArchived.collectAsState()
   val listSummary by viewModel.listSummary.collectAsState()
   val formState by viewModel.formState.collectAsState()
+  val allProducts by viewModel.allProducts.collectAsState()
+  val allProductUnits by viewModel.allProductUnits.collectAsState()
 
   var showDialog by remember { mutableStateOf(false) }
   val snackbarHostState = remember { SnackbarHostState() }
@@ -246,13 +254,28 @@ fun SupplierListScreen(
   if (showDialog) {
     AddEditSupplierDialog(
       formState = formState,
-      onDismiss = { showDialog = false },
+      allProducts = allProducts,
+      allProductUnits = allProductUnits,
+      onDismiss = {
+        viewModel.dismissZeroPriceConfirmation()
+        showDialog = false
+      },
       onSave = {
         viewModel.saveSupplier {
           showDialog = false
         }
       },
-      onUpdateForm = viewModel::updateForm
+      onConfirmZeroPriceSave = {
+        viewModel.saveSupplier(confirmZeroPrices = true) {
+          showDialog = false
+        }
+      },
+      onDismissZeroPriceDialog = viewModel::dismissZeroPriceConfirmation,
+      onUpdateForm = viewModel::updateForm,
+      onSetProductPieceCost = viewModel::setProductPieceCost,
+      onSetProductBoxCost = viewModel::setProductBoxCost,
+      onSetProductSupplierCode = viewModel::setProductSupplierCode,
+      onTogglePreferredProduct = viewModel::togglePreferredProduct
     )
   }
 }
@@ -322,11 +345,21 @@ fun SupplierCard(
               Icon(Icons.Default.Call, contentDescription = "Call", tint = FigmaTeal)
             }
           }
-          IconButton(onClick = onEdit) {
+          IconButton(
+            onClick = onEdit,
+            modifier = Modifier
+              .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+              .testTag("edit_supplier_${supplier.id}")
+          ) {
             Icon(Icons.Default.Edit, contentDescription = "Edit", tint = FigmaTeal)
           }
           if (supplier.isActive) {
-            IconButton(onClick = onDelete) {
+            IconButton(
+              onClick = onDelete,
+              modifier = Modifier
+                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                .testTag("delete_supplier_${supplier.id}")
+            ) {
               Icon(Icons.Default.Delete, contentDescription = "Delete", tint = FigmaRed)
             }
           }
@@ -412,15 +445,53 @@ fun SupplierCard(
 @Composable
 fun AddEditSupplierDialog(
   formState: com.example.ui.viewmodel.SupplierFormState,
+  allProducts: List<Product> = emptyList(),
+  allProductUnits: Map<Long, ProductUnit> = emptyMap(),
   onDismiss: () -> Unit,
   onSave: () -> Unit,
-  onUpdateForm: ((com.example.ui.viewmodel.SupplierFormState) -> com.example.ui.viewmodel.SupplierFormState) -> Unit
+  onConfirmZeroPriceSave: () -> Unit = onSave,
+  onDismissZeroPriceDialog: () -> Unit = {},
+  onUpdateForm: ((com.example.ui.viewmodel.SupplierFormState) -> com.example.ui.viewmodel.SupplierFormState) -> Unit,
+  onSetProductPieceCost: (Long, String) -> Unit = { _, _ -> },
+  onSetProductBoxCost: (Long, String) -> Unit = { _, _ -> },
+  onSetProductSupplierCode: (Long, String) -> Unit = { _, _ -> },
+  onTogglePreferredProduct: (Long) -> Unit = {}
 ) {
+  val customCostCount = remember(
+    formState.productPieceCosts,
+    formState.productBoxCosts,
+    formState.productSupplierCodes,
+    formState.preferredProductIds
+  ) {
+    (formState.productPieceCosts.keys + formState.productBoxCosts.keys + formState.productSupplierCodes.keys + formState.preferredProductIds)
+      .distinct()
+      .count { pid ->
+        !formState.productPieceCosts[pid].isNullOrBlank() ||
+          !formState.productBoxCosts[pid].isNullOrBlank() ||
+          !formState.productSupplierCodes[pid].isNullOrBlank() ||
+          pid in formState.preferredProductIds
+      }
+  }
+  var productCostsExpanded by remember(formState.id) {
+    mutableStateOf(customCostCount > 0)
+  }
+  var productCostSearch by remember(formState.id) { mutableStateOf("") }
+  val filteredProducts = remember(allProducts, productCostSearch) {
+    val clean = productCostSearch.trim()
+    if (clean.isEmpty()) allProducts else allProducts.filter {
+      it.name.contains(clean, ignoreCase = true) || it.sku.contains(clean, ignoreCase = true)
+    }
+  }
+
   FullScreenFormModal(
     title = if (formState.id == 0L) "Add Supplier" else "Edit Supplier",
-    subtitle = "Factory supplier details, credit limit & opening payable",
-    primaryButtonText = if (formState.isSaving) "Saving..." else "Save Supplier",
-    primaryEnabled = !formState.isSaving,
+    subtitle = "Supplier details, credit terms & product purchase costs",
+    primaryButtonText = when {
+      formState.isSaving -> "Saving..."
+      formState.isLoadingDetails -> "Loading..."
+      else -> "Save Supplier"
+    },
+    primaryEnabled = !formState.isSaving && !formState.isLoadingDetails,
     primaryTestTag = "save_supplier_btn",
     modalTestTag = "supplier_form_modal",
     onDismiss = onDismiss,
@@ -552,5 +623,187 @@ fun AddEditSupplierDialog(
         )
       }
     }
+
+    if (allProducts.isNotEmpty()) {
+      FormSectionCard(
+        title = "3. Supplier Product Costs (Optional)",
+        subtitle = "Set independent Piece and Box purchase costs (blank uses product default)",
+        badgeText = if (customCostCount > 0) "$customCostCount set" else "Default costs",
+        collapsible = true,
+        expanded = productCostsExpanded,
+        onToggleExpand = { productCostsExpanded = !productCostsExpanded },
+        toggleTestTag = "supplier_product_costs_toggle"
+      ) {
+        OutlinedTextField(
+          value = productCostSearch,
+          onValueChange = { productCostSearch = it },
+          placeholder = { Text("Search product or SKU...", color = FigmaMuted) },
+          leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = FigmaMuted) },
+          singleLine = true,
+          shape = RoundedCornerShape(10.dp),
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("supplier_product_cost_search")
+        )
+
+        if (filteredProducts.isEmpty()) {
+          Text(
+            text = "No matching products.",
+            style = MaterialTheme.typography.bodySmall,
+            color = FigmaMuted
+          )
+        } else {
+          filteredProducts.forEach { prod ->
+            val unit = allProductUnits[prod.id] ?: ProductUnit(productId = prod.id, piecesPerBox = 10, boxesPerCarton = 10)
+            val pieceText = formState.productPieceCosts[prod.id] ?: ""
+            val boxText = formState.productBoxCosts[prod.id] ?: ""
+            val codeText = formState.productSupplierCodes[prod.id] ?: ""
+            val isPreferred = prod.id in formState.preferredProductIds
+            val parsedPiece = if (pieceText.isBlank()) null else SubledgerCalculationEngine.parseRupeesToPaiseOrNull(pieceText)
+            val parsedBox = if (boxText.isBlank()) null else SubledgerCalculationEngine.parseRupeesToPaiseOrNull(boxText)
+            val previewSchedule = if ((pieceText.isBlank() || parsedPiece != null) && (boxText.isBlank() || parsedBox != null)) {
+              try {
+                Result.success(
+                  PricingResolutionEngine.resolveSupplierSchedule(
+                    product = prod,
+                    productUnit = unit,
+                    supplierMapping = if (parsedPiece != null || parsedBox != null) {
+                      ProductSupplier(
+                        productId = prod.id,
+                        supplierId = formState.id,
+                        purchaseCostPaise = parsedPiece,
+                        purchaseCostPerBoxPaise = parsedBox
+                      )
+                    } else null
+                  )
+                )
+              } catch (e: Exception) {
+                Result.failure(e)
+              }
+            } else null
+
+            Surface(
+              shape = RoundedCornerShape(10.dp),
+              color = FigmaBackground,
+              modifier = Modifier
+                .fillMaxWidth()
+                .border(1.dp, FigmaLine, RoundedCornerShape(10.dp))
+                .testTag("supplier_cost_card_${prod.id}")
+            ) {
+              Column(
+                modifier = Modifier.padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+              ) {
+                Text(
+                  text = prod.name,
+                  style = MaterialTheme.typography.labelLarge,
+                  fontWeight = FontWeight.Bold,
+                  color = FigmaInk
+                )
+                val prodBoxStr = prod.defaultPurchasePricePerBoxPaise?.let {
+                  " · Box ${SubledgerCalculationEngine.formatPaise(it)}"
+                } ?: ""
+                Text(
+                  text = "Default Buy: ${SubledgerCalculationEngine.formatPaise(prod.defaultPurchasePricePaise)}/pc$prodBoxStr · ${unit.piecesPerBox} pcs/box · ${unit.boxesPerCarton} boxes/ctn",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = FigmaMuted
+                )
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                  OutlinedTextField(
+                    value = pieceText,
+                    onValueChange = { onSetProductPieceCost(prod.id, it) },
+                    label = { Text("Piece Cost (₹, Opt)") },
+                    placeholder = { Text(SubledgerCalculationEngine.formatPaiseForInput(prod.defaultPurchasePricePaise)) },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    singleLine = true,
+                    modifier = Modifier
+                      .weight(1f)
+                      .testTag("supplier_piece_cost_input_${prod.id}")
+                  )
+                  OutlinedTextField(
+                    value = boxText,
+                    onValueChange = { onSetProductBoxCost(prod.id, it) },
+                    label = { Text("Box Cost (₹, Opt)") },
+                    placeholder = {
+                      Text(
+                        prod.defaultPurchasePricePerBoxPaise?.let { SubledgerCalculationEngine.formatPaiseForInput(it) }
+                          ?: "Auto"
+                      )
+                    },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    singleLine = true,
+                    modifier = Modifier
+                      .weight(1f)
+                      .testTag("supplier_box_cost_input_${prod.id}")
+                  )
+                }
+
+                Row(
+                  horizontalArrangement = Arrangement.spacedBy(8.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  modifier = Modifier.fillMaxWidth()
+                ) {
+                  OutlinedTextField(
+                    value = codeText,
+                    onValueChange = { onSetProductSupplierCode(prod.id, it) },
+                    label = { Text("Supplier SKU (Opt)") },
+                    singleLine = true,
+                    modifier = Modifier
+                      .weight(1f)
+                      .testTag("supplier_prod_code_input_${prod.id}")
+                  )
+                  FilterChip(
+                    selected = isPreferred,
+                    onClick = { onTogglePreferredProduct(prod.id) },
+                    label = { Text("Preferred", fontSize = 12.sp) },
+                    modifier = Modifier
+                      .defaultMinSize(minHeight = 48.dp)
+                      .testTag("supplier_prod_preferred_chip_${prod.id}")
+                  )
+                }
+
+                if (previewSchedule == null) {
+                  Text(
+                    text = "Enter valid non-negative costs (or leave blank for defaults)",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = FigmaRed
+                  )
+                } else if (previewSchedule.isFailure) {
+                  Text(
+                    text = "Derived Carton cost overflows allowed range",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = FigmaRed
+                  )
+                } else {
+                  val sch = previewSchedule.getOrThrow()
+                  val boxSrc = when (sch.box.sourceKind) {
+                    PricingSourceKind.SUPPLIER_BOX_OVERRIDE -> "Supplier Box"
+                    PricingSourceKind.SUPPLIER_PIECE_DERIVED_BOX -> "From Supplier Piece"
+                    PricingSourceKind.PRODUCT_DEFAULT_BOX -> "Product Box"
+                    else -> "From Product Piece"
+                  }
+                  Text(
+                    text = "Effective: Piece ${SubledgerCalculationEngine.formatPaise(sch.piece.ratePaise)} · Box ${SubledgerCalculationEngine.formatPaise(sch.box.ratePaise)} ($boxSrc) · Carton ${SubledgerCalculationEngine.formatPaise(sch.carton.ratePaise)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = FigmaTeal,
+                    modifier = Modifier.testTag("supplier_effective_preview_${prod.id}")
+                  )
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (formState.pendingZeroPriceConfirmations.isNotEmpty()) {
+    ZeroPriceConfirmationDialog(
+      zeroPriceLabels = formState.pendingZeroPriceConfirmations,
+      onConfirm = onConfirmZeroPriceSave,
+      onDismiss = onDismissZeroPriceDialog
+    )
   }
 }

@@ -1222,10 +1222,26 @@ class InvoiceLifecycleRepository(
   suspend fun cancelSalesInvoice(
     invoiceId: Long,
     reason: String,
-    paymentMode: InvoiceCancellationPaymentMode = InvoiceCancellationPaymentMode.CONVERT_TO_ADVANCE
+    paymentMode: InvoiceCancellationPaymentMode = InvoiceCancellationPaymentMode.CONVERT_TO_ADVANCE,
+    idempotencyKey: String? = null
   ) = guardSessionMutation(mutationGate) {
     db.withTransaction {
     val cleanReason = reason.trim()
+    val normalizedIdemKey = idempotencyKey?.trim()?.takeIf { it.isNotEmpty() }
+    val payloadHash = FinancialIdempotencyService.hashCanonicalPayload(
+      "CSALE|$invoiceId|$cleanReason|${paymentMode.name}"
+    )
+    if (normalizedIdemKey != null) {
+      when (FinancialIdempotencyService.checkExisting(
+        dao = operationDao,
+        scope = FinancialOperationScope.CANCEL_SALES_INVOICE,
+        idempotencyKey = normalizedIdemKey,
+        payloadHash = payloadHash
+      )) {
+        is IdempotencyCheckResult.ReplayExisting -> return@withTransaction
+        IdempotencyCheckResult.ProceedNew -> Unit
+      }
+    }
     require(cleanReason.isNotBlank()) { "Cancellation reason is mandatory" }
 
     val invoice = salesDao.getById(invoiceId)
@@ -1356,8 +1372,18 @@ class InvoiceLifecycleRepository(
         cogsDeltaPaise = -cancelledCogsTotalPaise,
         reason = cleanReason,
         operationReference = invoice.invoiceNumber,
+        idempotencyKey = normalizedIdemKey?.let { "CANCEL_SALE:$it" },
         createdAt = now
       )
+    )
+
+    FinancialIdempotencyService.recordCommitted(
+      dao = operationDao,
+      scope = FinancialOperationScope.CANCEL_SALES_INVOICE,
+      idempotencyKey = normalizedIdemKey,
+      payloadHash = payloadHash,
+      resultEntityType = "SALES_INVOICE",
+      resultEntityId = invoiceId
     )
     }
   }
@@ -1368,10 +1394,26 @@ class InvoiceLifecycleRepository(
   suspend fun cancelPurchaseInvoice(
     invoiceId: Long,
     reason: String,
-    paymentMode: InvoiceCancellationPaymentMode = InvoiceCancellationPaymentMode.CONVERT_TO_ADVANCE
+    paymentMode: InvoiceCancellationPaymentMode = InvoiceCancellationPaymentMode.CONVERT_TO_ADVANCE,
+    idempotencyKey: String? = null
   ) = guardSessionMutation(mutationGate) {
     db.withTransaction {
     val cleanReason = reason.trim()
+    val normalizedIdemKey = idempotencyKey?.trim()?.takeIf { it.isNotEmpty() }
+    val payloadHash = FinancialIdempotencyService.hashCanonicalPayload(
+      "CPUR|$invoiceId|$cleanReason|${paymentMode.name}"
+    )
+    if (normalizedIdemKey != null) {
+      when (FinancialIdempotencyService.checkExisting(
+        dao = operationDao,
+        scope = FinancialOperationScope.CANCEL_PURCHASE_INVOICE,
+        idempotencyKey = normalizedIdemKey,
+        payloadHash = payloadHash
+      )) {
+        is IdempotencyCheckResult.ReplayExisting -> return@withTransaction
+        IdempotencyCheckResult.ProceedNew -> Unit
+      }
+    }
     require(cleanReason.isNotBlank()) { "Cancellation reason is mandatory" }
 
     val invoice = purchaseDao.getById(invoiceId)
@@ -1494,8 +1536,18 @@ class InvoiceLifecycleRepository(
         nonInventoryExpenseDeltaPaise = -invoice.nonInventoryChargesPaise,
         reason = cleanReason,
         operationReference = invoice.invoiceNumber,
+        idempotencyKey = normalizedIdemKey?.let { "CANCEL_PURCHASE:$it" },
         createdAt = now
       )
+    )
+
+    FinancialIdempotencyService.recordCommitted(
+      dao = operationDao,
+      scope = FinancialOperationScope.CANCEL_PURCHASE_INVOICE,
+      idempotencyKey = normalizedIdemKey,
+      payloadHash = payloadHash,
+      resultEntityType = "PURCHASE_INVOICE",
+      resultEntityId = invoiceId
     )
     }
   }

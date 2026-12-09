@@ -63,13 +63,18 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.domain.engine.PricingResolutionEngine
 import com.example.domain.engine.SubledgerCalculationEngine
+import com.example.domain.model.CustomerProductPrice
+import com.example.domain.model.PricingSourceKind
 import com.example.domain.model.Product
+import com.example.domain.model.ProductUnit
 import com.example.ui.components.CurrencyText
 import com.example.ui.components.EmptyStateView
 import com.example.ui.components.FormErrorBanner
 import com.example.ui.components.FormSectionCard
 import com.example.ui.components.FullScreenFormModal
+import com.example.ui.components.ZeroPriceConfirmationDialog
 import com.example.ui.theme.FigmaBackground
 import com.example.ui.theme.FigmaInk
 import com.example.ui.theme.FigmaLine
@@ -94,6 +99,7 @@ fun CustomerListScreen(
   val listSummary by viewModel.listSummary.collectAsState()
   val formState by viewModel.formState.collectAsState()
   val allProducts by viewModel.allProducts.collectAsState()
+  val allProductUnits by viewModel.allProductUnits.collectAsState()
 
   var showDialog by remember { mutableStateOf(false) }
   val snackbarHostState = remember { SnackbarHostState() }
@@ -249,14 +255,25 @@ fun CustomerListScreen(
     AddEditCustomerDialog(
       formState = formState,
       allProducts = allProducts,
-      onDismiss = { showDialog = false },
+      allProductUnits = allProductUnits,
+      onDismiss = {
+        viewModel.dismissZeroPriceConfirmation()
+        showDialog = false
+      },
       onSave = {
         viewModel.saveCustomer {
           showDialog = false
         }
       },
+      onConfirmZeroPriceSave = {
+        viewModel.saveCustomer(confirmZeroPrices = true) {
+          showDialog = false
+        }
+      },
+      onDismissZeroPriceDialog = viewModel::dismissZeroPriceConfirmation,
       onUpdateForm = viewModel::updateForm,
-      onSetCustomPrice = viewModel::setCustomPrice
+      onSetCustomPrice = viewModel::setCustomPrice,
+      onSetCustomBoxPrice = viewModel::setCustomBoxPrice
     )
   }
 }
@@ -326,11 +343,21 @@ fun CustomerCard(
               Icon(Icons.Default.Call, contentDescription = "Call", tint = FigmaTeal)
             }
           }
-          IconButton(onClick = onEdit) {
+          IconButton(
+            onClick = onEdit,
+            modifier = Modifier
+              .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+              .testTag("edit_customer_${customer.id}")
+          ) {
             Icon(Icons.Default.Edit, contentDescription = "Edit", tint = FigmaTeal)
           }
           if (customer.isActive) {
-            IconButton(onClick = onDelete) {
+            IconButton(
+              onClick = onDelete,
+              modifier = Modifier
+                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                .testTag("delete_customer_${customer.id}")
+            ) {
               Icon(Icons.Default.Delete, contentDescription = "Delete", tint = FigmaRed)
             }
           }
@@ -417,12 +444,20 @@ fun CustomerCard(
 fun AddEditCustomerDialog(
   formState: com.example.ui.viewmodel.CustomerFormState,
   allProducts: List<Product>,
+  allProductUnits: Map<Long, ProductUnit> = emptyMap(),
   onDismiss: () -> Unit,
   onSave: () -> Unit,
+  onConfirmZeroPriceSave: () -> Unit = onSave,
+  onDismissZeroPriceDialog: () -> Unit = {},
   onUpdateForm: ((com.example.ui.viewmodel.CustomerFormState) -> com.example.ui.viewmodel.CustomerFormState) -> Unit,
-  onSetCustomPrice: (Long, String) -> Unit
+  onSetCustomPrice: (Long, String) -> Unit,
+  onSetCustomBoxPrice: (Long, String) -> Unit = { _, _ -> }
 ) {
-  val customPriceCount = formState.customPrices.values.count { it.isNotBlank() }
+  val customPriceCount = remember(formState.customPrices, formState.customBoxPrices) {
+    (formState.customPrices.keys + formState.customBoxPrices.keys).count { pid ->
+      !formState.customPrices[pid].isNullOrBlank() || !formState.customBoxPrices[pid].isNullOrBlank()
+    }
+  }
   var customPricesExpanded by remember(formState.id) {
     mutableStateOf(customPriceCount > 0)
   }
@@ -579,8 +614,8 @@ fun AddEditCustomerDialog(
 
     if (allProducts.isNotEmpty()) {
       FormSectionCard(
-        title = "3. Shop-Specific Custom Prices (Optional)",
-        subtitle = "Override default catalog prices for this retail shop",
+        title = "3. Shop Special Prices (Optional)",
+        subtitle = "Set independent Piece and Box prices (blank uses product default)",
         badgeText = if (customPriceCount > 0) "$customPriceCount set" else "Default prices",
         collapsible = true,
         expanded = customPricesExpanded,
@@ -607,20 +642,130 @@ fun AddEditCustomerDialog(
           )
         } else {
           filteredProducts.forEach { prod ->
-            val defaultStr = SubledgerCalculationEngine.formatPaiseForInput(prod.defaultSellingPricePaise)
-            OutlinedTextField(
-              value = formState.customPrices[prod.id] ?: "",
-              onValueChange = { onSetCustomPrice(prod.id, it) },
-              label = { Text("${prod.name} (Default ₹$defaultStr)") },
-              keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-              singleLine = true,
+            val unit = allProductUnits[prod.id] ?: ProductUnit(productId = prod.id, piecesPerBox = 10, boxesPerCarton = 10)
+            val pieceText = formState.customPrices[prod.id] ?: ""
+            val boxText = formState.customBoxPrices[prod.id] ?: ""
+            val parsedPiece = if (pieceText.isBlank()) null else SubledgerCalculationEngine.parseRupeesToPaiseOrNull(pieceText)
+            val parsedBox = if (boxText.isBlank()) null else SubledgerCalculationEngine.parseRupeesToPaiseOrNull(boxText)
+            val previewSchedule = if ((pieceText.isBlank() || parsedPiece != null) && (boxText.isBlank() || parsedBox != null)) {
+              try {
+                Result.success(
+                  PricingResolutionEngine.resolveCustomerSchedule(
+                    product = prod,
+                    productUnit = unit,
+                    customerPrice = if (parsedPiece != null || parsedBox != null) {
+                      CustomerProductPrice(
+                        customerId = formState.id,
+                        productId = prod.id,
+                        customSellingPricePaise = parsedPiece,
+                        customSellingPricePerBoxPaise = parsedBox
+                      )
+                    } else null
+                  )
+                )
+              } catch (e: Exception) {
+                Result.failure(e)
+              }
+            } else null
+
+            Surface(
+              shape = RoundedCornerShape(10.dp),
+              color = FigmaBackground,
               modifier = Modifier
                 .fillMaxWidth()
-                .testTag("custom_price_input_${prod.id}")
-            )
+                .border(1.dp, FigmaLine, RoundedCornerShape(10.dp))
+                .testTag("customer_price_card_${prod.id}")
+            ) {
+              Column(
+                modifier = Modifier.padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+              ) {
+                Text(
+                  text = prod.name,
+                  style = MaterialTheme.typography.labelLarge,
+                  fontWeight = FontWeight.Bold,
+                  color = FigmaInk
+                )
+                val prodBoxStr = prod.defaultSellingPricePerBoxPaise?.let {
+                  " · Box ${SubledgerCalculationEngine.formatPaise(it)}"
+                } ?: ""
+                Text(
+                  text = "Default: ${SubledgerCalculationEngine.formatPaise(prod.defaultSellingPricePaise)}/pc$prodBoxStr · ${unit.piecesPerBox} pcs/box · ${unit.boxesPerCarton} boxes/ctn",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = FigmaMuted
+                )
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                  OutlinedTextField(
+                    value = pieceText,
+                    onValueChange = { onSetCustomPrice(prod.id, it) },
+                    label = { Text("Piece (₹, Opt)") },
+                    placeholder = { Text(SubledgerCalculationEngine.formatPaiseForInput(prod.defaultSellingPricePaise)) },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    singleLine = true,
+                    modifier = Modifier
+                      .weight(1f)
+                      .testTag("custom_price_input_${prod.id}")
+                  )
+                  OutlinedTextField(
+                    value = boxText,
+                    onValueChange = { onSetCustomBoxPrice(prod.id, it) },
+                    label = { Text("Box (₹, Opt)") },
+                    placeholder = {
+                      Text(
+                        prod.defaultSellingPricePerBoxPaise?.let { SubledgerCalculationEngine.formatPaiseForInput(it) }
+                          ?: "Auto"
+                      )
+                    },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    singleLine = true,
+                    modifier = Modifier
+                      .weight(1f)
+                      .testTag("custom_box_price_input_${prod.id}")
+                  )
+                }
+
+                if (previewSchedule == null) {
+                  Text(
+                    text = "Enter valid non-negative prices (or leave blank for defaults)",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = FigmaRed
+                  )
+                } else if (previewSchedule.isFailure) {
+                  Text(
+                    text = "Derived Carton price overflows allowed range",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = FigmaRed
+                  )
+                } else {
+                  val sch = previewSchedule.getOrThrow()
+                  val boxSrc = when (sch.box.sourceKind) {
+                    PricingSourceKind.CUSTOMER_BOX_OVERRIDE -> "Custom Box"
+                    PricingSourceKind.CUSTOMER_PIECE_DERIVED_BOX -> "From Custom Piece"
+                    PricingSourceKind.PRODUCT_DEFAULT_BOX -> "Product Box"
+                    else -> "From Product Piece"
+                  }
+                  Text(
+                    text = "Effective: Piece ${SubledgerCalculationEngine.formatPaise(sch.piece.ratePaise)} · Box ${SubledgerCalculationEngine.formatPaise(sch.box.ratePaise)} ($boxSrc) · Carton ${SubledgerCalculationEngine.formatPaise(sch.carton.ratePaise)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = FigmaTeal,
+                    modifier = Modifier.testTag("customer_effective_preview_${prod.id}")
+                  )
+                }
+              }
+            }
           }
         }
       }
     }
+  }
+
+  if (formState.pendingZeroPriceConfirmations.isNotEmpty()) {
+    ZeroPriceConfirmationDialog(
+      zeroPriceLabels = formState.pendingZeroPriceConfirmations,
+      onConfirm = onConfirmZeroPriceSave,
+      onDismiss = onDismissZeroPriceDialog
+    )
   }
 }

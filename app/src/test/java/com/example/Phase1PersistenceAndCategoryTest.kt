@@ -262,6 +262,8 @@ class Phase1PersistenceAndCategoryTest {
     composeTestRule.waitForIdle()
     composeTestRule.onNodeWithTag("product_name_input").performScrollTo().performTextInput("Kesar Pista")
     composeTestRule.onNodeWithTag("product_sku_input").performScrollTo().performTextInput("KP-01")
+    composeTestRule.onNodeWithTag("product_cost_input").performScrollTo().performTextInput("15")
+    composeTestRule.onNodeWithTag("product_price_input").performScrollTo().performTextInput("25")
     composeTestRule.onNodeWithTag("save_product_btn").performClick()
     composeTestRule.waitForIdle()
     composeTestRule.onNodeWithTag("product_form_error").assertIsDisplayed()

@@ -35,6 +35,7 @@ class ExpenseViewModel(
     paymentMethod: PaymentMethod,
     referenceNumber: String,
     notes: String,
+    idempotencyKey: String? = null,
     onSuccess: () -> Unit,
     onError: (String) -> Unit
   ) {
@@ -48,7 +49,8 @@ class ExpenseViewModel(
           expenseDate = expenseDate,
           paymentMethod = paymentMethod,
           referenceNumber = referenceNumber,
-          notes = notes
+          notes = notes,
+          idempotencyKey = idempotencyKey
         )
         onSuccess()
       } catch (e: CancellationException) {
@@ -61,10 +63,14 @@ class ExpenseViewModel(
     }
   }
 
-  fun softDeleteExpense(expenseId: Long, onError: (String) -> Unit = {}) {
+  fun softDeleteExpense(
+    expenseId: Long,
+    idempotencyKey: String? = null,
+    onError: (String) -> Unit = {}
+  ) {
     viewModelScope.launch {
       try {
-        expenseRepo.softDelete(expenseId)
+        expenseRepo.softDelete(expenseId, idempotencyKey = idempotencyKey)
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {

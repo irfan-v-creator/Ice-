@@ -6,12 +6,15 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.repository.CustomerRepository
 import com.example.data.repository.ProductRepository
 import com.example.data.repository.SubledgerRepository
+import com.example.domain.engine.PricingResolutionEngine
 import com.example.domain.engine.SubledgerCalculationEngine
 import com.example.domain.model.Customer
 import com.example.domain.model.CustomerProductPrice
 import com.example.domain.model.PartyType
 import com.example.domain.model.PaymentAllocationType
 import com.example.domain.model.Product
+import com.example.domain.model.ProductUnit
+import com.example.domain.model.UnitType
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -42,7 +45,10 @@ data class CustomerFormState(
   val openingBalanceEditReason: String = "",
   val creditLimitRupees: String = "0",
   val paymentTermsDays: String = "7",
-  val customPrices: Map<Long, String> = emptyMap(), // productId -> priceInRupees
+  val customPrices: Map<Long, String> = emptyMap(), // productId -> custom piece price in Rupees
+  val customBoxPrices: Map<Long, String> = emptyMap(), // productId -> custom box price in Rupees
+  val initialZeroPriceKeys: Set<String> = emptySet(),
+  val pendingZeroPriceConfirmations: List<String> = emptyList(),
   val isLoadingDetails: Boolean = false,
   val errorMessage: String? = null,
   val isSaving: Boolean = false
@@ -67,6 +73,9 @@ class CustomerViewModel(
 
   val allProducts: StateFlow<List<Product>> = productRepository.allActiveProducts
     .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+  val allProductUnits: StateFlow<Map<Long, ProductUnit>> = productRepository.allProductUnits
+    .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
 
   val customersWithBalance: StateFlow<List<CustomerWithBalance>> = combine(
     customerRepository.allCustomersIncludingArchived,
@@ -166,16 +175,32 @@ class CustomerViewModel(
 
     viewModelScope.launch {
       try {
-        val loadedPrices = customerRepository.getCustomPricesSync(customer.id)
+        val loadedList = customerRepository.getCustomPricesSync(customer.id)
+        val loadedPiecePrices = loadedList
           .mapNotNull { cp ->
             cp.customSellingPricePaise?.let { piecePaise ->
               cp.productId to SubledgerCalculationEngine.formatPaiseForInput(piecePaise)
             }
           }
           .toMap()
+        val loadedBoxPrices = loadedList
+          .mapNotNull { cp ->
+            cp.customSellingPricePerBoxPaise?.let { boxPaise ->
+              cp.productId to SubledgerCalculationEngine.formatPaiseForInput(boxPaise)
+            }
+          }
+          .toMap()
+        val initialZeros = buildSet {
+          loadedList.forEach { cp ->
+            if (cp.customSellingPricePaise == 0L) add("CUST_PIECE_${cp.productId}")
+            if (cp.customSellingPricePerBoxPaise == 0L) add("CUST_BOX_${cp.productId}")
+          }
+        }
         if (_formState.value.id == customer.id) {
           _formState.value = _formState.value.copy(
-            customPrices = loadedPrices,
+            customPrices = loadedPiecePrices,
+            customBoxPrices = loadedBoxPrices,
+            initialZeroPriceKeys = initialZeros,
             isLoadingDetails = false
           )
         }
@@ -203,10 +228,24 @@ class CustomerViewModel(
     } else {
       current[productId] = priceRupees
     }
-    _formState.value = _formState.value.copy(customPrices = current)
+    _formState.value = _formState.value.copy(customPrices = current, errorMessage = null)
   }
 
-  fun saveCustomer(onSuccess: () -> Unit) {
+  fun setCustomBoxPrice(productId: Long, priceRupees: String) {
+    val current = _formState.value.customBoxPrices.toMutableMap()
+    if (priceRupees.isBlank()) {
+      current.remove(productId)
+    } else {
+      current[productId] = priceRupees
+    }
+    _formState.value = _formState.value.copy(customBoxPrices = current, errorMessage = null)
+  }
+
+  fun dismissZeroPriceConfirmation() {
+    _formState.value = _formState.value.copy(pendingZeroPriceConfirmations = emptyList())
+  }
+
+  fun saveCustomer(confirmZeroPrices: Boolean = false, onSuccess: () -> Unit) {
     val state = _formState.value
     if (state.isSaving || state.isLoadingDetails) return
 
@@ -246,29 +285,92 @@ class CustomerViewModel(
       return
     }
 
+    val productsById = allProducts.value.associateBy { it.id }
+    val unitsById = allProductUnits.value
+    val allEditedProductIds = (state.customPrices.keys + state.customBoxPrices.keys).distinct()
     val customPriceEntities = mutableListOf<CustomerProductPrice>()
-    for ((productId, priceStr) in state.customPrices) {
-      if (priceStr.isBlank()) continue
-      val paise = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(
-        priceStr,
-        allowNegative = false,
-        allowEmptyAsZero = false
-      )
-      if (paise == null || paise <= 0L) {
-        _formState.value = state.copy(errorMessage = "Invalid custom price '$priceStr'. Enter a positive amount or leave blank.")
-        return
+    val zeroLabels = mutableListOf<String>()
+
+    for (productId in allEditedProductIds) {
+      val pieceStr = state.customPrices[productId].orEmpty()
+      val boxStr = state.customBoxPrices[productId].orEmpty()
+      if (pieceStr.isBlank() && boxStr.isBlank()) continue
+
+      val product = productsById[productId]
+      val prodLabel = product?.name ?: "Product #$productId"
+
+      val piecePaise = if (pieceStr.isBlank()) {
+        null
+      } else {
+        SubledgerCalculationEngine.parseRupeesToPaiseOrNull(
+          pieceStr,
+          allowNegative = false,
+          allowEmptyAsZero = false
+        ) ?: run {
+          _formState.value = state.copy(
+            errorMessage = "Invalid custom piece price '$pieceStr' for $prodLabel. Enter 0 or a positive amount, or leave blank."
+          )
+          return
+        }
       }
-      customPriceEntities.add(
-        CustomerProductPrice(
-          customerId = state.id,
-          productId = productId,
-          customSellingPricePaise = paise
-        )
+
+      val boxPaise = if (boxStr.isBlank()) {
+        null
+      } else {
+        SubledgerCalculationEngine.parseRupeesToPaiseOrNull(
+          boxStr,
+          allowNegative = false,
+          allowEmptyAsZero = false
+        ) ?: run {
+          _formState.value = state.copy(
+            errorMessage = "Invalid custom box price '$boxStr' for $prodLabel. Enter 0 or a positive amount, or leave blank."
+          )
+          return
+        }
+      }
+
+      val entry = CustomerProductPrice(
+        customerId = state.id,
+        productId = productId,
+        customSellingPricePaise = piecePaise,
+        customSellingPricePerBoxPaise = boxPaise
       )
+      if (product != null) {
+        val unit = unitsById[productId] ?: ProductUnit(productId = productId, piecesPerBox = 10, boxesPerCarton = 10)
+        try {
+          PricingResolutionEngine.resolveCustomerSchedule(product, unit, entry)
+        } catch (e: IllegalArgumentException) {
+          _formState.value = state.copy(
+            errorMessage = "Invalid derived rate for $prodLabel: ${e.message}"
+          )
+          return
+        }
+      }
+
+      if (piecePaise == 0L && "CUST_PIECE_$productId" !in state.initialZeroPriceKeys) {
+        zeroLabels.add("$prodLabel — Custom Piece Price: ₹0.00")
+      }
+      if (boxPaise == 0L && "CUST_BOX_$productId" !in state.initialZeroPriceKeys) {
+        zeroLabels.add("$prodLabel — Custom Box Price: ₹0.00")
+      }
+
+      customPriceEntities.add(entry)
+    }
+
+    if (!confirmZeroPrices && zeroLabels.isNotEmpty()) {
+      _formState.value = state.copy(
+        pendingZeroPriceConfirmations = zeroLabels,
+        errorMessage = null
+      )
+      return
     }
 
     viewModelScope.launch {
-      _formState.value = _formState.value.copy(isSaving = true, errorMessage = null)
+      _formState.value = _formState.value.copy(
+        isSaving = true,
+        errorMessage = null,
+        pendingZeroPriceConfirmations = emptyList()
+      )
       try {
         val customer = Customer(
           id = state.id,

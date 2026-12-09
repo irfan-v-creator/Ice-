@@ -202,8 +202,19 @@ enum class FinancialOperationScope(val displayName: String) {
   CREATE_PURCHASE_RETURN("Create Purchase Return"),
   RECORD_CUSTOMER_PAYMENT("Record Customer Payment"),
   RECORD_SUPPLIER_PAYMENT("Record Supplier Payment"),
+  REVERSE_CUSTOMER_PAYMENT("Reverse Customer Payment"),
+  REVERSE_SUPPLIER_PAYMENT("Reverse Supplier Payment"),
+  REVERSE_SUBLEDGER_ENTRY("Reverse Subledger Entry"),
+  APPLY_CUSTOMER_ADVANCE("Apply Customer Advance"),
+  APPLY_SUPPLIER_ADVANCE("Apply Supplier Advance"),
   CREATE_CREDIT_DEBIT_NOTE("Create Credit/Debit Note"),
-  RECORD_EXPENSE("Record Expense")
+  APPLY_CREDIT_DEBIT_NOTE("Apply Credit/Debit Note"),
+  SETTLE_NOTE_AS_REFUND("Settle Note as Refund"),
+  CANCEL_CREDIT_DEBIT_NOTE("Cancel Credit/Debit Note"),
+  EXECUTE_REFUND_PAYOUT("Execute Refund Payout"),
+  RECORD_EXPENSE("Record Expense"),
+  SOFT_DELETE_EXPENSE("Soft-Delete Expense"),
+  ADJUST_STOCK("Adjust Stock")
 }
 
 enum class PricingSourceKind(val displayName: String) {

@@ -71,6 +71,12 @@ interface ProductDao {
   @Query("UPDATE products SET isActive = 0, deletedAt = :deletedAt WHERE id = :id")
   suspend fun softDelete(id: Long, deletedAt: Long = System.currentTimeMillis())
 
+  @Query("SELECT * FROM products WHERE LOWER(TRIM(sku)) = LOWER(TRIM(:sku)) LIMIT 1")
+  suspend fun getBySkuIgnoreCaseSync(sku: String): ProductEntity?
+
+  @Query("SELECT EXISTS(SELECT 1 FROM products WHERE LOWER(TRIM(sku)) = LOWER(TRIM(:sku)) AND id != :excludeId)")
+  suspend fun existsBySkuIgnoreCaseExcludingIdSync(sku: String, excludeId: Long): Boolean
+
   @Query("SELECT * FROM products ORDER BY id ASC")
   suspend fun getAllIncludingArchivedSync(): List<ProductEntity>
 }
@@ -82,6 +88,9 @@ interface ProductUnitDao {
 
   @Query("SELECT * FROM product_units WHERE productId = :productId LIMIT 1")
   suspend fun getForProductSync(productId: Long): ProductUnitEntity?
+
+  @Query("SELECT * FROM product_units ORDER BY id ASC")
+  fun getAll(): Flow<List<ProductUnitEntity>>
 
   @Insert(onConflict = OnConflictStrategy.REPLACE)
   suspend fun insertOrUpdate(unit: ProductUnitEntity): Long
@@ -101,8 +110,14 @@ interface ProductSupplierDao {
   @Query("SELECT * FROM product_suppliers WHERE supplierId = :supplierId")
   fun getProductsForSupplier(supplierId: Long): Flow<List<ProductSupplierEntity>>
 
+  @Query("SELECT * FROM product_suppliers WHERE supplierId = :supplierId")
+  suspend fun getProductsForSupplierSync(supplierId: Long): List<ProductSupplierEntity>
+
   @Query("SELECT * FROM product_suppliers WHERE productId = :productId AND supplierId = :supplierId LIMIT 1")
   suspend fun getSpecificSupplierCost(productId: Long, supplierId: Long): ProductSupplierEntity?
+
+  @Query("UPDATE product_suppliers SET isPreferredSupplier = 0 WHERE productId = :productId AND supplierId != :preferredSupplierId")
+  suspend fun clearPreferredForOtherSuppliers(productId: Long, preferredSupplierId: Long)
 
   @Insert(onConflict = OnConflictStrategy.REPLACE)
   suspend fun insertOrUpdate(relation: ProductSupplierEntity): Long
@@ -377,6 +392,9 @@ interface StockMovementDao {
   @Query("SELECT * FROM stock_movements ORDER BY id ASC")
   suspend fun getAllSync(): List<StockMovementEntity>
 
+  @Query("SELECT * FROM stock_movements WHERE batchId = :batchId AND referenceType = 'MANUAL_ADJUSTMENT' ORDER BY id ASC")
+  suspend fun getManualAdjustmentsForBatchSync(batchId: Long): List<StockMovementEntity>
+
   @Insert(onConflict = OnConflictStrategy.ABORT)
   suspend fun insert(movement: StockMovementEntity): Long
 }
@@ -508,6 +526,9 @@ interface SalesInvoiceItemDao {
 
   @Update
   suspend fun update(item: SalesInvoiceItemEntity)
+
+  @Query("SELECT COUNT(*) FROM sales_invoice_items WHERE batchId = :batchId")
+  suspend fun countForBatchSync(batchId: Long): Int
 
   @Query("DELETE FROM sales_invoice_items WHERE salesInvoiceId = :invoiceId")
   suspend fun deleteForInvoice(invoiceId: Long)
@@ -677,6 +698,9 @@ interface PurchaseReturnDao {
   @Query("SELECT COUNT(*) FROM purchase_returns WHERE returnNumber = :returnNumber")
   suspend fun existsByReturnNumber(returnNumber: String): Int
 
+  @Query("SELECT COUNT(*) FROM purchase_return_items WHERE batchId = :batchId")
+  suspend fun countItemsForBatchSync(batchId: Long): Int
+
   @Insert(onConflict = OnConflictStrategy.ABORT)
   suspend fun insertReturn(ret: PurchaseReturnEntity): Long
 
@@ -767,6 +791,9 @@ interface FinancialAuditLogDao {
 
   @Query("SELECT * FROM financial_audit_logs WHERE entityType = :entityType AND entityId = :entityId ORDER BY createdAt DESC, id DESC")
   suspend fun getForEntitySync(entityType: String, entityId: Long): List<FinancialAuditLogEntity>
+
+  @Query("SELECT * FROM financial_audit_logs WHERE entityType = :entityType AND entityId = :entityId ORDER BY createdAt ASC, id ASC")
+  suspend fun getForEntityChronologicalSync(entityType: String, entityId: Long): List<FinancialAuditLogEntity>
 
   @Query("SELECT * FROM financial_audit_logs WHERE relatedPartyType = :partyType AND relatedPartyId = :partyId ORDER BY createdAt DESC, id DESC")
   fun observeForParty(partyType: PartyType, partyId: Long): Flow<List<FinancialAuditLogEntity>>

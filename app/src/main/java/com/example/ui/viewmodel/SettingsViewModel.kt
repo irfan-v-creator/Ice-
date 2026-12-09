@@ -26,7 +26,7 @@ data class SettingsUiState(
   val address: String = "",
   val fssaiNumber: String = "",
   val morningReminderStatus: String = "Active (8:00 AM IST Daily Summary Channel Configured)",
-  val cloudBackupStatus: String = "Schema V5 Full 25-Table JSON Backup & Restore Ready",
+  val cloudBackupStatus: String = "Schema V${IceTrackDatabase.CURRENT_SCHEMA_VERSION} Full ${BackupRestoreService.EXPORTED_TABLE_COUNT}-Table JSON Backup & Restore Ready",
   val offlineStorageStatus: String = "Active on device with SQLite Write-Ahead Logging (WAL)",
   val isSaved: Boolean = false,
   val isBackupBusy: Boolean = false,

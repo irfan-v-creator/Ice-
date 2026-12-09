@@ -232,6 +232,7 @@ class PurchaseViewModel(
     invoiceId: Long,
     reason: String,
     paymentMode: InvoiceCancellationPaymentMode,
+    idempotencyKey: String? = null,
     onSuccess: () -> Unit,
     onError: (String) -> Unit
   ) {
@@ -243,7 +244,12 @@ class PurchaseViewModel(
     viewModelScope.launch {
       _isSubmitting.value = true
       try {
-        repo.cancelPurchaseInvoice(invoiceId = invoiceId, reason = reason, paymentMode = paymentMode)
+        repo.cancelPurchaseInvoice(
+          invoiceId = invoiceId,
+          reason = reason,
+          paymentMode = paymentMode,
+          idempotencyKey = idempotencyKey
+        )
         _selectedPurchaseDetail.value = repo.getPurchaseInvoiceDetail(invoiceId)
         onSuccess()
       } catch (e: CancellationException) {
@@ -263,6 +269,7 @@ class PurchaseViewModel(
     refundPaymentMethod: PaymentMethod,
     reason: String,
     notes: String = "",
+    idempotencyKey: String? = null,
     onSuccess: () -> Unit,
     onError: (String) -> Unit
   ) {
@@ -280,7 +287,8 @@ class PurchaseViewModel(
           settlementType = settlementType,
           refundPaymentMethod = refundPaymentMethod,
           reason = reason,
-          notes = notes
+          notes = notes,
+          idempotencyKey = idempotencyKey
         )
         _selectedPurchaseDetail.value = lifecycleRepo?.getPurchaseInvoiceDetail(purchaseInvoiceId)
         onSuccess()
@@ -308,6 +316,7 @@ class PurchaseViewModel(
     discountType: DiscountType = DiscountType.NONE,
     discountValueRaw: Long = 0L,
     additionalChargesPaise: Long = 0L,
+    idempotencyKey: String? = null,
     onCreditLimitExceeded: ((CreditLimitAssessment) -> Unit)? = null,
     onSuccess: () -> Unit,
     onError: (String) -> Unit
@@ -343,7 +352,8 @@ class PurchaseViewModel(
           allowCreditLimitOverride = allowCreditLimitOverride,
           discountType = discountType,
           discountValueRaw = discountValueRaw,
-          additionalChargesPaise = additionalChargesPaise
+          additionalChargesPaise = additionalChargesPaise,
+          idempotencyKey = idempotencyKey
         )
         onSuccess()
       } catch (e: CancellationException) {
@@ -372,6 +382,7 @@ class PurchaseViewModel(
     useManualAllocation: Boolean = false,
     manualInvoiceAllocations: Map<Long, Long> = emptyMap(),
     manualOpeningBalancePaise: Long = 0L,
+    idempotencyKey: String? = operationRef,
     onSuccess: () -> Unit,
     onError: (String) -> Unit
   ) {
@@ -388,7 +399,8 @@ class PurchaseViewModel(
           operationRef = operationRef,
           useManualAllocation = useManualAllocation,
           manualInvoiceAllocations = manualInvoiceAllocations,
-          manualOpeningBalancePaise = manualOpeningBalancePaise
+          manualOpeningBalancePaise = manualOpeningBalancePaise,
+          idempotencyKey = idempotencyKey
         )
         onSuccess()
       } catch (e: CancellationException) {
@@ -406,6 +418,8 @@ class PurchaseViewModel(
     useManualAllocation: Boolean = false,
     manualInvoiceAllocations: Map<Long, Long> = emptyMap(),
     manualOpeningBalancePaise: Long = 0L,
+    appliedAt: Long = System.currentTimeMillis(),
+    idempotencyKey: String? = null,
     onSuccess: (Long) -> Unit,
     onError: (String) -> Unit
   ) {
@@ -415,9 +429,11 @@ class PurchaseViewModel(
       try {
         val applied = purchaseRepo.applyAvailableSupplierAdvance(
           supplierId = supplierId,
+          appliedAt = appliedAt,
           useManualAllocation = useManualAllocation,
           manualInvoiceAllocations = manualInvoiceAllocations,
-          manualOpeningBalancePaise = manualOpeningBalancePaise
+          manualOpeningBalancePaise = manualOpeningBalancePaise,
+          idempotencyKey = idempotencyKey
         )
         onSuccess(applied)
       } catch (e: CancellationException) {

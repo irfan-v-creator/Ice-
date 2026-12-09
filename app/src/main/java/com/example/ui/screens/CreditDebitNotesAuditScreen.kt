@@ -55,7 +55,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import java.util.UUID
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -108,6 +110,7 @@ fun CreditDebitNotesAuditScreen(
   val state by viewModel.uiState.collectAsState()
   var selectedTab by remember { mutableIntStateOf(0) }
   var showCreateNoteDialog by remember { mutableStateOf(false) }
+  var createNoteIdemKey by rememberSaveable { mutableStateOf(UUID.randomUUID().toString()) }
   var noteForRefund by remember { mutableStateOf<CreditDebitNote?>(null) }
   var noteForCancel by remember { mutableStateOf<CreditDebitNote?>(null) }
   var refundForPayout by remember { mutableStateOf<RefundRecord?>(null) }
@@ -130,7 +133,10 @@ fun CreditDebitNotesAuditScreen(
     floatingActionButton = {
       if (selectedTab == 0) {
         FloatingActionButton(
-          onClick = { showCreateNoteDialog = true },
+          onClick = {
+            createNoteIdemKey = UUID.randomUUID().toString()
+            showCreateNoteDialog = true
+          },
           containerColor = FigmaTeal,
           contentColor = FigmaWhite,
           modifier = Modifier.testTag("issue_note_fab")
@@ -173,7 +179,9 @@ fun CreditDebitNotesAuditScreen(
           notes = state.notes,
           customerNames = customerNames,
           supplierNames = supplierNames,
-          onApplyToInvoices = { viewModel.applyNoteToInvoices(it.id) },
+          onApplyToInvoices = { note, idemKey ->
+            viewModel.applyNoteToInvoices(note.id, idempotencyKey = idemKey)
+          },
           onConvertToRefund = { noteForRefund = it },
           onCancelNote = { noteForCancel = it }
         )
@@ -208,7 +216,11 @@ fun CreditDebitNotesAuditScreen(
           reason = reason,
           notes = notes,
           applyToDues = applyToDues,
-          onSuccess = { showCreateNoteDialog = false },
+          idempotencyKey = createNoteIdemKey,
+          onSuccess = {
+            createNoteIdemKey = UUID.randomUUID().toString()
+            showCreateNoteDialog = false
+          },
           onError = onErr
         )
       }
@@ -216,6 +228,7 @@ fun CreditDebitNotesAuditScreen(
   }
 
   noteForRefund?.let { note ->
+    val settleIdemKey = rememberSaveable(note.id, note.remainingAmountPaise) { UUID.randomUUID().toString() }
     ReasonMethodActionDialog(
       title = "Convert Note #${note.noteNumber} to Refund",
       subtitle = "Remaining ${SubledgerCalculationEngine.formatPaise(note.remainingAmountPaise)} will create a recorded refund settlement.",
@@ -224,12 +237,20 @@ fun CreditDebitNotesAuditScreen(
       showMethod = true,
       onDismiss = { noteForRefund = null },
       onConfirm = { method, _, reason, onErr ->
-        viewModel.settleNoteAsRefund(note.id, method, reason, onSuccess = { noteForRefund = null }, onError = onErr)
+        viewModel.settleNoteAsRefund(
+          noteId = note.id,
+          paymentMethod = method,
+          reason = reason,
+          idempotencyKey = settleIdemKey,
+          onSuccess = { noteForRefund = null },
+          onError = onErr
+        )
       }
     )
   }
 
   noteForCancel?.let { note ->
+    val cancelIdemKey = rememberSaveable(note.id) { UUID.randomUUID().toString() }
     ReasonMethodActionDialog(
       title = "Cancel Unused Note #${note.noteNumber}",
       subtitle = "Amount: ${SubledgerCalculationEngine.formatPaise(note.amountPaise)}. Only unapplied notes can be cancelled.",
@@ -238,12 +259,19 @@ fun CreditDebitNotesAuditScreen(
       showMethod = false,
       onDismiss = { noteForCancel = null },
       onConfirm = { _, _, reason, onErr ->
-        viewModel.cancelUnusedNote(note.id, reason, onSuccess = { noteForCancel = null }, onError = onErr)
+        viewModel.cancelUnusedNote(
+          noteId = note.id,
+          reason = reason,
+          idempotencyKey = cancelIdemKey,
+          onSuccess = { noteForCancel = null },
+          onError = onErr
+        )
       }
     )
   }
 
   refundForPayout?.let { refund ->
+    val payoutIdemKey = rememberSaveable(refund.id) { UUID.randomUUID().toString() }
     ReasonMethodActionDialog(
       title = "Execute Refund Payout (#${refund.id})",
       subtitle = "Recorded Liability: ${SubledgerCalculationEngine.formatPaise(refund.amountPaise)}. Marks payout executed and reconciles subledger.",
@@ -254,7 +282,15 @@ fun CreditDebitNotesAuditScreen(
       defaultMethod = refund.paymentMethod,
       onDismiss = { refundForPayout = null },
       onConfirm = { method, refNo, reason, onErr ->
-        viewModel.executeRefundPayout(refund.id, method, refNo, reason, onSuccess = { refundForPayout = null }, onError = onErr)
+        viewModel.executeRefundPayout(
+          refundRecordId = refund.id,
+          paymentMethod = method,
+          referenceNumber = refNo,
+          reason = reason,
+          idempotencyKey = payoutIdemKey,
+          onSuccess = { refundForPayout = null },
+          onError = onErr
+        )
       }
     )
   }
@@ -265,7 +301,7 @@ private fun NotesTabList(
   notes: List<CreditDebitNote>,
   customerNames: Map<Long, String>,
   supplierNames: Map<Long, String>,
-  onApplyToInvoices: (CreditDebitNote) -> Unit,
+  onApplyToInvoices: (CreditDebitNote, String) -> Unit,
   onConvertToRefund: (CreditDebitNote) -> Unit,
   onCancelNote: (CreditDebitNote) -> Unit
 ) {
@@ -285,6 +321,7 @@ private fun NotesTabList(
     verticalArrangement = Arrangement.spacedBy(10.dp)
   ) {
     items(notes, key = { it.id }) { note ->
+      val applyIdemKey = rememberSaveable(note.id, note.remainingAmountPaise) { UUID.randomUUID().toString() }
       val partyName = if (note.partyType == PartyType.CUSTOMER) {
         customerNames[note.partyId] ?: "Shop #${note.partyId}"
       } else {
@@ -340,7 +377,7 @@ private fun NotesTabList(
           if (hasRemaining) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
               OutlinedButton(
-                onClick = { onApplyToInvoices(note) },
+                onClick = { onApplyToInvoices(note, applyIdemKey) },
                 modifier = Modifier
                   .weight(1f)
                   .defaultMinSize(minHeight = 48.dp)

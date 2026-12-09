@@ -306,9 +306,25 @@ class CreditDebitNoteRepository(
   suspend fun applyOpenNoteToInvoices(
     noteId: Long,
     targetInvoiceId: Long? = null,
-    reason: String = "Applied note to unpaid dues"
+    reason: String = "Applied note to unpaid dues",
+    idempotencyKey: String? = null
   ): Long = guardSessionMutation(mutationGate) {
     db.withTransaction {
+    val normalizedIdemKey = idempotencyKey?.trim()?.takeIf { it.isNotEmpty() }
+    val payloadHash = FinancialIdempotencyService.hashCanonicalPayload(
+      "APPLY_NOTE|$noteId|${targetInvoiceId ?: ""}|${reason.trim()}"
+    )
+    if (normalizedIdemKey != null) {
+      when (val check = FinancialIdempotencyService.checkExisting(
+        dao = operationDao,
+        scope = FinancialOperationScope.APPLY_CREDIT_DEBIT_NOTE,
+        idempotencyKey = normalizedIdemKey,
+        payloadHash = payloadHash
+      )) {
+        is IdempotencyCheckResult.ReplayExisting -> return@withTransaction check.resultEntityId
+        IdempotencyCheckResult.ProceedNew -> Unit
+      }
+    }
     val note = noteDao.getByIdSync(noteId) ?: throw IllegalArgumentException("Note #$noteId not found")
     require(note.status == NoteStatus.OPEN || note.status == NoteStatus.APPLIED) {
       "Note ${note.noteNumber} is ${note.status.displayName} and cannot be applied"
@@ -356,6 +372,14 @@ class CreditDebitNoteRepository(
         createdAt = now
       )
     )
+    FinancialIdempotencyService.recordCommitted(
+      dao = operationDao,
+      scope = FinancialOperationScope.APPLY_CREDIT_DEBIT_NOTE,
+      idempotencyKey = normalizedIdemKey,
+      payloadHash = payloadHash,
+      resultEntityType = "CREDIT_DEBIT_NOTE_APPLIED",
+      resultEntityId = appliedNow
+    )
     appliedNow
     }
   }
@@ -366,10 +390,26 @@ class CreditDebitNoteRepository(
   suspend fun settleOpenNoteAsRefundRecord(
     noteId: Long,
     paymentMethod: PaymentMethod,
-    reason: String
+    reason: String,
+    idempotencyKey: String? = null
   ): Long = guardSessionMutation(mutationGate) {
     db.withTransaction {
     val cleanReason = reason.trim()
+    val normalizedIdemKey = idempotencyKey?.trim()?.takeIf { it.isNotEmpty() }
+    val payloadHash = FinancialIdempotencyService.hashCanonicalPayload(
+      "SETTLE_NOTE_REFUND|$noteId|${paymentMethod.name}|$cleanReason"
+    )
+    if (normalizedIdemKey != null) {
+      when (val check = FinancialIdempotencyService.checkExisting(
+        dao = operationDao,
+        scope = FinancialOperationScope.SETTLE_NOTE_AS_REFUND,
+        idempotencyKey = normalizedIdemKey,
+        payloadHash = payloadHash
+      )) {
+        is IdempotencyCheckResult.ReplayExisting -> return@withTransaction check.resultEntityId
+        IdempotencyCheckResult.ProceedNew -> Unit
+      }
+    }
     require(cleanReason.isNotBlank()) { "Settlement reason is mandatory" }
     val note = noteDao.getByIdSync(noteId) ?: throw IllegalArgumentException("Note #$noteId not found")
     require(note.status == NoteStatus.OPEN || note.status == NoteStatus.APPLIED) {
@@ -418,13 +458,41 @@ class CreditDebitNoteRepository(
       )
     )
 
+    FinancialIdempotencyService.recordCommitted(
+      dao = operationDao,
+      scope = FinancialOperationScope.SETTLE_NOTE_AS_REFUND,
+      idempotencyKey = normalizedIdemKey,
+      payloadHash = payloadHash,
+      resultEntityType = "REFUND_RECORD",
+      resultEntityId = refundId
+    )
+
     refundId
     }
   }
 
-  suspend fun cancelUnusedNote(noteId: Long, reason: String) = guardSessionMutation(mutationGate) {
+  suspend fun cancelUnusedNote(
+    noteId: Long,
+    reason: String,
+    idempotencyKey: String? = null
+  ) = guardSessionMutation(mutationGate) {
     db.withTransaction {
     val cleanReason = reason.trim()
+    val normalizedIdemKey = idempotencyKey?.trim()?.takeIf { it.isNotEmpty() }
+    val payloadHash = FinancialIdempotencyService.hashCanonicalPayload(
+      "CANCEL_NOTE|$noteId|$cleanReason"
+    )
+    if (normalizedIdemKey != null) {
+      when (FinancialIdempotencyService.checkExisting(
+        dao = operationDao,
+        scope = FinancialOperationScope.CANCEL_CREDIT_DEBIT_NOTE,
+        idempotencyKey = normalizedIdemKey,
+        payloadHash = payloadHash
+      )) {
+        is IdempotencyCheckResult.ReplayExisting -> return@withTransaction
+        IdempotencyCheckResult.ProceedNew -> Unit
+      }
+    }
     require(cleanReason.isNotBlank()) { "Cancellation reason is mandatory" }
     val note = noteDao.getByIdSync(noteId) ?: throw IllegalArgumentException("Note #$noteId not found")
     require(note.status == NoteStatus.OPEN && note.appliedAmountPaise == 0L) {
@@ -450,6 +518,14 @@ class CreditDebitNoteRepository(
         operationReference = note.noteNumber,
         createdAt = now
       )
+    )
+    FinancialIdempotencyService.recordCommitted(
+      dao = operationDao,
+      scope = FinancialOperationScope.CANCEL_CREDIT_DEBIT_NOTE,
+      idempotencyKey = normalizedIdemKey,
+      payloadHash = payloadHash,
+      resultEntityType = "CREDIT_DEBIT_NOTE",
+      resultEntityId = noteId
     )
     }
   }
@@ -528,6 +604,7 @@ class RefundRepository(
   private val refundDao = db.refundRecordDao()
   private val subledgerDao = db.subledgerDao()
   private val auditDao = db.financialAuditLogDao()
+  private val operationDao = db.financialOperationDao()
 
   val allRefunds: Flow<List<RefundRecord>> = refundDao.observeAll().map { list ->
     list.map { it.toDomain() }
@@ -546,10 +623,30 @@ class RefundRepository(
     refundRecordId: Long,
     paymentMethod: PaymentMethod,
     referenceNumber: String,
-    reason: String
-  ) = guardSessionMutation(mutationGate) {
+    reason: String,
+    idempotencyKey: String? = null
+  ): Long = guardSessionMutation(mutationGate) {
     db.withTransaction {
     val cleanReason = reason.trim().ifBlank { "Refund payout executed" }
+    val normalizedIdemKey = idempotencyKey?.trim()?.takeIf { it.isNotEmpty() }
+    val payloadHash = FinancialIdempotencyService.hashCanonicalPayload(
+      "REFUND_PAYOUT|$refundRecordId|${paymentMethod.name}|${referenceNumber.trim()}|$cleanReason"
+    )
+    if (normalizedIdemKey != null) {
+      when (val check = FinancialIdempotencyService.checkExisting(
+        dao = operationDao,
+        scope = FinancialOperationScope.EXECUTE_REFUND_PAYOUT,
+        idempotencyKey = normalizedIdemKey,
+        payloadHash = payloadHash
+      )) {
+        is IdempotencyCheckResult.ReplayExisting -> return@withTransaction check.resultEntityId
+        IdempotencyCheckResult.ProceedNew -> Unit
+      }
+      val legacyExisting = refundDao.getByIdempotencyKey(normalizedIdemKey)
+      if (legacyExisting != null && legacyExisting.subledgerEntryId != null) {
+        return@withTransaction legacyExisting.subledgerEntryId
+      }
+    }
     val record = refundDao.getByIdSync(refundRecordId)
       ?: throw IllegalArgumentException("Refund record #$refundRecordId not found")
     require(record.executionStatus == RefundExecutionStatus.RECORDED_PENDING_PAYOUT) {
@@ -586,7 +683,8 @@ class RefundRepository(
         executionStatus = RefundExecutionStatus.PAYOUT_EXECUTED,
         referenceNumber = referenceNumber.trim(),
         subledgerEntryId = settlementEntryId,
-        executedAt = now
+        executedAt = now,
+        idempotencyKey = normalizedIdemKey ?: record.idempotencyKey
       )
     )
 
@@ -608,6 +706,16 @@ class RefundRepository(
         createdAt = now
       )
     )
+
+    FinancialIdempotencyService.recordCommitted(
+      dao = operationDao,
+      scope = FinancialOperationScope.EXECUTE_REFUND_PAYOUT,
+      idempotencyKey = normalizedIdemKey,
+      payloadHash = payloadHash,
+      resultEntityType = "REFUND_PAYOUT_SUBLEDGER",
+      resultEntityId = settlementEntryId
+    )
+    settlementEntryId
     }
   }
 }

@@ -78,6 +78,10 @@ class CreditLimitExceededException(
   override val message: String
 ) : IllegalStateException(message)
 
+class UnresolvedStockAdjustmentPolicyException(
+  override val message: String
+) : IllegalStateException(message)
+
 class ProductRepository(
   private val db: IceTrackDatabase,
   private val mutationGate: SessionMutationGate? = null
@@ -103,6 +107,10 @@ class ProductRepository(
     }
   }
 
+  val allProductUnits: Flow<Map<Long, ProductUnit>> = unitDao.getAll().map { list ->
+    list.associate { it.productId to it.toDomain() }
+  }
+
   fun getUnitForProduct(productId: Long): Flow<ProductUnit?> {
     return unitDao.getForProduct(productId).map { it?.toDomain() }
   }
@@ -121,6 +129,33 @@ class ProductRepository(
     return productSupplierDao.getSuppliersForProductSync(productId).map { it.toDomain() }
   }
 
+  private suspend fun resolveUniqueSkuInTransaction(
+    requestedSku: String,
+    existingProduct: ProductEntity?,
+    excludeProductId: Long
+  ): String {
+    val cleanRequested = requestedSku.trim()
+    if (cleanRequested.isNotEmpty()) {
+      if (productDao.existsBySkuIgnoreCaseExcludingIdSync(cleanRequested, excludeProductId)) {
+        throw IllegalArgumentException(
+          "Item Code / SKU '$cleanRequested' is already used by another product."
+        )
+      }
+      return cleanRequested
+    }
+    if (existingProduct != null && existingProduct.sku.isNotBlank()) {
+      return existingProduct.sku
+    }
+    var seq = productDao.getAllIncludingArchivedSync().size + 1
+    while (true) {
+      val candidate = "ICE-${seq.toString().padStart(4, '0')}"
+      if (productDao.getBySkuIgnoreCaseSync(candidate) == null) {
+        return candidate
+      }
+      seq++
+    }
+  }
+
   suspend fun saveProductWithUnit(
     product: Product,
     piecesPerBox: Int,
@@ -129,66 +164,91 @@ class ProductRepository(
     replaceSupplierCosts: Boolean = false
   ): Long = guardSessionMutation(mutationGate) {
     db.withTransaction {
-    UnitConversionEngine.validateRatios(piecesPerBox, boxesPerCarton)
+      require(product.name.isNotBlank()) { "Product name cannot be empty" }
+      require(product.category.isNotBlank()) { "Product category cannot be empty" }
+      require(product.defaultPurchasePricePaise >= 0L) { "Default purchase piece price cannot be negative" }
+      require(product.defaultSellingPricePaise >= 0L) { "Default selling piece price cannot be negative" }
+      product.defaultPurchasePricePerBoxPaise?.let {
+        require(it >= 0L) { "Default purchase box price cannot be negative" }
+      }
+      product.defaultSellingPricePerBoxPaise?.let {
+        require(it >= 0L) { "Default selling box price cannot be negative" }
+      }
+      require(product.minStockLevelPieces >= 0) { "Minimum stock alert cannot be negative" }
+      UnitConversionEngine.validateRatios(piecesPerBox, boxesPerCarton)
+      UnitConversionEngine.derivePiecesPerCarton(piecesPerBox, boxesPerCarton)
 
-    val existingProduct = if (product.id != 0L) productDao.getProductSync(product.id) else null
-    val entity = product.toEntity().let {
-      if (existingProduct != null) {
-        it.copy(
-          isActive = existingProduct.isActive,
-          createdAt = existingProduct.createdAt,
-          deletedAt = existingProduct.deletedAt
-        )
-      } else it
-    }
-
-    val productId = if (product.id == 0L) {
-      productDao.insert(entity)
-    } else {
-      productDao.update(entity)
-      product.id
-    }
-
-    val existingUnit = unitDao.getForProductSync(productId)
-    unitDao.insertOrUpdate(
-      ProductUnitEntity(
-        id = existingUnit?.id ?: 0L,
-        productId = productId,
-        piecesPerBox = piecesPerBox,
-        boxesPerCarton = boxesPerCarton
+      val existingProduct = if (product.id != 0L) productDao.getProductSync(product.id) else null
+      val resolvedSku = resolveUniqueSkuInTransaction(
+        requestedSku = product.sku,
+        existingProduct = existingProduct,
+        excludeProductId = product.id
       )
-    )
-
-    if (replaceSupplierCosts) {
-      val keptSupplierIds = supplierCosts.map { it.supplierId }.toSet()
-      val existingRows = productSupplierDao.getSuppliersForProductSync(productId)
-      existingRows
-        .filter { it.supplierId !in keptSupplierIds }
-        .forEach { productSupplierDao.delete(it) }
-    }
-
-    for (sc in supplierCosts) {
-      if (sc.purchaseCostPaise != null) {
-        require(sc.purchaseCostPaise >= 0L) { "Supplier piece cost cannot be negative" }
+      val normalizedProduct = product.copy(
+        name = product.name.trim(),
+        sku = resolvedSku,
+        category = product.category.trim()
+      )
+      val entity = normalizedProduct.toEntity().let {
+        if (existingProduct != null) {
+          it.copy(
+            isActive = existingProduct.isActive,
+            createdAt = existingProduct.createdAt,
+            deletedAt = existingProduct.deletedAt
+          )
+        } else it
       }
-      if (sc.purchaseCostPerBoxPaise != null) {
-        require(sc.purchaseCostPerBoxPaise >= 0L) { "Supplier box cost cannot be negative" }
+
+      val productId = if (product.id == 0L) {
+        productDao.insert(entity)
+      } else {
+        productDao.update(entity)
+        product.id
       }
-      val existingSc = productSupplierDao.getSpecificSupplierCost(productId, sc.supplierId)
-      productSupplierDao.insertOrUpdate(
-        ProductSupplierEntity(
-          id = existingSc?.id ?: sc.id,
+
+      val existingUnit = unitDao.getForProductSync(productId)
+      unitDao.insertOrUpdate(
+        ProductUnitEntity(
+          id = existingUnit?.id ?: 0L,
           productId = productId,
-          supplierId = sc.supplierId,
-          supplierProductCode = sc.supplierProductCode,
-          purchaseCostPaise = sc.purchaseCostPaise,
-          isPreferredSupplier = sc.isPreferredSupplier,
-          purchaseCostPerBoxPaise = sc.purchaseCostPerBoxPaise
+          piecesPerBox = piecesPerBox,
+          boxesPerCarton = boxesPerCarton
         )
       )
-    }
 
-    productId
+      if (replaceSupplierCosts) {
+        val keptSupplierIds = supplierCosts.map { it.supplierId }.toSet()
+        val existingRows = productSupplierDao.getSuppliersForProductSync(productId)
+        existingRows
+          .filter { it.supplierId !in keptSupplierIds }
+          .forEach { productSupplierDao.delete(it) }
+      }
+
+      for (sc in supplierCosts) {
+        if (sc.purchaseCostPaise != null) {
+          require(sc.purchaseCostPaise >= 0L) { "Supplier piece cost cannot be negative" }
+        }
+        if (sc.purchaseCostPerBoxPaise != null) {
+          require(sc.purchaseCostPerBoxPaise >= 0L) { "Supplier box cost cannot be negative" }
+        }
+        val existingSc = productSupplierDao.getSpecificSupplierCost(productId, sc.supplierId)
+        productSupplierDao.insertOrUpdate(
+          ProductSupplierEntity(
+            id = existingSc?.id ?: sc.id,
+            productId = productId,
+            supplierId = sc.supplierId,
+            supplierProductCode = sc.supplierProductCode.trim(),
+            purchaseCostPaise = sc.purchaseCostPaise,
+            isPreferredSupplier = sc.isPreferredSupplier,
+            purchaseCostPerBoxPaise = sc.purchaseCostPerBoxPaise
+          )
+        )
+        if (sc.isPreferredSupplier) {
+          productSupplierDao.clearPreferredForOtherSuppliers(productId, sc.supplierId)
+        }
+      }
+
+      productId
     }
   }
 
@@ -230,7 +290,12 @@ class SupplierRepository(
   private val subledgerDao = db.subledgerDao()
   private val allocationDao = db.paymentAllocationDao()
   private val purchaseDao = db.purchaseInvoiceDao()
+  private val productSupplierDao = db.productSupplierDao()
   private val auditDao = db.financialAuditLogDao()
+
+  suspend fun getProductCostsForSupplierSync(supplierId: Long): List<ProductSupplier> {
+    return productSupplierDao.getProductsForSupplierSync(supplierId).map { it.toDomain() }
+  }
 
   val allActiveSuppliers: Flow<List<Supplier>> = supplierDao.getAllActive().map { list ->
     list.map { it.toDomain() }
@@ -281,7 +346,9 @@ class SupplierRepository(
 
   suspend fun saveSupplier(
     supplier: Supplier,
-    openingEditReason: String = "Opening balance updated"
+    openingEditReason: String = "Opening balance updated",
+    productCosts: List<ProductSupplier> = emptyList(),
+    replaceProductCosts: Boolean = false
   ): Long = guardSessionMutation(mutationGate) {
     db.withTransaction {
     val isNew = supplier.id == 0L
@@ -544,7 +611,39 @@ class SupplierRepository(
       }
     }
 
-    supplierId
+      if (replaceProductCosts) {
+        val keptProductIds = productCosts.map { it.productId }.toSet()
+        val existingRows = productSupplierDao.getProductsForSupplierSync(supplierId)
+        existingRows
+          .filter { it.productId !in keptProductIds }
+          .forEach { productSupplierDao.delete(it) }
+      }
+
+      for (sc in productCosts) {
+        if (sc.purchaseCostPaise != null) {
+          require(sc.purchaseCostPaise >= 0L) { "Supplier piece cost cannot be negative" }
+        }
+        if (sc.purchaseCostPerBoxPaise != null) {
+          require(sc.purchaseCostPerBoxPaise >= 0L) { "Supplier box cost cannot be negative" }
+        }
+        val existingSc = productSupplierDao.getSpecificSupplierCost(sc.productId, supplierId)
+        productSupplierDao.insertOrUpdate(
+          ProductSupplierEntity(
+            id = existingSc?.id ?: sc.id,
+            productId = sc.productId,
+            supplierId = supplierId,
+            supplierProductCode = sc.supplierProductCode.trim(),
+            purchaseCostPaise = sc.purchaseCostPaise,
+            isPreferredSupplier = sc.isPreferredSupplier,
+            purchaseCostPerBoxPaise = sc.purchaseCostPerBoxPaise
+          )
+        )
+        if (sc.isPreferredSupplier) {
+          productSupplierDao.clearPreferredForOtherSuppliers(sc.productId, supplierId)
+        }
+      }
+
+      supplierId
     }
   }
 
@@ -920,6 +1019,12 @@ class CustomerRepository(
       if (cp.customSellingPricePerBoxPaise != null) {
         require(cp.customSellingPricePerBoxPaise >= 0L) { "Custom box price cannot be negative" }
       }
+      if (cp.customSellingPricePaise == null && cp.customSellingPricePerBoxPaise == null) {
+        if (!replaceCustomPrices) {
+          priceDao.delete(customerId, cp.productId)
+        }
+        continue
+      }
       val existingPrice = if (!replaceCustomPrices) priceDao.getPrice(customerId, cp.productId) else null
       priceDao.insertOrUpdate(
         CustomerProductPriceEntity(
@@ -975,6 +1080,7 @@ class SubledgerRepository(
   private val purchaseDao = db.purchaseInvoiceDao()
   private val salesDao = db.salesInvoiceDao()
   private val auditDao = db.financialAuditLogDao()
+  private val operationDao = db.financialOperationDao()
 
   val allEntries: Flow<List<SubledgerEntry>> = subledgerDao.getAllEntries().map { list ->
     list.map { it.toDomain() }
@@ -1016,17 +1122,39 @@ class SubledgerRepository(
     subledgerDao.insert(entry.toEntity())
   }
 
-  suspend fun reverseEntry(entryId: Long) = guardSessionMutation(mutationGate) {
+  suspend fun reverseEntry(
+    entryId: Long,
+    idempotencyKey: String? = null
+  ) = guardSessionMutation(mutationGate) {
     val entry = subledgerDao.getByIdSync(entryId)
       ?: throw IllegalArgumentException("Subledger entry #$entryId not found")
     if (entry.entryType == SubledgerEntryType.PAYMENT) {
       reversePaymentTransaction(
         entryId = entryId,
         reason = "Manual payment reversal",
-        advanceStrategy = AdvanceReversalStrategy.CASCADE_UNAPPLY
+        advanceStrategy = AdvanceReversalStrategy.CASCADE_UNAPPLY,
+        idempotencyKey = idempotencyKey
       )
     } else {
       db.withTransaction {
+        val normalizedKey = idempotencyKey?.trim()?.takeIf { it.isNotEmpty() }
+        val payloadHash = FinancialIdempotencyService.hashCanonicalPayload(
+          "REV_ENTRY|$entryId|${entry.partyType.name}|${entry.partyId}|${entry.entryType.name}"
+        )
+        when (FinancialIdempotencyService.checkExisting(
+          dao = operationDao,
+          scope = FinancialOperationScope.REVERSE_SUBLEDGER_ENTRY,
+          idempotencyKey = normalizedKey,
+          payloadHash = payloadHash
+        )) {
+          is IdempotencyCheckResult.ReplayExisting -> return@withTransaction
+          IdempotencyCheckResult.ProceedNew -> Unit
+        }
+        val latest = subledgerDao.getByIdSync(entryId)
+          ?: throw IllegalArgumentException("Subledger entry #$entryId not found")
+        if (latest.isReversed) {
+          throw IllegalStateException("Subledger entry #$entryId is already reversed")
+        }
         val now = System.currentTimeMillis()
         subledgerDao.markReversed(entryId, now, "Manual entry reversal")
         auditDao.insert(
@@ -1034,13 +1162,22 @@ class SubledgerRepository(
             operationType = AuditOperationType.FINANCIAL_ADJUSTMENT,
             entityType = "SUBLEDGER_ENTRY",
             entityId = entryId,
-            relatedPartyType = entry.partyType,
-            relatedPartyId = entry.partyId,
+            relatedPartyType = latest.partyType,
+            relatedPartyId = latest.partyId,
             reason = "Manual entry reversal",
-            beforeJson = JSONObject().put("isReversed", false).put("entryType", entry.entryType.name).toString(),
+            beforeJson = JSONObject().put("isReversed", false).put("entryType", latest.entryType.name).toString(),
             afterJson = JSONObject().put("isReversed", true).toString(),
-            operationReference = "${entry.referenceType}#${entry.referenceId}"
+            operationReference = "${latest.referenceType}#${latest.referenceId}",
+            createdAt = now
           )
+        )
+        FinancialIdempotencyService.recordCommitted(
+          dao = operationDao,
+          scope = FinancialOperationScope.REVERSE_SUBLEDGER_ENTRY,
+          idempotencyKey = normalizedKey,
+          payloadHash = payloadHash,
+          resultEntityType = "SUBLEDGER_ENTRY_REVERSAL",
+          resultEntityId = entryId
         )
       }
     }
@@ -1049,14 +1186,34 @@ class SubledgerRepository(
   suspend fun reversePaymentTransaction(
     entryId: Long,
     reason: String,
-    advanceStrategy: AdvanceReversalStrategy = AdvanceReversalStrategy.BLOCK_IF_CONSUMED
-  ) = guardSessionMutation(mutationGate) {
+    advanceStrategy: AdvanceReversalStrategy = AdvanceReversalStrategy.BLOCK_IF_CONSUMED,
+    idempotencyKey: String? = null
+  ): Long = guardSessionMutation(mutationGate) {
     db.withTransaction {
     val cleanReason = reason.trim()
     require(cleanReason.isNotBlank()) { "Payment reversal reason is mandatory" }
 
     val entry = subledgerDao.getByIdSync(entryId)
       ?: throw IllegalArgumentException("Subledger payment entry #$entryId not found")
+    val scope = if (entry.partyType == PartyType.CUSTOMER) {
+      FinancialOperationScope.REVERSE_CUSTOMER_PAYMENT
+    } else {
+      FinancialOperationScope.REVERSE_SUPPLIER_PAYMENT
+    }
+    val normalizedKey = idempotencyKey?.trim()?.takeIf { it.isNotEmpty() }
+    val payloadHash = FinancialIdempotencyService.hashCanonicalPayload(
+      "REVPAY|$entryId|${entry.partyType.name}|$cleanReason|${advanceStrategy.name}"
+    )
+    when (val check = FinancialIdempotencyService.checkExisting(
+      dao = operationDao,
+      scope = scope,
+      idempotencyKey = normalizedKey,
+      payloadHash = payloadHash
+    )) {
+      is IdempotencyCheckResult.ReplayExisting -> return@withTransaction check.resultEntityId
+      IdempotencyCheckResult.ProceedNew -> Unit
+    }
+
     if (entry.isReversed) {
       throw IllegalStateException("Payment entry #$entryId is already reversed")
     }
@@ -1148,6 +1305,16 @@ class SubledgerRepository(
         createdAt = now
       )
     )
+
+    FinancialIdempotencyService.recordCommitted(
+      dao = operationDao,
+      scope = scope,
+      idempotencyKey = normalizedKey,
+      payloadHash = payloadHash,
+      resultEntityType = "SUBLEDGER_PAYMENT_REVERSAL",
+      resultEntityId = entryId
+    )
+    entryId
     }
   }
 }
@@ -1177,6 +1344,10 @@ class InventoryRepository(
 ) {
   private val batchDao = db.productBatchDao()
   private val movementDao = db.stockMovementDao()
+  private val auditDao = db.financialAuditLogDao()
+  private val operationDao = db.financialOperationDao()
+  private val salesItemDao = db.salesInvoiceItemDao()
+  private val purchaseReturnDao = db.purchaseReturnDao()
 
   fun getBatchesForProduct(productId: Long): Flow<List<ProductBatch>> {
     return batchDao.getActiveBatchesForProduct(productId).map { list ->
@@ -1206,35 +1377,103 @@ class InventoryRepository(
     list.map { it.toDomain() }
   }
 
+  private suspend fun computeVerifiableManualRemovalPool(batch: ProductBatchEntity): Pair<Int, Long> {
+    val logs = auditDao.getForEntityChronologicalSync("PRODUCT_BATCH", batch.id)
+    var restorablePieces = 0
+    var restorableCostPaise = 0L
+    var foundAdjustmentLogs = false
+
+    for (log in logs) {
+      val after = runCatching { JSONObject(log.afterJson) }.getOrNull() ?: continue
+      if (after.optString("action") != "MANUAL_STOCK_ADJUSTMENT") continue
+      foundAdjustmentLogs = true
+      val qtyDelta = after.optInt("quantityDeltaPieces", 0)
+      val costDelta = after.optLong("costDeltaPaise", 0L)
+      if (qtyDelta < 0) {
+        restorablePieces += -qtyDelta
+        restorableCostPaise += -costDelta
+      } else if (qtyDelta > 0) {
+        restorablePieces = (restorablePieces - qtyDelta).coerceAtLeast(0)
+        restorableCostPaise = (restorableCostPaise - costDelta).coerceAtLeast(0L)
+      }
+    }
+
+    if (!foundAdjustmentLogs &&
+      salesItemDao.countForBatchSync(batch.id) == 0 &&
+      purchaseReturnDao.countItemsForBatchSync(batch.id) == 0
+    ) {
+      val manualMovements = movementDao.getManualAdjustmentsForBatchSync(batch.id)
+      val manualDelta = manualMovements.sumOf { it.quantityPieces }
+      val expectedDelta = batch.currentQuantityPieces - batch.initialQuantityPieces
+      if (manualDelta < 0 && manualDelta == expectedDelta) {
+        val exactRemovedPieces = -manualDelta
+        val exactRemovedCost = (batch.initialTotalPurchaseCostPaise - batch.remainingTotalCostPaise).coerceAtLeast(0L)
+        return exactRemovedPieces to exactRemovedCost
+      }
+    }
+
+    return restorablePieces to restorableCostPaise
+  }
+
   suspend fun adjustStock(
     batchId: Long,
     adjustmentPieces: Int,
     reason: String,
-    movementType: StockMovementType = StockMovementType.STOCK_ADJUSTMENT
-  ) = guardSessionMutation(mutationGate) {
+    movementType: StockMovementType = StockMovementType.STOCK_ADJUSTMENT,
+    idempotencyKey: String? = null
+  ): Long = guardSessionMutation(mutationGate) {
     db.withTransaction {
     require(adjustmentPieces != 0) { "Adjustment quantity must be non-zero" }
-    require(reason.isNotBlank()) { "Adjustment reason cannot be empty" }
+    val cleanReason = reason.trim()
+    require(cleanReason.isNotBlank()) { "Adjustment reason cannot be empty" }
+
+    val normalizedKey = idempotencyKey?.trim()?.takeIf { it.isNotEmpty() }
+    val payloadHash = FinancialIdempotencyService.hashCanonicalPayload(
+      "ADJ|$batchId|$adjustmentPieces|$cleanReason|${movementType.name}"
+    )
+    when (val check = FinancialIdempotencyService.checkExisting(
+      dao = operationDao,
+      scope = FinancialOperationScope.ADJUST_STOCK,
+      idempotencyKey = normalizedKey,
+      payloadHash = payloadHash
+    )) {
+      is IdempotencyCheckResult.ReplayExisting -> return@withTransaction check.resultEntityId
+      IdempotencyCheckResult.ProceedNew -> Unit
+    }
 
     val batch = batchDao.getById(batchId) ?: throw IllegalArgumentException("Batch $batchId not found")
     if (!batch.isActive) {
       throw IllegalStateException("Batch ${batch.batchNumber} is inactive and cannot be adjusted")
     }
 
+    val now = System.currentTimeMillis()
     val unitMovementCost: Long
+    val costDeltaPaise: Long
+    val newRemainingCostPaise: Long
+
     if (adjustmentPieces > 0) {
+      val (restorablePieces, restorableCostPaise) = computeVerifiableManualRemovalPool(batch)
+      if (restorablePieces <= 0 || adjustmentPieces > restorablePieces) {
+        throw UnresolvedStockAdjustmentPolicyException(
+          "Cannot add +$adjustmentPieces pcs to batch '${batch.batchNumber}': only $restorablePieces pcs of manually removed stock with verifiable cost are restorable. " +
+            "Adding unbacked surplus stock requires an explicit accounting policy (Purchase Invoice, Free Stock ₹0, or Inventory Gain valuation)."
+        )
+      }
+      val restoredCost = CostAllocationEngine.computeBatchDispatchCost(
+        dispatchPieces = adjustmentPieces,
+        batchRemainingPieces = restorablePieces,
+        batchRemainingTotalCostPaise = restorableCostPaise
+      )
       val updated = batchDao.addStockIfActive(batchId, adjustmentPieces)
       if (updated != 1) {
         throw IllegalStateException("Failed to add stock to batch ${batch.batchNumber}")
       }
-      val addedCost = adjustmentPieces.toLong() * batch.purchaseCostPerPiecePaise
       val refreshed = batchDao.getById(batchId)
-      if (refreshed != null) {
-        batchDao.update(
-          refreshed.copy(remainingTotalCostPaise = (refreshed.remainingTotalCostPaise + addedCost).coerceAtLeast(0L))
-        )
-      }
-      unitMovementCost = batch.purchaseCostPerPiecePaise
+        ?: throw IllegalStateException("Batch $batchId missing after update")
+      newRemainingCostPaise = (refreshed.remainingTotalCostPaise + restoredCost).coerceAtLeast(0L)
+      batchDao.update(refreshed.copy(remainingTotalCostPaise = newRemainingCostPaise))
+      costDeltaPaise = restoredCost
+      unitMovementCost = if (adjustmentPieces > 0) restoredCost / adjustmentPieces.toLong() else batch.purchaseCostPerPiecePaise
     } else {
       val deductPieces = kotlin.math.abs(adjustmentPieces)
       val updated = batchDao.deductStockIfAvailable(batchId, deductPieces)
@@ -1249,15 +1488,14 @@ class InventoryRepository(
         batchRemainingTotalCostPaise = batch.remainingTotalCostPaise
       )
       val refreshed = batchDao.getById(batchId)
-      if (refreshed != null) {
-        batchDao.update(
-          refreshed.copy(remainingTotalCostPaise = (refreshed.remainingTotalCostPaise - costDeducted).coerceAtLeast(0L))
-        )
-      }
+        ?: throw IllegalStateException("Batch $batchId missing after deduction")
+      newRemainingCostPaise = (refreshed.remainingTotalCostPaise - costDeducted).coerceAtLeast(0L)
+      batchDao.update(refreshed.copy(remainingTotalCostPaise = newRemainingCostPaise))
+      costDeltaPaise = -costDeducted
       unitMovementCost = if (deductPieces > 0) costDeducted / deductPieces.toLong() else batch.purchaseCostPerPiecePaise
     }
 
-    movementDao.insert(
+    val movementId = movementDao.insert(
       StockMovementEntity(
         productId = batch.productId,
         batchId = batchId,
@@ -1266,10 +1504,45 @@ class InventoryRepository(
         unitCostPaise = unitMovementCost,
         referenceType = "MANUAL_ADJUSTMENT",
         referenceId = batchId,
-        movementDate = System.currentTimeMillis(),
-        notes = reason.trim()
+        movementDate = now,
+        notes = cleanReason
       )
     )
+
+    auditDao.insert(
+      FinancialAuditLogEntity(
+        operationType = AuditOperationType.FINANCIAL_ADJUSTMENT,
+        entityType = "PRODUCT_BATCH",
+        entityId = batchId,
+        reason = cleanReason,
+        beforeJson = JSONObject()
+          .put("quantityPieces", batch.currentQuantityPieces)
+          .put("remainingTotalCostPaise", batch.remainingTotalCostPaise)
+          .toString(),
+        afterJson = JSONObject()
+          .put("action", "MANUAL_STOCK_ADJUSTMENT")
+          .put("movementId", movementId)
+          .put("movementType", movementType.name)
+          .put("quantityDeltaPieces", adjustmentPieces)
+          .put("costDeltaPaise", costDeltaPaise)
+          .put("quantityPieces", batch.currentQuantityPieces + adjustmentPieces)
+          .put("remainingTotalCostPaise", newRemainingCostPaise)
+          .toString(),
+        operationReference = batch.batchNumber,
+        createdAt = now
+      )
+    )
+
+    FinancialIdempotencyService.recordCommitted(
+      dao = operationDao,
+      scope = FinancialOperationScope.ADJUST_STOCK,
+      idempotencyKey = normalizedKey,
+      payloadHash = payloadHash,
+      resultEntityType = "STOCK_MOVEMENT",
+      resultEntityId = movementId
+    )
+
+    movementId
     }
   }
 }
@@ -1900,15 +2173,40 @@ class PurchaseRepository(
     appliedAt: Long = System.currentTimeMillis(),
     useManualAllocation: Boolean = false,
     manualInvoiceAllocations: Map<Long, Long> = emptyMap(),
-    manualOpeningBalancePaise: Long = 0L
+    manualOpeningBalancePaise: Long = 0L,
+    idempotencyKey: String? = null
   ): Long = guardSessionMutation(mutationGate) {
     db.withTransaction {
+    val normalizedKey = idempotencyKey?.trim()?.takeIf { it.isNotEmpty() }
+    val payloadHash = FinancialIdempotencyService.hashCanonicalPayload(
+      "SUP_ADV|$supplierId|$appliedAt|$useManualAllocation|$manualOpeningBalancePaise|${manualInvoiceAllocations.entries.sortedBy { it.key }.joinToString(",") { "${it.key}:${it.value}" }}"
+    )
+    when (val check = FinancialIdempotencyService.checkExisting(
+      dao = operationDao,
+      scope = FinancialOperationScope.APPLY_SUPPLIER_ADVANCE,
+      idempotencyKey = normalizedKey,
+      payloadHash = payloadHash
+    )) {
+      is IdempotencyCheckResult.ReplayExisting -> return@withTransaction check.resultEntityId
+      IdempotencyCheckResult.ProceedNew -> Unit
+    }
+
     val activeAdvances = allocationDao.getActiveAllocationsByTypeForPartySync(
       partyType = PartyType.SUPPLIER,
       partyId = supplierId,
       allocationType = PaymentAllocationType.ADVANCE
     )
-    if (activeAdvances.isEmpty()) return@withTransaction 0L
+    if (activeAdvances.isEmpty()) {
+      FinancialIdempotencyService.recordCommitted(
+        dao = operationDao,
+        scope = FinancialOperationScope.APPLY_SUPPLIER_ADVANCE,
+        idempotencyKey = normalizedKey,
+        payloadHash = payloadHash,
+        resultEntityType = "SUPPLIER_ADVANCE_APPLICATION",
+        resultEntityId = 0L
+      )
+      return@withTransaction 0L
+    }
 
     if (useManualAllocation) {
       val totalAvailable = activeAdvances.sumOf { it.allocatedAmountPaise }
@@ -2003,6 +2301,14 @@ class PurchaseRepository(
         }
         totalApplied += consumedNow
       }
+      FinancialIdempotencyService.recordCommitted(
+        dao = operationDao,
+        scope = FinancialOperationScope.APPLY_SUPPLIER_ADVANCE,
+        idempotencyKey = normalizedKey,
+        payloadHash = payloadHash,
+        resultEntityType = "SUPPLIER_ADVANCE_APPLICATION",
+        resultEntityId = totalApplied
+      )
       return@withTransaction totalApplied
     }
 
@@ -2054,6 +2360,14 @@ class PurchaseRepository(
       }
       totalApplied += settled
     }
+    FinancialIdempotencyService.recordCommitted(
+      dao = operationDao,
+      scope = FinancialOperationScope.APPLY_SUPPLIER_ADVANCE,
+      idempotencyKey = normalizedKey,
+      payloadHash = payloadHash,
+      resultEntityType = "SUPPLIER_ADVANCE_APPLICATION",
+      resultEntityId = totalApplied
+    )
     totalApplied
     }
   }
@@ -2780,15 +3094,40 @@ class SalesRepository(
     appliedAt: Long = System.currentTimeMillis(),
     useManualAllocation: Boolean = false,
     manualInvoiceAllocations: Map<Long, Long> = emptyMap(),
-    manualOpeningBalancePaise: Long = 0L
+    manualOpeningBalancePaise: Long = 0L,
+    idempotencyKey: String? = null
   ): Long = guardSessionMutation(mutationGate) {
     db.withTransaction {
+    val normalizedKey = idempotencyKey?.trim()?.takeIf { it.isNotEmpty() }
+    val payloadHash = FinancialIdempotencyService.hashCanonicalPayload(
+      "CUST_ADV|$customerId|$appliedAt|$useManualAllocation|$manualOpeningBalancePaise|${manualInvoiceAllocations.entries.sortedBy { it.key }.joinToString(",") { "${it.key}:${it.value}" }}"
+    )
+    when (val check = FinancialIdempotencyService.checkExisting(
+      dao = operationDao,
+      scope = FinancialOperationScope.APPLY_CUSTOMER_ADVANCE,
+      idempotencyKey = normalizedKey,
+      payloadHash = payloadHash
+    )) {
+      is IdempotencyCheckResult.ReplayExisting -> return@withTransaction check.resultEntityId
+      IdempotencyCheckResult.ProceedNew -> Unit
+    }
+
     val activeAdvances = allocationDao.getActiveAllocationsByTypeForPartySync(
       partyType = PartyType.CUSTOMER,
       partyId = customerId,
       allocationType = PaymentAllocationType.ADVANCE
     )
-    if (activeAdvances.isEmpty()) return@withTransaction 0L
+    if (activeAdvances.isEmpty()) {
+      FinancialIdempotencyService.recordCommitted(
+        dao = operationDao,
+        scope = FinancialOperationScope.APPLY_CUSTOMER_ADVANCE,
+        idempotencyKey = normalizedKey,
+        payloadHash = payloadHash,
+        resultEntityType = "CUSTOMER_ADVANCE_APPLICATION",
+        resultEntityId = 0L
+      )
+      return@withTransaction 0L
+    }
 
     if (useManualAllocation) {
       val totalAvailable = activeAdvances.sumOf { it.allocatedAmountPaise }
@@ -2883,6 +3222,14 @@ class SalesRepository(
         }
         totalApplied += consumedNow
       }
+      FinancialIdempotencyService.recordCommitted(
+        dao = operationDao,
+        scope = FinancialOperationScope.APPLY_CUSTOMER_ADVANCE,
+        idempotencyKey = normalizedKey,
+        payloadHash = payloadHash,
+        resultEntityType = "CUSTOMER_ADVANCE_APPLICATION",
+        resultEntityId = totalApplied
+      )
       return@withTransaction totalApplied
     }
 
@@ -2934,6 +3281,14 @@ class SalesRepository(
       }
       totalApplied += settled
     }
+    FinancialIdempotencyService.recordCommitted(
+      dao = operationDao,
+      scope = FinancialOperationScope.APPLY_CUSTOMER_ADVANCE,
+      idempotencyKey = normalizedKey,
+      payloadHash = payloadHash,
+      resultEntityType = "CUSTOMER_ADVANCE_APPLICATION",
+      resultEntityId = totalApplied
+    )
     totalApplied
     }
   }
@@ -3020,8 +3375,23 @@ class ExpenseRepository(
     }
   }
 
-  suspend fun softDelete(expenseId: Long) = guardSessionMutation(mutationGate) {
+  suspend fun softDelete(
+    expenseId: Long,
+    idempotencyKey: String? = null
+  ) = guardSessionMutation(mutationGate) {
     db.withTransaction {
+      val normalizedKey = idempotencyKey?.trim()?.takeIf { it.isNotEmpty() }
+      val payloadHash = FinancialIdempotencyService.hashCanonicalPayload("SOFTDEL_EXP|$expenseId")
+      when (FinancialIdempotencyService.checkExisting(
+        dao = operationDao,
+        scope = FinancialOperationScope.SOFT_DELETE_EXPENSE,
+        idempotencyKey = normalizedKey,
+        payloadHash = payloadHash
+      )) {
+        is IdempotencyCheckResult.ReplayExisting -> return@withTransaction
+        IdempotencyCheckResult.ProceedNew -> Unit
+      }
+
       val existing = expenseDao.getByIdSync(expenseId) ?: return@withTransaction
       if (existing.deletedAt != null) return@withTransaction
       val now = System.currentTimeMillis()
@@ -3042,6 +3412,14 @@ class ExpenseRepository(
           operationReference = existing.referenceNumber.ifBlank { "EXP-$expenseId" },
           createdAt = now
         )
+      )
+      FinancialIdempotencyService.recordCommitted(
+        dao = operationDao,
+        scope = FinancialOperationScope.SOFT_DELETE_EXPENSE,
+        idempotencyKey = normalizedKey,
+        payloadHash = payloadHash,
+        resultEntityType = "EXPENSE_SOFT_DELETE",
+        resultEntityId = expenseId
       )
     }
   }

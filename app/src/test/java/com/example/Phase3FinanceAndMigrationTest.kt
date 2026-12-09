@@ -687,7 +687,8 @@ class Phase3FinanceAndMigrationTest {
     val dbName = "icetrack_v1_to_v5_test.db"
     val now = 1_710_000_000_000L
 
-    // 1. Verify full V1 -> V2 -> V3 -> V4 -> V5 migration chain
+    // 1. Verify full V1 -> V2 -> V3 -> V4 (4.json), apply genuine MIGRATION_4_5, verify V5 schema objects, then validate V5 -> V6 (6.json)
+    context.deleteDatabase(dbName)
     migrationHelper.createDatabase(dbName, 1).apply {
       execSQL("INSERT INTO products (id, name, sku, category, defaultPurchasePricePaise, defaultSellingPricePaise, minStockLevelPieces, isActive, createdAt, deletedAt) VALUES (1, 'Chocobar', 'CB-1', 'Bars', 1000, 1500, 10, 1, $now, NULL)")
       execSQL("INSERT INTO product_units (id, productId, piecesPerBox, boxesPerCarton) VALUES (1, 1, 20, 5)")
@@ -695,16 +696,40 @@ class Phase3FinanceAndMigrationTest {
       execSQL("INSERT INTO customers (id, shopName, ownerName, phoneNumber, address, openingBalancePaise, openingBalanceDate, creditLimitPaise, paymentTermsDays, isActive, createdAt, deletedAt) VALUES (1, 'Legacy Shop', 'Biju', '9847000002', 'Thrissur', 5000, $now, 0, 7, 1, $now, NULL)")
       close()
     }
-    val migratedDb = migrationHelper.runMigrationsAndValidate(
+    val v4Db = migrationHelper.runMigrationsAndValidate(
       dbName,
-      5,
+      4,
       true,
       DatabaseMigrations.MIGRATION_1_2,
       DatabaseMigrations.MIGRATION_2_3,
-      DatabaseMigrations.MIGRATION_3_4,
-      DatabaseMigrations.MIGRATION_4_5
+      DatabaseMigrations.MIGRATION_3_4
+    )
+    DatabaseMigrations.MIGRATION_4_5.migrate(v4Db)
+    v4Db.execSQL("PRAGMA user_version = 5")
+    // Verify genuine V5 tables & columns exist before V6 upgrade
+    val v5Tables = mutableSetOf<String>()
+    v4Db.query("SELECT name FROM sqlite_master WHERE type = 'table'").use { c ->
+      while (c.moveToNext()) v5Tables.add(c.getString(0))
+    }
+    assertTrue(
+      v5Tables.containsAll(
+        listOf("sales_returns", "sales_return_items", "purchase_returns", "purchase_return_items", "credit_debit_notes", "refund_records", "financial_audit_logs")
+      )
+    )
+    v4Db.query("PRAGMA user_version").use { c ->
+      assertTrue(c.moveToFirst())
+      assertEquals(5, c.getInt(0))
+    }
+    v4Db.close()
+
+    val migratedDb = migrationHelper.runMigrationsAndValidate(
+      dbName,
+      6,
+      true,
+      DatabaseMigrations.MIGRATION_5_6
     )
     migratedDb.close()
+    context.deleteDatabase(dbName)
 
     // 2. Seed rich Phase 3 data in live in-memory DB -> Backup V5 -> Restore into fresh DB
     val (prodId, supId, custPair) = seedBaseData(now)
