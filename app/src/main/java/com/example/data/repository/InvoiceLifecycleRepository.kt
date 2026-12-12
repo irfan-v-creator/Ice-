@@ -20,10 +20,13 @@ import com.example.domain.model.AuditOperationType
 import com.example.domain.model.ChargeClassificationProvenance
 import com.example.domain.model.CostProvenance
 import com.example.domain.model.DiscountType
+import com.example.domain.model.FinancialAdjustmentEvent
 import com.example.domain.model.FinancialAdjustmentEventType
+import com.example.domain.model.FinancialInvoiceBaseline
 import com.example.domain.model.FinancialOperationScope
 import com.example.domain.model.InvoiceCancellationPaymentMode
 import com.example.domain.model.InvoiceStatus
+import com.example.domain.model.NoteStatus
 import com.example.domain.model.PackSizeProvenance
 import com.example.domain.model.PartyType
 import com.example.domain.model.PaymentAllocationType
@@ -38,6 +41,8 @@ import com.example.domain.model.SubledgerEntryType
 import com.example.domain.model.UnitType
 import com.example.session.SessionMutationGate
 import com.example.session.guardSessionMutation
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 import org.json.JSONObject
 import java.util.UUID
 
@@ -62,8 +67,17 @@ class InvoiceLifecycleRepository(
   private val noteDao = db.creditDebitNoteDao()
   private val refundDao = db.refundRecordDao()
   private val auditDao = db.financialAuditLogDao()
+  private val baselineDao = db.financialInvoiceBaselineDao()
   private val adjustmentEventDao = db.financialAdjustmentEventDao()
   private val operationDao = db.financialOperationDao()
+
+  val allBaselines: Flow<List<FinancialInvoiceBaseline>> = baselineDao.observeAll().map { list ->
+    list.map { it.toDomain() }
+  }
+
+  val allAdjustmentEvents: Flow<List<FinancialAdjustmentEvent>> = adjustmentEventDao.observeAll().map { list ->
+    list.map { it.toDomain() }
+  }
 
   data class EditSalesLineRequest(
     val productId: Long,
@@ -74,7 +88,10 @@ class InvoiceLifecycleRepository(
     val unitQuantity: Int = quantityPieces,
     val unitRatePaise: Long = unitPricePaise,
     val itemDiscountPaise: Long = 0L,
-    val isLogicalUnitRateExplicit: Boolean = false
+    val isLogicalUnitRateExplicit: Boolean = false,
+    val piecesPerBoxSnapshot: Int? = null,
+    val boxesPerCartonSnapshot: Int? = null,
+    val packSizeProvenance: PackSizeProvenance? = null
   )
 
   data class EditSalesInvoiceRequest(
@@ -110,7 +127,10 @@ class InvoiceLifecycleRepository(
     val unitType: UnitType = UnitType.PIECE,
     val unitQuantity: Int = quantityPieces,
     val unitRatePaise: Long = costPerPiecePaise,
-    val itemDiscountPaise: Long = 0L
+    val itemDiscountPaise: Long = 0L,
+    val piecesPerBoxSnapshot: Int? = null,
+    val boxesPerCartonSnapshot: Int? = null,
+    val packSizeProvenance: PackSizeProvenance? = null
   )
 
   data class EditPurchaseInvoiceRequest(
@@ -145,6 +165,12 @@ class InvoiceLifecycleRepository(
     val returns = salesReturnDao.getForInvoiceSync(invoiceId).map { it.toDomain() }
     val returnedItems = salesReturnDao.getReturnedItemsForInvoiceSync(invoiceId)
     val returnedByProd = returnedItems.groupBy { it.productId }.mapValues { (_, list) -> list.sumOf { it.quantityPieces } }
+    val returnedByOrigItem = returnedItems.mapNotNull { r -> r.originalSalesInvoiceItemId?.let { id -> id to r.quantityPieces } }
+      .groupBy({ it.first }, { it.second })
+      .mapValues { (_, list) -> list.sum() }
+    val returnedByInvoiceItemId = items.associate { item ->
+      item.id to maxOf(item.returnedQuantityPieces, returnedByOrigItem[item.id] ?: 0)
+    }
     val notesList = noteDao.getForInvoiceSync(PartyType.CUSTOMER, invoiceId).map { it.toDomain() }
     val refunds = refundDao.getForSourceSync(RefundSourceType.INVOICE_EDIT_EXCESS, invoiceId) +
       refundDao.getForSourceSync(RefundSourceType.INVOICE_CANCEL, invoiceId)
@@ -159,6 +185,7 @@ class InvoiceLifecycleRepository(
       refunds = refunds.map { it.toDomain() },
       auditLogs = auditLogs,
       returnedQtyByProductId = returnedByProd,
+      returnedQtyByInvoiceItemId = returnedByInvoiceItemId,
       totalReturnedAmountPaise = returns.sumOf { it.totalReturnAmountPaise }
     )
   }
@@ -175,6 +202,12 @@ class InvoiceLifecycleRepository(
     val returns = purchaseReturnDao.getForInvoiceSync(invoiceId).map { it.toDomain() }
     val returnedItems = purchaseReturnDao.getReturnedItemsForInvoiceSync(invoiceId)
     val returnedByProd = returnedItems.groupBy { it.productId }.mapValues { (_, list) -> list.sumOf { it.quantityPieces } }
+    val returnedByOrigItem = returnedItems.mapNotNull { r -> r.originalPurchaseInvoiceItemId?.let { id -> id to r.quantityPieces } }
+      .groupBy({ it.first }, { it.second })
+      .mapValues { (_, list) -> list.sum() }
+    val returnedByInvoiceItemId = items.associate { item ->
+      item.id to maxOf(item.returnedQuantityPieces, returnedByOrigItem[item.id] ?: 0)
+    }
     val notesList = noteDao.getForInvoiceSync(PartyType.SUPPLIER, invoiceId).map { it.toDomain() }
     val refunds = refundDao.getForSourceSync(RefundSourceType.INVOICE_EDIT_EXCESS, invoiceId) +
       refundDao.getForSourceSync(RefundSourceType.INVOICE_CANCEL, invoiceId)
@@ -191,6 +224,7 @@ class InvoiceLifecycleRepository(
       refunds = refunds.map { it.toDomain() },
       auditLogs = auditLogs,
       returnedQtyByProductId = returnedByProd,
+      returnedQtyByInvoiceItemId = returnedByInvoiceItemId,
       totalReturnedAmountPaise = returns.sumOf { it.totalReturnAmountPaise }
     )
   }
@@ -209,6 +243,8 @@ class InvoiceLifecycleRepository(
           append(':').append(it.unitPricePaise).append(':').append(it.unitType.name)
           append(':').append(it.unitQuantity).append(':').append(it.unitRatePaise)
           append(':').append(it.itemDiscountPaise).append(':').append(it.isLogicalUnitRateExplicit)
+          append(':').append(it.piecesPerBoxSnapshot ?: "").append(':').append(it.boxesPerCartonSnapshot ?: "")
+          append(':').append(it.packSizeProvenance?.name ?: "")
         }
       }
     )
@@ -242,24 +278,36 @@ class InvoiceLifecycleRepository(
     val isCustomerTransfer = req.customerId != existing.customerId
 
     val existingReturns = salesReturnDao.getForInvoiceSync(existing.id)
-    val existingNotes = noteDao.getForInvoiceSync(PartyType.CUSTOMER, existing.id)
-    if (isCustomerTransfer && (existingReturns.isNotEmpty() || existingNotes.isNotEmpty())) {
+    if (existingReturns.isNotEmpty()) {
       throw IllegalStateException(
-        "Cannot transfer customer account on invoice #${existing.invoiceNumber} because linked returns or credit notes already exist."
+        "Sales invoice #${existing.invoiceNumber} already has ${existingReturns.size} sales return(s). Editing an invoice after returns are posted would break line-item return credit and COGS tracking."
+      )
+    }
+    val existingNotes = noteDao.getForInvoiceSync(PartyType.CUSTOMER, existing.id)
+    val activeLinkedNotes = existingNotes.filter { it.status != NoteStatus.CANCELLED }
+    if (activeLinkedNotes.isNotEmpty()) {
+      throw IllegalStateException(
+        "Sales invoice #${existing.invoiceNumber} has ${activeLinkedNotes.size} active credit/debit note(s) linked and cannot be edited until those notes are resolved or cancelled."
       )
     }
 
-    // Protect existing sales returns from exceeding newly edited item quantities per product
-    val returnedByProd = salesReturnDao.getReturnedItemsForInvoiceSync(existing.id)
-      .groupBy { it.productId }
-      .mapValues { (_, list) -> list.sumOf { it.quantityPieces } }
-    val requestedByProd = req.lines.groupBy { it.productId }
-      .mapValues { (_, list) -> list.sumOf { it.quantityPieces } }
-    for ((prodId, retQty) in returnedByProd) {
-      val newQty = requestedByProd[prodId] ?: 0
-      if (newQty < retQty) {
-        val prodName = productDao.getProductSync(prodId)?.name ?: "Product #$prodId"
-        throw IllegalStateException("Cannot reduce '$prodName' below already returned quantity ($retQty pcs).")
+    req.lines.forEach { line ->
+      require(line.quantityPieces > 0) { "Item quantity must be positive" }
+      require(line.unitQuantity > 0) { "Logical unit quantity must be positive" }
+      require(line.unitPricePaise >= 0L) { "Unit price cannot be negative" }
+      require(line.unitRatePaise >= 0L) { "Unit rate cannot be negative" }
+      require(line.itemDiscountPaise >= 0L) { "Item discount cannot be negative" }
+      val expectedGross = try {
+        if (line.isLogicalUnitRateExplicit && line.unitType != UnitType.PIECE) {
+          Math.multiplyExact(line.unitQuantity.toLong(), line.unitRatePaise)
+        } else {
+          Math.multiplyExact(line.quantityPieces.toLong(), line.unitPricePaise)
+        }
+      } catch (_: ArithmeticException) {
+        throw IllegalArgumentException("Sales line total exceeds 64-bit integer range")
+      }
+      require(line.itemDiscountPaise <= expectedGross) {
+        "Item discount cannot exceed gross sales line amount"
       }
     }
 
@@ -357,14 +405,24 @@ class InvoiceLifecycleRepository(
           val derived = if (line.unitQuantity > 0 && line.quantityPieces % line.unitQuantity == 0) {
             line.quantityPieces / line.unitQuantity
           } else null
-          val ppb = unitSnapshot?.piecesPerBox ?: derived
+          val ppb = line.piecesPerBoxSnapshot ?: if (line.packSizeProvenance == PackSizeProvenance.UNAVAILABLE_LEGACY) null else unitSnapshot?.piecesPerBox ?: derived
+          if (line.packSizeProvenance == PackSizeProvenance.UNAVAILABLE_LEGACY && (ppb == null || ppb <= 0)) {
+            throw IllegalStateException(
+              "Historical Box conversion size is unavailable for legacy line '$prodName'. Cannot safely save Box line without fabricating pack ratio."
+            )
+          }
           snapPiecesPerBox = ppb
           snapBoxesPerCarton = null
           snapProvenance = if (ppb != null && ppb > 0) PackSizeProvenance.EXACT_V6 else PackSizeProvenance.UNAVAILABLE_LEGACY
         }
         UnitType.CARTON -> {
-          val ppb = unitSnapshot?.piecesPerBox
-          val bpc = unitSnapshot?.boxesPerCarton
+          val ppb = line.piecesPerBoxSnapshot ?: if (line.packSizeProvenance == PackSizeProvenance.UNAVAILABLE_LEGACY) null else unitSnapshot?.piecesPerBox
+          val bpc = line.boxesPerCartonSnapshot ?: if (line.packSizeProvenance == PackSizeProvenance.UNAVAILABLE_LEGACY) null else unitSnapshot?.boxesPerCarton
+          if (line.packSizeProvenance == PackSizeProvenance.UNAVAILABLE_LEGACY && (ppb == null || ppb <= 0 || bpc == null || bpc <= 0)) {
+            throw IllegalStateException(
+              "Historical Carton conversion sizes are unavailable for legacy line '$prodName'. Cannot safely save Carton line without fabricating pack ratio."
+            )
+          }
           snapPiecesPerBox = ppb
           snapBoxesPerCarton = bpc
           snapProvenance = if (ppb != null && ppb > 0 && bpc != null && bpc > 0) {
@@ -378,7 +436,7 @@ class InvoiceLifecycleRepository(
       val splitNetLineTotals: List<Long>
       val splitDiscounts: List<Long>
       if (line.isLogicalUnitRateExplicit && line.unitType != UnitType.PIECE) {
-        val logicalGross = line.unitQuantity.toLong() * line.unitRatePaise
+        val logicalGross = Math.multiplyExact(line.unitQuantity.toLong(), line.unitRatePaise)
         val effectiveDisc = line.itemDiscountPaise.coerceAtMost(logicalGross)
         val logicalNet = (logicalGross - effectiveDisc).coerceAtLeast(0L)
         val pieceWeights = fefo.allocations.map { it.quantityPiecesToIssue.toLong() }
@@ -389,7 +447,7 @@ class InvoiceLifecycleRepository(
         val nets = mutableListOf<Long>()
         val discs = mutableListOf<Long>()
         fefo.allocations.forEachIndexed { idx, alloc ->
-          val rawTotal = alloc.quantityPiecesToIssue.toLong() * line.unitPricePaise
+          val rawTotal = Math.multiplyExact(alloc.quantityPiecesToIssue.toLong(), line.unitPricePaise)
           val sliceDisc = if (idx == fefo.allocations.lastIndex) {
             itemDiscountLeft.coerceAtMost(rawTotal)
           } else 0L
@@ -416,7 +474,11 @@ class InvoiceLifecycleRepository(
 
         val netLineTotal = splitNetLineTotals[idx]
         val sliceDiscount = splitDiscounts[idx]
-        newSubtotalPaise += netLineTotal
+        newSubtotalPaise = try {
+          Math.addExact(newSubtotalPaise, netLineTotal)
+        } catch (_: ArithmeticException) {
+          throw IllegalArgumentException("Sales invoice subtotal exceeds 64-bit integer range")
+        }
 
         val avgUnitCogs = if (alloc.quantityPiecesToIssue > 0) {
           sliceCogs / alloc.quantityPiecesToIssue.toLong()
@@ -768,6 +830,8 @@ class InvoiceLifecycleRepository(
           append(':').append(it.quantityPieces).append(':').append(it.costPerPiecePaise)
           append(':').append(it.unitType.name).append(':').append(it.unitQuantity)
           append(':').append(it.unitRatePaise).append(':').append(it.itemDiscountPaise)
+          append(':').append(it.piecesPerBoxSnapshot ?: "").append(':').append(it.boxesPerCartonSnapshot ?: "")
+          append(':').append(it.packSizeProvenance?.name ?: "")
         }
       }
     )
@@ -801,10 +865,16 @@ class InvoiceLifecycleRepository(
     val isSupplierTransfer = req.supplierId != existing.supplierId
 
     val existingReturns = purchaseReturnDao.getForInvoiceSync(existing.id)
-    val existingNotes = noteDao.getForInvoiceSync(PartyType.SUPPLIER, existing.id)
-    if (isSupplierTransfer && (existingReturns.isNotEmpty() || existingNotes.isNotEmpty())) {
+    if (existingReturns.isNotEmpty()) {
       throw IllegalStateException(
-        "Cannot transfer supplier account on purchase #${existing.invoiceNumber} because linked returns or debit notes exist."
+        "Purchase #${existing.invoiceNumber} already has ${existingReturns.size} purchase return(s) and cannot be edited without corrupting return credit & batch cost history."
+      )
+    }
+    val existingNotes = noteDao.getForInvoiceSync(PartyType.SUPPLIER, existing.id)
+    val activeLinkedNotes = existingNotes.filter { it.status != NoteStatus.CANCELLED }
+    if (activeLinkedNotes.isNotEmpty()) {
+      throw IllegalStateException(
+        "Purchase #${existing.invoiceNumber} has ${activeLinkedNotes.size} active debit/credit note(s) linked and cannot be edited until resolved or cancelled."
       )
     }
 
@@ -813,18 +883,41 @@ class InvoiceLifecycleRepository(
     val oldBatchByKey = existingBatches.associateBy { it.productId to it.batchNumber }
     val seenOldBatchIds = mutableSetOf<Long>()
 
-    // Validate duplicate (productId, batchNumber) lines in edit request
+    // Validate duplicate (productId, batchNumber) lines & unit-aware line totals
     val seenReqKeys = mutableSetOf<Pair<Long, String>>()
+    val lineGrossTotals = mutableListOf<Long>()
+    val lineNetTotals = mutableListOf<Long>()
     var newSubtotalPaise = 0L
     for (line in req.lines) {
       require(line.quantityPieces > 0) { "Purchase item quantity must be positive" }
-      require(line.costPerPiecePaise >= 0) { "Cost cannot be negative" }
+      require(line.unitQuantity > 0) { "Purchase logical unit quantity must be positive" }
+      require(line.costPerPiecePaise >= 0L) { "Cost cannot be negative" }
+      require(line.unitRatePaise >= 0L) { "Unit rate cannot be negative" }
+      require(line.itemDiscountPaise >= 0L) { "Item discount cannot be negative" }
       require(line.batchNumber.isNotBlank()) { "Batch number cannot be blank" }
       val key = line.productId to line.batchNumber.trim()
       require(seenReqKeys.add(key)) { "Duplicate batch '${line.batchNumber}' for same product in invoice" }
 
-      val lineTotal = (line.quantityPieces.toLong() * line.costPerPiecePaise - line.itemDiscountPaise).coerceAtLeast(0L)
-      newSubtotalPaise += lineTotal
+      val grossLine = try {
+        if (line.unitType != UnitType.PIECE) {
+          Math.multiplyExact(line.unitQuantity.toLong(), line.unitRatePaise)
+        } else {
+          Math.multiplyExact(line.quantityPieces.toLong(), line.costPerPiecePaise)
+        }
+      } catch (_: ArithmeticException) {
+        throw IllegalArgumentException("Purchase line total exceeds 64-bit integer range")
+      }
+      require(line.itemDiscountPaise <= grossLine) {
+        "Purchase item discount cannot exceed gross line total"
+      }
+      val lineTotal = (grossLine - line.itemDiscountPaise).coerceAtLeast(0L)
+      lineGrossTotals.add(grossLine)
+      lineNetTotals.add(lineTotal)
+      newSubtotalPaise = try {
+        Math.addExact(newSubtotalPaise, lineTotal)
+      } catch (_: ArithmeticException) {
+        throw IllegalArgumentException("Purchase subtotal exceeds 64-bit integer range")
+      }
 
       val existingBatch = oldBatchByKey[key]
       if (existingBatch != null) {
@@ -865,7 +958,11 @@ class InvoiceLifecycleRepository(
       }
     }
 
-    val totalAddCharges = effCapInput + req.nonInventoryChargesPaise
+    val totalAddCharges = try {
+      Math.addExact(effCapInput, req.nonInventoryChargesPaise)
+    } catch (_: ArithmeticException) {
+      throw IllegalArgumentException("Additional charges exceed 64-bit integer range")
+    }
     val totals = SubledgerCalculationEngine.computeInvoiceTotals(
       subtotalPaise = newSubtotalPaise,
       discountType = req.discountType,
@@ -875,9 +972,9 @@ class InvoiceLifecycleRepository(
     val newTotalPaise = totals.totalAmountPaise
 
     val allocationResult = CostAllocationEngine.allocatePurchaseLandedCost(
-      lines = req.lines.map { line ->
+      lines = req.lines.mapIndexed { idx, line ->
         PurchaseLineAllocationInput(
-          grossLineTotalPaise = line.quantityPieces.toLong() * line.costPerPiecePaise,
+          grossLineTotalPaise = lineGrossTotals[idx],
           itemDiscountPaise = line.itemDiscountPaise,
           quantityPieces = line.quantityPieces
         )
@@ -886,6 +983,23 @@ class InvoiceLifecycleRepository(
       capitalizedAcquisitionChargesPaise = effCapInput,
       nonInventoryChargesPaise = req.nonInventoryChargesPaise
     )
+
+    if (allocationResult.isZeroValueFreightReclassified) {
+      auditDao.insert(
+        FinancialAuditLogEntity(
+          operationType = AuditOperationType.FINANCIAL_ADJUSTMENT,
+          entityType = "PURCHASE_INVOICE",
+          entityId = existing.id,
+          relatedPartyType = PartyType.SUPPLIER,
+          relatedPartyId = req.supplierId,
+          reason = "Zero-value merchandise freight (${SubledgerCalculationEngine.formatPaise(effCapInput)}) reclassified to non-inventory expense on edit (Option B)",
+          beforeJson = JSONObject().put("capitalizedRequestedPaise", effCapInput).toString(),
+          afterJson = JSONObject().put("nonInventoryChargesPaise", allocationResult.nonInventoryChargesTotalPaise).toString(),
+          operationReference = existing.invoiceNumber,
+          createdAt = now
+        )
+      )
+    }
 
     purchaseItemDao.deleteForInvoice(existing.id)
     req.lines.forEachIndexed { idx, line ->
@@ -909,14 +1023,24 @@ class InvoiceLifecycleRepository(
           val derived = if (line.unitQuantity > 0 && line.quantityPieces % line.unitQuantity == 0) {
             line.quantityPieces / line.unitQuantity
           } else null
-          val ppb = unitSnapshot?.piecesPerBox ?: derived
+          val ppb = line.piecesPerBoxSnapshot ?: if (line.packSizeProvenance == PackSizeProvenance.UNAVAILABLE_LEGACY) null else unitSnapshot?.piecesPerBox ?: derived
+          if (line.packSizeProvenance == PackSizeProvenance.UNAVAILABLE_LEGACY && (ppb == null || ppb <= 0)) {
+            throw IllegalStateException(
+              "Historical Box conversion size is unavailable for legacy purchase line '$prodName'. Cannot safely save Box line without fabricating pack ratio."
+            )
+          }
           snapPiecesPerBox = ppb
           snapBoxesPerCarton = null
           snapProvenance = if (ppb != null && ppb > 0) PackSizeProvenance.EXACT_V6 else PackSizeProvenance.UNAVAILABLE_LEGACY
         }
         UnitType.CARTON -> {
-          val ppb = unitSnapshot?.piecesPerBox
-          val bpc = unitSnapshot?.boxesPerCarton
+          val ppb = line.piecesPerBoxSnapshot ?: if (line.packSizeProvenance == PackSizeProvenance.UNAVAILABLE_LEGACY) null else unitSnapshot?.piecesPerBox
+          val bpc = line.boxesPerCartonSnapshot ?: if (line.packSizeProvenance == PackSizeProvenance.UNAVAILABLE_LEGACY) null else unitSnapshot?.boxesPerCarton
+          if (line.packSizeProvenance == PackSizeProvenance.UNAVAILABLE_LEGACY && (ppb == null || ppb <= 0 || bpc == null || bpc <= 0)) {
+            throw IllegalStateException(
+              "Historical Carton conversion sizes are unavailable for legacy purchase line '$prodName'. Cannot safely save Carton line without fabricating pack ratio."
+            )
+          }
           snapPiecesPerBox = ppb
           snapBoxesPerCarton = bpc
           snapProvenance = if (ppb != null && ppb > 0 && bpc != null && bpc > 0) {
@@ -926,7 +1050,7 @@ class InvoiceLifecycleRepository(
           }
         }
       }
-      val lineTotal = (line.quantityPieces.toLong() * line.costPerPiecePaise - line.itemDiscountPaise).coerceAtLeast(0L)
+      val lineTotal = lineNetTotals[idx]
 
       purchaseItemDao.insertAll(
         listOf(
@@ -958,6 +1082,11 @@ class InvoiceLifecycleRepository(
       if (oldBatch != null) {
         val soldOrConsumed = (oldBatch.initialQuantityPieces - oldBatch.currentQuantityPieces).coerceAtLeast(0)
         val consumedCost = (oldBatch.initialTotalPurchaseCostPaise - oldBatch.remainingTotalCostPaise).coerceAtLeast(0L)
+        if (soldOrConsumed > 0 && lineOut.effectiveLandedTotalCostPaise < consumedCost) {
+          throw IllegalStateException(
+            "Batch '$cleanBatch' already consumed ${SubledgerCalculationEngine.formatPaise(consumedCost)} in COGS across $soldOrConsumed pcs; total landed cost cannot be reduced below already-consumed COGS."
+          )
+        }
         val newCurrent = (line.quantityPieces - soldOrConsumed).coerceAtLeast(0)
         val newRemainingCost = (lineOut.effectiveLandedTotalCostPaise - consumedCost).coerceAtLeast(0L)
         val delta = newCurrent - oldBatch.currentQuantityPieces
@@ -1255,6 +1384,12 @@ class InvoiceLifecycleRepository(
         "Invoice #${invoice.invoiceNumber} already has ${returns.size} sales return(s) and cannot be cancelled."
       )
     }
+    val activeLinkedNotes = noteDao.getForInvoiceSync(PartyType.CUSTOMER, invoiceId).filter { it.status != NoteStatus.CANCELLED }
+    if (activeLinkedNotes.isNotEmpty()) {
+      throw IllegalStateException(
+        "Invoice #${invoice.invoiceNumber} has ${activeLinkedNotes.size} active credit/debit note(s) linked and cannot be cancelled."
+      )
+    }
 
     val activeAllocs = allocationDao.getForInvoiceSync(PartyType.CUSTOMER, invoiceId)
     if (activeAllocs.isNotEmpty() && paymentMode == InvoiceCancellationPaymentMode.BLOCK_IF_PAYMENTS_EXIST) {
@@ -1425,6 +1560,12 @@ class InvoiceLifecycleRepository(
     if (returns.isNotEmpty()) {
       throw IllegalStateException(
         "Purchase #${invoice.invoiceNumber} has existing purchase returns and cannot be cancelled."
+      )
+    }
+    val activeLinkedNotes = noteDao.getForInvoiceSync(PartyType.SUPPLIER, invoiceId).filter { it.status != NoteStatus.CANCELLED }
+    if (activeLinkedNotes.isNotEmpty()) {
+      throw IllegalStateException(
+        "Purchase #${invoice.invoiceNumber} has ${activeLinkedNotes.size} active debit/credit note(s) linked and cannot be cancelled."
       )
     }
 

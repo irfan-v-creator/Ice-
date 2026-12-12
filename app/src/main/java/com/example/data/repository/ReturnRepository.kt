@@ -600,8 +600,12 @@ class ReturnRepository(
     val invoiceBatches = batchDao.getBatchesByPurchaseInvoiceSync(purchaseInvoiceId)
     val previousReturned = purchaseReturnDao.getReturnedItemsForInvoiceSync(purchaseInvoiceId)
 
+    val returnedByOrigItem = mutableMapOf<Long, Int>()
     val returnedByKey = mutableMapOf<Pair<Long, String>, Int>()
     for (prev in previousReturned) {
+      prev.originalPurchaseInvoiceItemId?.let { origId ->
+        returnedByOrigItem[origId] = (returnedByOrigItem[origId] ?: 0) + prev.quantityPieces
+      }
       val key = prev.productId to prev.batchNumberSnapshot
       returnedByKey[key] = (returnedByKey[key] ?: 0) + prev.quantityPieces
     }
@@ -626,7 +630,7 @@ class ReturnRepository(
       } ?: throw IllegalStateException("Batch '${origItem.batchNumber}' not found for purchase item #${origItem.id}")
 
       val key = origItem.productId to origItem.batchNumber
-      val alreadyRet = returnedByKey[key] ?: 0
+      val alreadyRet = maxOf(origItem.returnedQuantityPieces, returnedByOrigItem[origItem.id] ?: returnedByKey[key] ?: 0)
       val totalInFlight = (inFlightByKey[key] ?: 0) + req.quantityPieces
       val remainingPurchasedReturnable = (origItem.quantityPieces - alreadyRet).coerceAtLeast(0)
       if (totalInFlight > remainingPurchasedReturnable) {
@@ -644,7 +648,7 @@ class ReturnRepository(
       val itemState = itemStateMap.getOrPut(origItem.id) {
         MutablePurchaseItemReturnState(
           entity = origItem,
-          returnedQty = maxOf(origItem.returnedQuantityPieces, alreadyRet),
+          returnedQty = alreadyRet,
           returnedCreditPaise = origItem.returnedCreditAmountPaise
         )
       }

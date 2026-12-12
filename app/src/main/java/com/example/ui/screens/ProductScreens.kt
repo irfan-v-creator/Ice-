@@ -131,7 +131,7 @@ fun ProductListScreen(
         .fillMaxSize()
         .background(FigmaBackground)
         .padding(padding)
-        .padding(horizontal = 24.dp, vertical = 16.dp)
+        .padding(horizontal = 16.dp, vertical = 12.dp)
     ) {
       // Search Bar (White background, Line border)
       OutlinedTextField(
@@ -562,6 +562,12 @@ fun AddEditProductDialog(
     } else null
   }
 
+  val initialSnapshot = remember(formState.id, formState.isLoadingDetails) {
+    if (formState.isLoadingDetails) null else formState.copy(errorMessage = null, isSaving = false, isLoadingDetails = false)
+  }
+  val hasUnsavedChanges = initialSnapshot != null &&
+    formState.copy(errorMessage = null, isSaving = false, isLoadingDetails = false) != initialSnapshot
+
   FullScreenFormModal(
     title = if (formState.id == 0L) "Add New Product" else "Edit Product",
     subtitle = "Product details, unit prices & supplier costs",
@@ -573,6 +579,7 @@ fun AddEditProductDialog(
     primaryEnabled = !formState.isSaving && !formState.isLoadingDetails,
     primaryTestTag = "save_product_btn",
     modalTestTag = "product_form_modal",
+    hasUnsavedChanges = hasUnsavedChanges,
     onDismiss = onDismiss,
     onPrimaryClick = onSave
   ) {

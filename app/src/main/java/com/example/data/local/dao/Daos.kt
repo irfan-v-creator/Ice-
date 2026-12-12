@@ -126,6 +126,9 @@ interface ProductSupplierDao {
   suspend fun delete(relation: ProductSupplierEntity)
 
   @Query("SELECT * FROM product_suppliers ORDER BY id ASC")
+  fun getAll(): Flow<List<ProductSupplierEntity>>
+
+  @Query("SELECT * FROM product_suppliers ORDER BY id ASC")
   suspend fun getAllSync(): List<ProductSupplierEntity>
 }
 
@@ -214,6 +217,9 @@ interface CustomerProductPriceDao {
 
   @Query("DELETE FROM customer_product_prices WHERE customerId = :customerId")
   suspend fun deleteAllForCustomer(customerId: Long)
+
+  @Query("SELECT * FROM customer_product_prices ORDER BY id ASC")
+  fun getAll(): Flow<List<CustomerProductPriceEntity>>
 
   @Query("SELECT * FROM customer_product_prices ORDER BY id ASC")
   suspend fun getAllSync(): List<CustomerProductPriceEntity>
@@ -448,6 +454,9 @@ interface PurchaseInvoiceItemDao {
 
   @Query("SELECT * FROM purchase_invoice_items WHERE id = :id LIMIT 1")
   suspend fun getByIdSync(id: Long): PurchaseInvoiceItemEntity?
+
+  @Query("SELECT * FROM purchase_invoice_items ORDER BY id ASC")
+  fun observeAllItems(): Flow<List<PurchaseInvoiceItemEntity>>
 
   @Query("SELECT * FROM purchase_invoice_items ORDER BY id ASC")
   suspend fun getAllItemsSync(): List<PurchaseInvoiceItemEntity>

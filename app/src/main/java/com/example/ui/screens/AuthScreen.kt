@@ -18,8 +18,10 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AcUnit
 import androidx.compose.material.icons.filled.CloudDone
@@ -44,13 +46,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.example.ui.auth.AuthUiResult
 import com.example.ui.auth.GoogleSignInManager
 import com.example.ui.theme.FigmaBackground
@@ -59,7 +59,6 @@ import com.example.ui.theme.FigmaLine
 import com.example.ui.theme.FigmaMuted
 import com.example.ui.theme.FigmaNavy
 import com.example.ui.theme.FigmaRed
-import com.example.ui.theme.FigmaSoftTeal
 import com.example.ui.theme.FigmaTeal
 import com.example.ui.theme.FigmaWhite
 import com.google.firebase.auth.FirebaseUser
@@ -87,14 +86,11 @@ fun AuthScreen(
   Box(
     modifier = modifier
       .fillMaxSize()
-      .background(
-        Brush.verticalGradient(
-          colors = listOf(FigmaSoftTeal, FigmaBackground, FigmaWhite)
-        )
-      )
+      .background(FigmaBackground)
       .statusBarsPadding()
       .navigationBarsPadding()
-      .padding(horizontal = 24.dp, vertical = 24.dp)
+      .verticalScroll(rememberScrollState())
+      .padding(horizontal = 20.dp, vertical = 24.dp)
       .testTag("auth_screen"),
     contentAlignment = Alignment.Center
   ) {
@@ -132,7 +128,7 @@ fun AuthScreen(
           color = FigmaNavy
         )
         Text(
-          text = "Wholesale Ice Cream Distribution & Ledger",
+          text = "Wholesale Ice Cream Distribution & Accounts",
           style = MaterialTheme.typography.bodyMedium,
           color = FigmaMuted,
           textAlign = TextAlign.Center
@@ -152,31 +148,31 @@ fun AuthScreen(
           verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
           Text(
-            text = "Sign in to Your Business Workspace",
+            text = "Sign in to Your Business Account",
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.Bold,
             color = FigmaInk
           )
 
           Row(
-            verticalAlignment = Alignment.CenterVertically,
+            verticalAlignment = Alignment.Top,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
           ) {
             Icon(Icons.Default.CloudDone, contentDescription = null, tint = FigmaTeal)
             Text(
-              text = "All 25 local SQLite ledgers, batches, returns, notes & audit trails remain stored offline and sync privately to your Cloud Firestore account.",
+              text = "All your bills, stock batches, customer balances, supplier dues, and reports stay safely saved on this device even without internet.",
               style = MaterialTheme.typography.bodySmall,
               color = FigmaMuted
             )
           }
 
           Row(
-            verticalAlignment = Alignment.CenterVertically,
+            verticalAlignment = Alignment.Top,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
           ) {
             Icon(Icons.Default.Shield, contentDescription = null, tint = FigmaNavy)
             Text(
-              text = "Protected by Google Sign-In and user-scoped Cloud Firestore Zero-Trust Security Rules.",
+              text = "Protected by your Google Account so your business data stays private and separate.",
               style = MaterialTheme.typography.bodySmall,
               color = FigmaMuted
             )
@@ -193,8 +189,8 @@ fun AuthScreen(
             ) {
               Text(
                 text = err,
+                style = MaterialTheme.typography.bodySmall,
                 color = FigmaRed,
-                fontSize = 12.sp,
                 modifier = Modifier.padding(12.dp)
               )
             }
@@ -231,7 +227,7 @@ fun AuthScreen(
             shape = RoundedCornerShape(12.dp),
             modifier = Modifier
               .fillMaxWidth()
-              .defaultMinSize(minHeight = 50.dp)
+              .defaultMinSize(minHeight = 52.dp)
               .testTag("google_sign_in_button")
           ) {
             if (isSigningIn) {

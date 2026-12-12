@@ -61,6 +61,31 @@ object PaymentAllocationEngine {
   }
 
   /**
+   * Computes local midnight (00:00:00.000) for the given timestamp so due-date comparisons
+   * operate strictly at calendar-day granularity rather than sub-day clock time.
+   */
+  fun startOfLocalDayMillis(timestampMillis: Long): Long {
+    val cal = java.util.Calendar.getInstance()
+    cal.timeInMillis = timestampMillis
+    cal.set(java.util.Calendar.HOUR_OF_DAY, 0)
+    cal.set(java.util.Calendar.MINUTE, 0)
+    cal.set(java.util.Calendar.SECOND, 0)
+    cal.set(java.util.Calendar.MILLISECOND, 0)
+    return cal.timeInMillis
+  }
+
+  /**
+   * An invoice is overdue only if it has a valid dueDate strictly prior to the start of the
+   * reference calendar day (same-day due invoices are NEVER considered overdue).
+   */
+  fun isInvoiceOverdueAsOf(
+    dueDateMillis: Long,
+    asOfDateMillis: Long = System.currentTimeMillis()
+  ): Boolean {
+    return dueDateMillis > 0L && dueDateMillis < startOfLocalDayMillis(asOfDateMillis)
+  }
+
+  /**
    * Assesses whether adding net unpaid exposure for a party exceeds configured credit limit.
    * A credit limit <= 0 means no limit configured.
    */

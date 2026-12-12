@@ -3,6 +3,7 @@ package com.example.ui.screens
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,10 +16,13 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.History
@@ -31,10 +35,13 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
@@ -46,6 +53,7 @@ import androidx.compose.material3.TabRowDefaults.tabIndicatorOffset
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -60,6 +68,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogProperties
 import com.example.domain.engine.SubledgerCalculationEngine
 import com.example.domain.model.ProductBatch
 import com.example.domain.model.StockMovement
@@ -78,6 +87,7 @@ import com.example.ui.theme.FigmaTeal
 import com.example.ui.theme.FigmaWhite
 import com.example.ui.viewmodel.InventoryViewModel
 import com.example.ui.viewmodel.ProductStockSummary
+import com.example.ui.viewmodel.StockAlertFilter
 
 @Composable
 fun InventoryStockScreen(
@@ -108,7 +118,7 @@ fun InventoryStockScreen(
         .fillMaxSize()
         .background(FigmaBackground)
         .padding(padding)
-        .padding(horizontal = 24.dp, vertical = 12.dp)
+        .padding(horizontal = 16.dp, vertical = 12.dp)
         .testTag("inventory_screen"),
       verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
@@ -220,6 +230,44 @@ fun InventoryStockScreen(
       }
 
       if (state.selectedTab == 0) {
+        // Alert filter chips (All / Low Stock / Expiring Soon / Expired Stock)
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+          horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+          StockAlertFilter.entries.forEach { filter ->
+            val selected = state.alertFilter == filter
+            val chipLabel = when (filter) {
+              StockAlertFilter.ALL -> filter.label
+              StockAlertFilter.LOW_STOCK -> "${filter.label} (${state.lowStockItemCount})"
+              StockAlertFilter.EXPIRING_SOON -> "${filter.label} (${state.expiringBatchCount})"
+              StockAlertFilter.EXPIRED -> "${filter.label} (${state.expiredBatchCount})"
+            }
+            FilterChip(
+              selected = selected,
+              onClick = { viewModel.setAlertFilter(filter) },
+              label = { Text(chipLabel, maxLines = 1) },
+              colors = FilterChipDefaults.filterChipColors(
+                selectedContainerColor = FigmaSoftTeal,
+                selectedLabelColor = FigmaTeal,
+                containerColor = FigmaWhite,
+                labelColor = FigmaInk
+              ),
+              border = FilterChipDefaults.filterChipBorder(
+                borderColor = FigmaLine,
+                selectedBorderColor = FigmaTeal,
+                enabled = true,
+                selected = selected
+              ),
+              modifier = Modifier
+                .defaultMinSize(minHeight = 48.dp)
+                .testTag("inventory_filter_${filter.name}")
+            )
+          }
+        }
+
         // Search Input
         OutlinedTextField(
           value = state.searchQuery,
@@ -242,8 +290,12 @@ fun InventoryStockScreen(
         if (state.stockSummaries.isEmpty()) {
           EmptyStateView(
             icon = Icons.Default.Inventory2,
-            title = "No Inventory Found",
-            message = "Receive purchases from suppliers to track batches and FEFO stock levels."
+            title = if (state.alertFilter == StockAlertFilter.ALL) "No Inventory Found" else "No ${state.alertFilter.label} Items",
+            message = if (state.alertFilter == StockAlertFilter.ALL) {
+              "Receive purchases from suppliers to track batches and FEFO stock levels."
+            } else {
+              "No stocked products currently match the ${state.alertFilter.label} filter."
+            }
           )
         } else {
           LazyColumn(
@@ -283,8 +335,13 @@ fun InventoryStockScreen(
   // Stock Adjustment Dialog
   showAdjustmentDialog?.let { batch ->
     val adjustIdemKey = rememberSaveable(batch.id) { UUID.randomUUID().toString() }
+    var restorableManualRemovalPieces by remember(batch.id) { mutableStateOf(0) }
+    LaunchedEffect(batch.id) {
+      restorableManualRemovalPieces = viewModel.getRestorableManualRemovalPieces(batch.id)
+    }
     StockAdjustmentDialog(
       batch = batch,
+      restorableManualRemovalPieces = restorableManualRemovalPieces,
       isAdjusting = isAdjusting,
       onDismiss = { showAdjustmentDialog = null },
       onConfirm = { pieces, reason, onError ->
@@ -480,6 +537,7 @@ fun StockMovementCard(movement: StockMovement) {
 @Composable
 fun StockAdjustmentDialog(
   batch: ProductBatch,
+  restorableManualRemovalPieces: Int = 0,
   isAdjusting: Boolean = false,
   onDismiss: () -> Unit,
   onConfirm: (Int, String, (String) -> Unit) -> Unit
@@ -491,7 +549,13 @@ fun StockAdjustmentDialog(
 
   AlertDialog(
     onDismissRequest = onDismiss,
+    properties = DialogProperties(usePlatformDefaultWidth = false),
     containerColor = FigmaWhite,
+    shape = RoundedCornerShape(16.dp),
+    modifier = Modifier
+      .fillMaxWidth(0.94f)
+      .widthIn(max = 500.dp)
+      .testTag("stock_adjustment_dialog"),
     title = {
       Text(
         text = "Stock Adjustment · ${batch.batchNumber}",
@@ -501,19 +565,30 @@ fun StockAdjustmentDialog(
       )
     },
     text = {
-      Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+      ) {
         Surface(
           shape = RoundedCornerShape(8.dp),
           color = FigmaSoftTeal,
           modifier = Modifier.fillMaxWidth()
         ) {
-          Text(
-            text = "Current Batch Stock: ${batch.currentQuantityPieces} pieces",
-            style = MaterialTheme.typography.bodyMedium,
-            fontWeight = FontWeight.SemiBold,
-            color = FigmaInk,
-            modifier = Modifier.padding(10.dp)
-          )
+          Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+              text = "Current Batch Stock: ${batch.currentQuantityPieces} pieces",
+              style = MaterialTheme.typography.bodyMedium,
+              fontWeight = FontWeight.SemiBold,
+              color = FigmaInk
+            )
+            Text(
+              text = "Restorable manual-removal pool: $restorableManualRemovalPieces pcs",
+              style = MaterialTheme.typography.bodySmall,
+              color = FigmaMuted
+            )
+          }
         }
 
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -527,6 +602,7 @@ fun StockAdjustmentDialog(
             modifier = Modifier
               .weight(1f)
               .defaultMinSize(minHeight = 48.dp)
+              .testTag("stock_adjust_reduce_btn")
           ) {
             Text("Reduce (-)")
           }
@@ -541,8 +617,32 @@ fun StockAdjustmentDialog(
             modifier = Modifier
               .weight(1f)
               .defaultMinSize(minHeight = 48.dp)
+              .testTag("stock_adjust_add_btn")
           ) {
             Text("Add (+)")
+          }
+        }
+
+        if (isAddition) {
+          val canRestore = restorableManualRemovalPieces > 0
+          Surface(
+            shape = RoundedCornerShape(8.dp),
+            color = if (canRestore) FigmaSoftTeal else FigmaAmber.copy(alpha = 0.12f),
+            modifier = Modifier
+              .fillMaxWidth()
+              .border(1.dp, if (canRestore) FigmaTeal.copy(alpha = 0.4f) else FigmaAmber.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
+              .testTag("stock_adjustment_policy_banner")
+          ) {
+            Text(
+              text = if (canRestore) {
+                "Up to $restorableManualRemovalPieces pcs of prior manual reductions can be restored at historical cost."
+              } else {
+                "Unbacked surplus additions (0 pcs restorable pool) are blocked by policy. Receive new stock via Purchase Invoice or Free Stock (₹0)."
+              },
+              style = MaterialTheme.typography.bodySmall,
+              color = FigmaInk,
+              modifier = Modifier.padding(10.dp)
+            )
           }
         }
 
@@ -552,14 +652,18 @@ fun StockAdjustmentDialog(
           label = { Text("Quantity (Pieces) *") },
           keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
           singleLine = true,
-          modifier = Modifier.fillMaxWidth()
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("stock_adjust_qty_input")
         )
 
         OutlinedTextField(
           value = reasonInput,
           onValueChange = { reasonInput = it; errorText = null },
           label = { Text("Reason (e.g. damaged, physical count) *") },
-          modifier = Modifier.fillMaxWidth()
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("stock_adjust_reason_input")
         )
 
         FormErrorBanner(errorMessage = errorText, testTagValue = "stock_adjustment_error")
@@ -591,17 +695,20 @@ fun StockAdjustmentDialog(
         },
         enabled = !isAdjusting,
         colors = ButtonDefaults.buttonColors(containerColor = FigmaTeal, contentColor = FigmaWhite),
-        modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+        modifier = Modifier
+          .defaultMinSize(minHeight = 48.dp)
+          .testTag("confirm_stock_adjustment_btn")
       ) {
         Text(if (isAdjusting) "Applying..." else "Apply Adjustment")
       }
     },
     dismissButton = {
-      TextButton(
+      OutlinedButton(
         onClick = onDismiss,
+        shape = RoundedCornerShape(10.dp),
         modifier = Modifier.defaultMinSize(minHeight = 48.dp)
       ) {
-        Text("Cancel", color = FigmaMuted)
+        Text("Cancel", color = FigmaInk, fontWeight = FontWeight.Medium)
       }
     }
   )

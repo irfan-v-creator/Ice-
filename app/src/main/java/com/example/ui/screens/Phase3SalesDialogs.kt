@@ -21,12 +21,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardReturn
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CalendarToday
 import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.KeyboardReturn
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -64,13 +64,17 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
 import com.example.data.repository.InvoiceLifecycleRepository
 import com.example.data.repository.ReturnRepository
+import com.example.domain.engine.CostAllocationEngine
 import com.example.domain.engine.PaymentAllocationEngine
+import com.example.domain.engine.PricingResolutionEngine
 import com.example.domain.engine.SubledgerCalculationEngine
 import com.example.domain.engine.UnitConversionEngine
 import com.example.domain.model.Customer
 import com.example.domain.model.DiscountType
 import com.example.domain.model.InvoiceCancellationPaymentMode
 import com.example.domain.model.InvoiceStatus
+import com.example.domain.model.NoteStatus
+import com.example.domain.model.PackSizeProvenance
 import com.example.domain.model.PaymentMethod
 import com.example.domain.model.Product
 import com.example.domain.model.ProductUnit
@@ -259,7 +263,7 @@ fun SalesInvoiceDetailDialog(
 
         Text(text = "Line Items (${detail.items.size})", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = FigmaInk)
         detail.items.forEach { item ->
-          val returnedQty = detail.returnedQtyByProductId[item.productId] ?: 0
+          val returnedQty = maxOf(item.returnedQuantityPieces, detail.returnedQtyByInvoiceItemId[item.id] ?: 0)
           Surface(
             shape = RoundedCornerShape(8.dp),
             color = FigmaWhite,
@@ -276,13 +280,19 @@ fun SalesInvoiceDetailDialog(
             ) {
               Column(modifier = Modifier.weight(1f)) {
                 Text(
-                  text = item.productNameSnapshot.ifBlank { "Product #${item.productId}" },
+                  text = item.productNameSnapshot.ifBlank { "Product #${item.productId}" } +
+                    if (item.batchId > 0L) " [Batch #${item.batchId}]" else "",
                   fontWeight = FontWeight.SemiBold,
                   fontSize = 12.sp,
                   color = FigmaInk
                 )
+                val rateSuffix = if (item.logicalUnitType != UnitType.PIECE) {
+                  "${item.logicalUnitQuantity} ${item.logicalUnitType.shortName} (${item.quantityPieces} pcs) @ ${SubledgerCalculationEngine.formatPaise(item.logicalUnitRatePaise)}/${item.logicalUnitType.shortName}"
+                } else {
+                  "${item.unitQuantity} ${item.unitType.shortName} (${item.quantityPieces} pcs) @ ${SubledgerCalculationEngine.formatPaise(item.unitPricePaise)}/pc"
+                }
                 Text(
-                  text = "${item.unitQuantity} ${item.unitType.shortName} (${item.quantityPieces} pcs) @ ${SubledgerCalculationEngine.formatPaise(item.unitPricePaise)}/pc",
+                  text = rateSuffix,
                   fontSize = 11.sp,
                   color = FigmaMuted
                 )
@@ -290,7 +300,7 @@ fun SalesInvoiceDetailDialog(
                   Text(text = "Line Discount: -${SubledgerCalculationEngine.formatPaise(item.itemDiscountPaise)}", fontSize = 10.sp, color = FigmaAmber)
                 }
                 if (returnedQty > 0) {
-                  Text(text = "Returned on invoice: $returnedQty pcs", fontSize = 10.sp, color = FigmaNavy)
+                  Text(text = "Returned on line: $returnedQty pcs", fontSize = 10.sp, color = FigmaNavy)
                 }
               }
               Text(
@@ -408,7 +418,7 @@ fun SalesInvoiceDetailDialog(
                 .defaultMinSize(minHeight = 48.dp)
                 .testTag("sales_detail_return_btn")
             ) {
-              Icon(Icons.Default.KeyboardReturn, contentDescription = null, modifier = Modifier.size(16.dp))
+              Icon(Icons.AutoMirrored.Filled.KeyboardReturn, contentDescription = null, modifier = Modifier.size(16.dp))
               Spacer(Modifier.width(4.dp))
               Text("Return", fontSize = 12.sp)
             }
@@ -463,13 +473,18 @@ fun DetailAmountRow(
 }
 
 private data class EditSalesLineState(
+  val lineGroupId: String,
   val productId: Long,
   val productName: String,
   val unitType: UnitType,
   val unitQuantityText: String,
-  val pricePerPieceText: String,
+  val unitRateText: String,
   val itemDiscountText: String,
-  val productUnit: ProductUnit?
+  val productUnit: ProductUnit?,
+  val piecesPerBoxSnapshot: Int? = null,
+  val boxesPerCartonSnapshot: Int? = null,
+  val packSizeProvenance: PackSizeProvenance? = null,
+  val isHistoricalLine: Boolean = false
 )
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -516,23 +531,40 @@ fun EditSalesInvoiceDialog(
   val unitCache = remember { mutableStateMapOf<Long, ProductUnit?>() }
   val editLines = remember { mutableStateListOf<EditSalesLineState>() }
 
-  LaunchedEffect(inv.id) {
-    val aggregated = detail.items.groupBy { it.productId }
-    aggregated.forEach { (prodId, itemsForProd) ->
-      val unit = onGetProductUnit(prodId)
-      unitCache[prodId] = unit
-      val first = itemsForProd.first()
-      val totalPcs = itemsForProd.sumOf { it.quantityPieces }
-      val totalLineDisc = itemsForProd.sumOf { it.itemDiscountPaise }
+  LaunchedEffect(inv.id, inv.revisionVersion) {
+    editLines.clear()
+    val grouped = detail.items.groupBy { it.lineGroupId.ifBlank { "LEGACY_${it.id}" } }
+    grouped.forEach { (groupKey, itemsForGroup) ->
+      val first = itemsForGroup.first()
+      val unit = onGetProductUnit(first.productId)
+      unitCache[first.productId] = unit
+      val initUnitType = first.logicalUnitType
+      val totalPieces = itemsForGroup.sumOf { it.quantityPieces }
+      val initUnitQty = if (initUnitType != UnitType.PIECE && first.logicalUnitQuantity > 0) {
+        first.logicalUnitQuantity
+      } else {
+        totalPieces
+      }
+      val initUnitRate = when {
+        initUnitType != UnitType.PIECE -> first.logicalUnitRatePaise
+        first.unitType == UnitType.PIECE && first.unitRatePaise > 0L -> first.unitRatePaise
+        else -> first.unitPricePaise
+      }
+      val totalLineDisc = itemsForGroup.sumOf { it.itemDiscountPaise }
       editLines.add(
         EditSalesLineState(
-          productId = prodId,
-          productName = first.productNameSnapshot.ifBlank { products.find { it.id == prodId }?.name ?: "Product #$prodId" },
-          unitType = UnitType.PIECE,
-          unitQuantityText = totalPcs.toString(),
-          pricePerPieceText = SubledgerCalculationEngine.formatPaiseForInput(first.unitPricePaise),
+          lineGroupId = groupKey,
+          productId = first.productId,
+          productName = first.productNameSnapshot.ifBlank { products.find { it.id == first.productId }?.name ?: "Product #${first.productId}" },
+          unitType = initUnitType,
+          unitQuantityText = initUnitQty.toString(),
+          unitRateText = SubledgerCalculationEngine.formatPaiseForInput(initUnitRate),
           itemDiscountText = SubledgerCalculationEngine.formatPaiseForInput(totalLineDisc),
-          productUnit = unit
+          productUnit = unit,
+          piecesPerBoxSnapshot = first.piecesPerBoxSnapshot,
+          boxesPerCartonSnapshot = first.boxesPerCartonSnapshot,
+          packSizeProvenance = first.packSizeProvenance,
+          isHistoricalLine = true
         )
       )
     }
@@ -540,22 +572,57 @@ fun EditSalesInvoiceDialog(
 
   var addProductId by remember { mutableStateOf(products.firstOrNull()?.id ?: 0L) }
 
-  fun computeLinePieces(line: EditSalesLineState): Int {
-    val qty = line.unitQuantityText.trim().toIntOrNull() ?: 0
-    if (qty <= 0) return 0
-    val unit = line.productUnit ?: unitCache[line.productId]
+  fun effectivePiecesPerBox(line: EditSalesLineState): Int? {
+    if (line.packSizeProvenance == PackSizeProvenance.UNAVAILABLE_LEGACY && line.piecesPerBoxSnapshot == null) {
+      return null
+    }
+    return line.piecesPerBoxSnapshot?.takeIf { it > 0 }
+      ?: (line.productUnit ?: unitCache[line.productId])?.piecesPerBox?.takeIf { it > 0 }
+  }
+
+  fun effectiveBoxesPerCarton(line: EditSalesLineState): Int? {
+    if (line.packSizeProvenance == PackSizeProvenance.UNAVAILABLE_LEGACY && line.boxesPerCartonSnapshot == null) {
+      return null
+    }
+    return line.boxesPerCartonSnapshot?.takeIf { it > 0 }
+      ?: (line.productUnit ?: unitCache[line.productId])?.boxesPerCarton?.takeIf { it > 0 }
+  }
+
+  fun hasUnavailablePackConversion(line: EditSalesLineState): Boolean {
     return when (line.unitType) {
-      UnitType.PIECE -> qty
-      UnitType.BOX -> qty * (unit?.piecesPerBox ?: 1)
-      UnitType.CARTON -> qty * ((unit?.piecesPerBox ?: 1) * (unit?.boxesPerCarton ?: 1))
+      UnitType.PIECE -> false
+      UnitType.BOX -> effectivePiecesPerBox(line) == null
+      UnitType.CARTON -> effectivePiecesPerBox(line) == null || effectiveBoxesPerCarton(line) == null
     }
   }
 
+  fun computeLinePieces(line: EditSalesLineState): Int {
+    val qty = line.unitQuantityText.trim().toIntOrNull() ?: 0
+    if (qty <= 0) return 0
+    return when (line.unitType) {
+      UnitType.PIECE -> qty
+      UnitType.BOX -> {
+        val ppb = effectivePiecesPerBox(line) ?: return 0
+        runCatching { Math.multiplyExact(qty, ppb) }.getOrDefault(0)
+      }
+      UnitType.CARTON -> {
+        val ppb = effectivePiecesPerBox(line) ?: return 0
+        val bpc = effectiveBoxesPerCarton(line) ?: return 0
+        runCatching { Math.multiplyExact(qty, Math.multiplyExact(ppb, bpc)) }.getOrDefault(0)
+      }
+    }
+  }
+
+  fun computeLineGrossPaise(line: EditSalesLineState): Long {
+    val unitQty = line.unitQuantityText.trim().toIntOrNull()?.coerceAtLeast(0) ?: 0
+    val rate = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(line.unitRateText, allowNegative = false, allowEmptyAsZero = true) ?: 0L
+    return runCatching { Math.multiplyExact(unitQty.toLong(), rate) }.getOrDefault(0L)
+  }
+
   val subtotalPaise = editLines.sumOf { line ->
-    val pcs = computeLinePieces(line)
-    val rate = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(line.pricePerPieceText, allowNegative = false, allowEmptyAsZero = true) ?: 0L
+    val gross = computeLineGrossPaise(line)
     val disc = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(line.itemDiscountText, allowNegative = false, allowEmptyAsZero = true) ?: 0L
-    (pcs.toLong() * rate - disc).coerceAtLeast(0L)
+    (gross - disc).coerceAtLeast(0L)
   }
   val discRaw = when (discountType) {
     DiscountType.NONE -> 0L
@@ -563,7 +630,12 @@ fun EditSalesInvoiceDialog(
     DiscountType.PERCENT -> runCatching { SubledgerCalculationEngine.parsePercentToBasisPoints(discountValueText) }.getOrDefault(0L)
   }
   val chargesPaise = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(additionalChargesText, allowNegative = false, allowEmptyAsZero = true) ?: 0L
-  val computedTotals = SubledgerCalculationEngine.computeInvoiceTotals(subtotalPaise, discountType, discRaw, chargesPaise)
+  val previewDiscRaw = when (discountType) {
+    DiscountType.NONE -> 0L
+    DiscountType.FLAT -> discRaw.coerceIn(0L, subtotalPaise)
+    DiscountType.PERCENT -> discRaw.coerceIn(0L, 10_000L)
+  }
+  val computedTotals = SubledgerCalculationEngine.computeInvoiceTotals(subtotalPaise, discountType, previewDiscRaw, chargesPaise)
   val excessPaidPaise = (inv.paidAmountPaise - computedTotals.totalAmountPaise).coerceAtLeast(0L)
 
   LaunchedEffect(excessPaidPaise) {
@@ -575,39 +647,80 @@ fun EditSalesInvoiceDialog(
   }
 
   val currentCustomer = customers.find { it.id == selectedCustomerId }
+  val activeLinkedNotes = remember(detail.notesList) { detail.notesList.filter { it.status != NoteStatus.CANCELLED } }
+  val hasLifecycleConflict = detail.returns.isNotEmpty() || activeLinkedNotes.isNotEmpty()
+  val hasLegacyPackIssue = editLines.any { hasUnavailablePackConversion(it) }
 
   FullScreenFormModal(
     title = "Edit Sales Invoice #${inv.invoiceNumber}",
     subtitle = currentCustomer?.shopName ?: partyNameSnapshot,
     primaryButtonText = if (isSubmitting) "Updating..." else "Save Changes",
-    primaryEnabled = !isSubmitting,
+    primaryEnabled = !isSubmitting && editLines.isNotEmpty(),
     primaryTestTag = "confirm_edit_sales_btn",
     modalTestTag = "edit_sales_dialog",
     onDismiss = onDismiss,
     onPrimaryClick = {
+      if (hasLifecycleConflict) {
+        localError = "Cannot edit invoice after returns or active credit/debit notes exist."
+        return@FullScreenFormModal
+      }
       if (editReason.isBlank()) {
         localError = "Mandatory edit reason is required."
         return@FullScreenFormModal
       }
+      if (discountType == DiscountType.FLAT && discRaw > subtotalPaise) {
+        localError = "Flat discount cannot exceed invoice subtotal."
+        return@FullScreenFormModal
+      }
+      if (discountType == DiscountType.PERCENT && discRaw !in 0L..10_000L) {
+        localError = "Percentage discount must be between 0% and 100%."
+        return@FullScreenFormModal
+      }
       val reqLines = mutableListOf<InvoiceLifecycleRepository.EditSalesLineRequest>()
       for (l in editLines) {
+        if (hasUnavailablePackConversion(l)) {
+          localError = "Historical packaging snapshot is unavailable for '${l.productName}' (${l.unitType.displayName}). Cannot safely compute piece conversion."
+          return@FullScreenFormModal
+        }
+        val uQty = l.unitQuantityText.trim().toIntOrNull()
         val pcs = computeLinePieces(l)
-        val rate = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(l.pricePerPieceText, allowNegative = false, allowEmptyAsZero = false)
+        val uRate = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(l.unitRateText, allowNegative = false, allowEmptyAsZero = true)
         val disc = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(l.itemDiscountText, allowNegative = false, allowEmptyAsZero = true) ?: 0L
-        if (pcs <= 0 || rate == null || rate < 0L) {
+        if (uQty == null || uQty <= 0 || pcs <= 0 || uRate == null || uRate < 0L) {
           localError = "Each line item must have positive quantity and valid rate."
           return@FullScreenFormModal
         }
+        val gross = try {
+          Math.multiplyExact(uQty.toLong(), uRate)
+        } catch (_: ArithmeticException) {
+          localError = "Line amount overflow for '${l.productName}'."
+          return@FullScreenFormModal
+        }
+        if (disc > gross) {
+          localError = "Line discount cannot exceed gross amount for '${l.productName}'."
+          return@FullScreenFormModal
+        }
+        val effPpb = if (l.unitType != UnitType.PIECE) effectivePiecesPerBox(l) else l.piecesPerBoxSnapshot
+        val effBpc = if (l.unitType == UnitType.CARTON) effectiveBoxesPerCarton(l) else l.boxesPerCartonSnapshot
+        val derivedPiecePrice = if (pcs > 0) gross / pcs.toLong() else uRate
         reqLines.add(
           InvoiceLifecycleRepository.EditSalesLineRequest(
             productId = l.productId,
             productNameSnapshot = l.productName,
             quantityPieces = pcs,
-            unitPricePaise = rate,
+            unitPricePaise = derivedPiecePrice,
             unitType = l.unitType,
-            unitQuantity = l.unitQuantityText.trim().toIntOrNull() ?: pcs,
-            unitRatePaise = rate,
-            itemDiscountPaise = disc
+            unitQuantity = uQty,
+            unitRatePaise = uRate,
+            itemDiscountPaise = disc,
+            isLogicalUnitRateExplicit = (l.unitType != UnitType.PIECE),
+            piecesPerBoxSnapshot = effPpb,
+            boxesPerCartonSnapshot = effBpc,
+            packSizeProvenance = when {
+              l.unitType == UnitType.PIECE -> PackSizeProvenance.NOT_APPLICABLE_PIECE
+              l.packSizeProvenance == PackSizeProvenance.UNAVAILABLE_LEGACY -> PackSizeProvenance.UNAVAILABLE_LEGACY
+              else -> PackSizeProvenance.EXACT_V6
+            }
           )
         )
       }
@@ -643,6 +756,42 @@ fun EditSalesInvoiceDialog(
       onSubmit(req) { localError = it }
     }
   ) {
+    if (hasLifecycleConflict) {
+      Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = FigmaRed.copy(alpha = 0.09f),
+        modifier = Modifier
+          .fillMaxWidth()
+          .border(1.dp, FigmaRed.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+          .testTag("edit_sales_lifecycle_block_banner")
+      ) {
+        Text(
+          text = "Editing is blocked because this invoice already has recorded returns or active credit/debit notes.",
+          fontSize = 12.sp,
+          color = FigmaRed,
+          fontWeight = FontWeight.Medium,
+          modifier = Modifier.padding(10.dp)
+        )
+      }
+    }
+    if (hasLegacyPackIssue) {
+      Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = FigmaAmber.copy(alpha = 0.14f),
+        modifier = Modifier
+          .fillMaxWidth()
+          .border(1.dp, FigmaAmber.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
+          .testTag("edit_sales_legacy_pack_guard_banner")
+      ) {
+        Text(
+          text = "One or more historical lines lack packaging conversion snapshots (legacy V5 record). Pack ratios will not be fabricated; use Return or Cancel Bill if conversion is needed.",
+          fontSize = 12.sp,
+          color = FigmaInk,
+          fontWeight = FontWeight.Medium,
+          modifier = Modifier.padding(10.dp)
+        )
+      }
+    }
     FormSectionCard(title = "Customer Account & Billing Snapshot") {
       EntitySearchSelectorField(
         label = "Customer Account (Mode B Transfer or Keep)",
@@ -689,26 +838,45 @@ fun EditSalesInvoiceDialog(
       badgeText = "${editLines.size} items"
     ) {
       editLines.forEachIndexed { idx, line ->
+        val unitQty = line.unitQuantityText.trim().toIntOrNull()?.coerceAtLeast(0) ?: 0
         val pcs = computeLinePieces(line)
-        val rate = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(line.pricePerPieceText, allowNegative = false, allowEmptyAsZero = true) ?: 0L
+        val gross = computeLineGrossPaise(line)
         val disc = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(line.itemDiscountText, allowNegative = false, allowEmptyAsZero = true) ?: 0L
-        val netLine = (pcs.toLong() * rate - disc).coerceAtLeast(0L)
+        val netLine = (gross - disc).coerceAtLeast(0L)
+        val effPpb = effectivePiecesPerBox(line)
+        val effBpc = effectiveBoxesPerCarton(line)
         Surface(
           shape = RoundedCornerShape(10.dp),
           color = FigmaWhite,
           modifier = Modifier
             .fillMaxWidth()
             .border(1.dp, FigmaLine, RoundedCornerShape(10.dp))
+            .testTag("edit_sales_line_card_$idx")
         ) {
           Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-              Text(
-                text = "${line.productName} ($pcs pcs = ${SubledgerCalculationEngine.formatPaise(netLine)})",
-                fontWeight = FontWeight.Bold,
-                fontSize = 12.sp,
-                color = FigmaInk,
-                modifier = Modifier.weight(1f)
-              )
+              Column(modifier = Modifier.weight(1f)) {
+                Text(
+                  text = "${line.productName} ($unitQty ${line.unitType.shortName} = $pcs pcs • ${SubledgerCalculationEngine.formatPaise(netLine)})",
+                  fontWeight = FontWeight.Bold,
+                  fontSize = 12.sp,
+                  color = FigmaInk
+                )
+                if (line.unitType != UnitType.PIECE) {
+                  val snapInfo = if (effPpb != null) {
+                    val bpcSuffix = if (line.unitType == UnitType.CARTON) " • ${effBpc ?: "?"} boxes/ctn" else ""
+                    "Pack: $effPpb pcs/box$bpcSuffix"
+                  } else {
+                    "Pack snapshot unavailable"
+                  }
+                  val eqPerPiece = if (pcs > 0) netLine / pcs.toLong() else 0L
+                  Text(
+                    text = "$snapInfo • ~${SubledgerCalculationEngine.formatPaise(eqPerPiece)}/pc",
+                    fontSize = 10.sp,
+                    color = if (hasUnavailablePackConversion(line)) FigmaRed else FigmaMuted
+                  )
+                }
+              }
               if (editLines.size > 1) {
                 IconButton(
                   onClick = { editLines.removeAt(idx) },
@@ -722,37 +890,97 @@ fun EditSalesInvoiceDialog(
               UnitType.values().forEach { ut ->
                 FilterChip(
                   selected = line.unitType == ut,
-                  onClick = { editLines[idx] = line.copy(unitType = ut) },
+                  onClick = {
+                    if (ut == line.unitType) return@FilterChip
+                    val curUnit = line.productUnit ?: unitCache[line.productId]
+                    if (line.isHistoricalLine && line.packSizeProvenance == PackSizeProvenance.UNAVAILABLE_LEGACY && ut != UnitType.PIECE && line.piecesPerBoxSnapshot == null) {
+                      localError = "Cannot convert legacy item '${line.productName}' to ${ut.displayName} without historical pack snapshot."
+                      return@FilterChip
+                    }
+                    val ppb = line.piecesPerBoxSnapshot?.takeIf { it > 0 } ?: curUnit?.piecesPerBox?.takeIf { it > 0 }
+                    val bpc = line.boxesPerCartonSnapshot?.takeIf { it > 0 } ?: curUnit?.boxesPerCarton?.takeIf { it > 0 }
+                    if ((ut == UnitType.BOX && ppb == null) || (ut == UnitType.CARTON && (ppb == null || bpc == null))) {
+                      localError = "Pack ratio is not configured for '${line.productName}' (${ut.displayName})."
+                      return@FilterChip
+                    }
+                    val newRateText = if (!line.isHistoricalLine) {
+                      val prod = products.find { it.id == line.productId }
+                      if (prod != null) {
+                        runCatching {
+                          SubledgerCalculationEngine.formatPaiseForInput(
+                            PricingResolutionEngine.resolveCustomerUnitPrice(prod, curUnit, null, ut).ratePaise
+                          )
+                        }.getOrDefault(line.unitRateText)
+                      } else line.unitRateText
+                    } else {
+                      val curRatePaise = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(line.unitRateText, allowNegative = false, allowEmptyAsZero = true)
+                      if (curRatePaise != null && ppb != null) {
+                        val factorFrom = when (line.unitType) {
+                          UnitType.PIECE -> 1L
+                          UnitType.BOX -> ppb.toLong()
+                          UnitType.CARTON -> ppb.toLong() * (bpc ?: 1).toLong()
+                        }
+                        val factorTo = when (ut) {
+                          UnitType.PIECE -> 1L
+                          UnitType.BOX -> ppb.toLong()
+                          UnitType.CARTON -> ppb.toLong() * (bpc ?: 1).toLong()
+                        }
+                        val pieceEquiv = curRatePaise / factorFrom
+                        val converted = if (factorTo >= factorFrom) {
+                          runCatching { Math.multiplyExact(curRatePaise, factorTo / factorFrom) }.getOrDefault(curRatePaise)
+                        } else {
+                          runCatching { Math.multiplyExact(pieceEquiv, factorTo) }.getOrDefault(curRatePaise)
+                        }
+                        SubledgerCalculationEngine.formatPaiseForInput(converted)
+                      } else line.unitRateText
+                    }
+                    localError = null
+                    editLines[idx] = line.copy(
+                      unitType = ut,
+                      unitRateText = newRateText,
+                      piecesPerBoxSnapshot = ppb ?: line.piecesPerBoxSnapshot,
+                      boxesPerCartonSnapshot = bpc ?: line.boxesPerCartonSnapshot,
+                      packSizeProvenance = if (ut == UnitType.PIECE) PackSizeProvenance.NOT_APPLICABLE_PIECE else PackSizeProvenance.EXACT_V6
+                    )
+                  },
                   label = { Text(ut.displayName, fontSize = 12.sp) },
                   colors = FilterChipDefaults.filterChipColors(selectedContainerColor = FigmaSoftTeal, selectedLabelColor = FigmaTeal),
-                  modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                  modifier = Modifier
+                    .defaultMinSize(minHeight = 48.dp)
+                    .testTag("edit_sales_unit_${idx}_${ut.name}")
                 )
               }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
               OutlinedTextField(
                 value = line.unitQuantityText,
-                onValueChange = { editLines[idx] = line.copy(unitQuantityText = it) },
+                onValueChange = { editLines[idx] = line.copy(unitQuantityText = it); localError = null },
                 label = { Text("Qty (${line.unitType.shortName})") },
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 singleLine = true,
-                modifier = Modifier.weight(1f)
+                modifier = Modifier
+                  .weight(1f)
+                  .testTag("edit_sales_qty_$idx")
               )
               OutlinedTextField(
-                value = line.pricePerPieceText,
-                onValueChange = { editLines[idx] = line.copy(pricePerPieceText = it) },
-                label = { Text("Rate ₹/pc") },
+                value = line.unitRateText,
+                onValueChange = { editLines[idx] = line.copy(unitRateText = it); localError = null },
+                label = { Text("Rate ₹/${line.unitType.shortName}") },
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                 singleLine = true,
-                modifier = Modifier.weight(1f)
+                modifier = Modifier
+                  .weight(1f)
+                  .testTag("edit_sales_rate_$idx")
               )
               OutlinedTextField(
                 value = line.itemDiscountText,
-                onValueChange = { editLines[idx] = line.copy(itemDiscountText = it) },
+                onValueChange = { editLines[idx] = line.copy(itemDiscountText = it); localError = null },
                 label = { Text("Disc ₹") },
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                 singleLine = true,
-                modifier = Modifier.weight(1f)
+                modifier = Modifier
+                  .weight(1f)
+                  .testTag("edit_sales_disc_$idx")
               )
             }
           }
@@ -775,13 +1003,18 @@ fun EditSalesInvoiceDialog(
               unitCache[picked.id] = unit
               editLines.add(
                 EditSalesLineState(
+                  lineGroupId = "NEW_${picked.id}_${System.nanoTime()}",
                   productId = picked.id,
                   productName = picked.name,
                   unitType = UnitType.PIECE,
                   unitQuantityText = "1",
-                  pricePerPieceText = SubledgerCalculationEngine.formatPaiseForInput(picked.defaultSellingPricePaise),
+                  unitRateText = SubledgerCalculationEngine.formatPaiseForInput(picked.defaultSellingPricePaise),
                   itemDiscountText = "0",
-                  productUnit = unit
+                  productUnit = unit,
+                  piecesPerBoxSnapshot = unit?.piecesPerBox,
+                  boxesPerCartonSnapshot = unit?.boxesPerCarton,
+                  packSizeProvenance = PackSizeProvenance.NOT_APPLICABLE_PIECE,
+                  isHistoricalLine = false
                 )
               )
             }
@@ -1008,11 +1241,47 @@ fun SalesReturnDialog(
       onSubmit(lines, settlement, refundMethod, reason, notes) { error = it }
     }
   ) {
+    if (detail.invoice.additionalChargesPaise > 0L) {
+      Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = FigmaSoftTeal,
+        modifier = Modifier
+          .fillMaxWidth()
+          .border(1.dp, FigmaLine, RoundedCornerShape(10.dp))
+          .testTag("sales_return_charges_notice")
+      ) {
+        Text(
+          text = "Note: Invoice extra charges (${SubledgerCalculationEngine.formatPaise(detail.invoice.additionalChargesPaise)}) are not automatically refunded on item returns.",
+          fontSize = 11.sp,
+          color = FigmaInk,
+          modifier = Modifier.padding(10.dp)
+        )
+      }
+    }
+
+    var previewCreditPaise = 0L
     FormSectionCard(title = "Items to Return", badgeText = "${detail.items.size} items") {
       detail.items.forEach { item ->
-        val prevRet = detail.returnedQtyByProductId[item.productId] ?: 0
+        val prevRet = maxOf(item.returnedQuantityPieces, detail.returnedQtyByInvoiceItemId[item.id] ?: 0)
         val remaining = (item.quantityPieces - prevRet).coerceAtLeast(0)
         val cond = condByItemId[item.id] ?: ReturnCondition.RESELLABLE
+        val enteredQty = qtyByItemId[item.id]?.trim()?.toIntOrNull() ?: 0
+        val lineEst = if (enteredQty in 1..remaining && item.quantityPieces > 0) {
+          runCatching {
+            CostAllocationEngine.computeSalesReturnLine(
+              originalQuantityPieces = item.quantityPieces,
+              previouslyReturnedPieces = prevRet,
+              returnQuantityPieces = enteredQty,
+              netRefundableLineTotalPaise = item.netRefundableLineTotalPaise,
+              previouslyReturnedCreditAmountPaise = item.returnedCreditAmountPaise,
+              allocatedCogsPaise = item.allocatedCogsPaise,
+              previouslyReturnedTotalCogsConsumedPaise = item.returnedTotalCogsConsumedPaise,
+              condition = cond
+            ).returnCreditPaise
+          }.getOrDefault(0L)
+        } else 0L
+        previewCreditPaise += lineEst
+
         Surface(
           shape = RoundedCornerShape(10.dp),
           color = FigmaWhite,
@@ -1022,10 +1291,16 @@ fun SalesReturnDialog(
         ) {
           Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(
-              text = "${item.productNameSnapshot.ifBlank { "Product #${item.productId}" }} (Max returnable: $remaining pcs)",
+              text = "${item.productNameSnapshot.ifBlank { "Product #${item.productId}" }} [Batch #${item.batchId}] (Max returnable: $remaining pcs)",
               fontWeight = FontWeight.SemiBold,
               fontSize = 13.sp,
               color = FigmaInk
+            )
+            Text(
+              text = "Net Refundable Line Total: ${SubledgerCalculationEngine.formatPaise(item.netRefundableLineTotalPaise)}" +
+                if (prevRet > 0) " • Already returned: $prevRet pcs" else "",
+              fontSize = 11.sp,
+              color = FigmaMuted
             )
             OutlinedTextField(
               value = qtyByItemId[item.id] ?: "",
@@ -1033,8 +1308,18 @@ fun SalesReturnDialog(
               label = { Text("Return Pieces (0 to $remaining)") },
               keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
               singleLine = true,
-              modifier = Modifier.fillMaxWidth()
+              modifier = Modifier
+                .fillMaxWidth()
+                .testTag("sales_return_qty_${item.id}")
             )
+            if (lineEst > 0L) {
+              Text(
+                text = "Discount-adjusted credit: ${SubledgerCalculationEngine.formatPaise(lineEst)}",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = FigmaTeal
+              )
+            }
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
               ReturnCondition.values().forEach { rc ->
                 FilterChip(
@@ -1042,10 +1327,31 @@ fun SalesReturnDialog(
                   onClick = { condByItemId[item.id] = rc },
                   label = { Text(rc.displayName, fontSize = 12.sp) },
                   colors = FilterChipDefaults.filterChipColors(selectedContainerColor = FigmaSoftTeal, selectedLabelColor = FigmaTeal),
-                  modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                  modifier = Modifier
+                    .defaultMinSize(minHeight = 48.dp)
+                    .testTag("sales_return_cond_${item.id}_${rc.name}")
                 )
               }
             }
+          }
+        }
+      }
+      if (previewCreditPaise > 0L) {
+        Surface(
+          shape = RoundedCornerShape(8.dp),
+          color = FigmaSoftTeal,
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("sales_return_preview_total")
+        ) {
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween
+          ) {
+            Text("Estimated Net Return Credit", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = FigmaInk)
+            Text(SubledgerCalculationEngine.formatPaise(previewCreditPaise), fontWeight = FontWeight.Bold, fontSize = 13.sp, color = FigmaTeal)
           }
         }
       }
@@ -1059,7 +1365,9 @@ fun SalesReturnDialog(
             onClick = { settlement = st },
             label = { Text(st.displayName, fontSize = 12.sp) },
             colors = FilterChipDefaults.filterChipColors(selectedContainerColor = FigmaSoftTeal, selectedLabelColor = FigmaTeal),
-            modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+            modifier = Modifier
+              .defaultMinSize(minHeight = 48.dp)
+              .testTag("sales_return_settlement_${st.name}")
           )
         }
       }
@@ -1114,73 +1422,62 @@ fun CancelInvoiceDialog(
   var mode by remember { mutableStateOf(InvoiceCancellationPaymentMode.CONVERT_TO_ADVANCE) }
   var error by remember { mutableStateOf<String?>(null) }
 
-  AlertDialog(
-    onDismissRequest = onDismiss,
-    containerColor = FigmaWhite,
-    title = { Text("Cancel #$invoiceNumber?", fontWeight = FontWeight.Bold, color = FigmaRed) },
-    text = {
-      Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text(
-          text = "Invoice will be permanently soft-cancelled ($partyLabel). Its number will never be reused.",
-          fontSize = 12.sp,
-          color = FigmaInk
-        )
-        if (paidAmountPaise > 0L) {
-          Text(
-            text = "Active Paid Amount: ${SubledgerCalculationEngine.formatPaise(paidAmountPaise)}",
-            fontWeight = FontWeight.Bold,
-            fontSize = 12.sp,
-            color = FigmaAmber
-          )
-          InvoiceCancellationPaymentMode.values().forEach { opt ->
-            Row(
-              verticalAlignment = Alignment.CenterVertically,
-              modifier = Modifier
-                .fillMaxWidth()
-                .defaultMinSize(minHeight = 48.dp)
-                .clickable { mode = opt }
-                .background(if (mode == opt) FigmaSoftTeal else FigmaWhite, RoundedCornerShape(8.dp))
-                .border(1.dp, if (mode == opt) FigmaTeal else FigmaLine, RoundedCornerShape(8.dp))
-                .padding(horizontal = 12.dp, vertical = 10.dp)
-            ) {
-              Text(text = opt.displayName, fontSize = 12.sp, fontWeight = if (mode == opt) FontWeight.Bold else FontWeight.Normal, color = FigmaInk)
-            }
-          }
-        }
-        OutlinedTextField(
-          value = reason,
-          onValueChange = { reason = it; error = null },
-          label = { Text("Mandatory Cancellation Reason *") },
+  com.example.ui.components.IceTrackAdaptiveDialog(
+    title = "Cancel #$invoiceNumber?",
+    onDismiss = onDismiss,
+    isDestructive = true,
+    dialogTestTag = "cancel_invoice_dialog",
+    confirmButtonText = if (isSubmitting) "Cancelling..." else "Cancel Invoice",
+    confirmEnabled = !isSubmitting,
+    confirmTestTag = "confirm_cancel_invoice_btn",
+    onConfirm = {
+      if (reason.isBlank()) {
+        error = "Cancellation reason is mandatory."
+        return@IceTrackAdaptiveDialog
+      }
+      onConfirm(reason, mode) { error = it }
+    },
+    dismissButtonText = "Keep Active"
+  ) {
+    com.example.ui.components.IceTrackWarningBanner(
+      message = "This bill will be permanently cancelled for $partyLabel. Its bill number cannot be reused.",
+      isError = true
+    )
+    if (paidAmountPaise > 0L) {
+      Text(
+        text = "Amount Already Paid: ${SubledgerCalculationEngine.formatPaise(paidAmountPaise)}",
+        fontWeight = FontWeight.Bold,
+        fontSize = 14.sp,
+        color = FigmaAmber
+      )
+      InvoiceCancellationPaymentMode.values().forEach { opt ->
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
           modifier = Modifier
             .fillMaxWidth()
-            .testTag("cancel_invoice_reason_input")
-        )
-        FormErrorBanner(errorMessage = error, testTagValue = "cancel_invoice_error")
+            .defaultMinSize(minHeight = 48.dp)
+            .clickable { mode = opt }
+            .background(if (mode == opt) FigmaSoftTeal else FigmaWhite, RoundedCornerShape(8.dp))
+            .border(1.dp, if (mode == opt) FigmaTeal else FigmaLine, RoundedCornerShape(8.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp)
+        ) {
+          Text(
+            text = opt.displayName,
+            fontSize = 13.sp,
+            fontWeight = if (mode == opt) FontWeight.Bold else FontWeight.Normal,
+            color = FigmaInk
+          )
+        }
       }
-    },
-    confirmButton = {
-      Button(
-        onClick = {
-          if (reason.isBlank()) {
-            error = "Cancellation reason is mandatory."
-            return@Button
-          }
-          onConfirm(reason, mode) { error = it }
-        },
-        enabled = !isSubmitting,
-        colors = ButtonDefaults.buttonColors(containerColor = FigmaRed, contentColor = FigmaWhite),
-        modifier = Modifier
-          .defaultMinSize(minHeight = 48.dp)
-          .testTag("confirm_cancel_invoice_btn")
-      ) {
-        Text(if (isSubmitting) "Cancelling..." else "Cancel Invoice")
-      }
-    },
-    dismissButton = {
-      TextButton(
-        onClick = onDismiss,
-        modifier = Modifier.defaultMinSize(minHeight = 48.dp)
-      ) { Text("Keep Active", color = FigmaMuted) }
     }
-  )
+    OutlinedTextField(
+      value = reason,
+      onValueChange = { reason = it; error = null },
+      label = { Text("Reason for Cancellation *") },
+      modifier = Modifier
+        .fillMaxWidth()
+        .testTag("cancel_invoice_reason_input")
+    )
+    FormErrorBanner(errorMessage = error, testTagValue = "cancel_invoice_error")
+  }
 }

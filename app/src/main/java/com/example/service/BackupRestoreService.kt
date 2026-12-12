@@ -74,8 +74,24 @@ data class BackupValidationResult(
   val auditLogCount: Int = 0,
   val baselineCount: Int = 0,
   val adjustmentEventCount: Int = 0,
-  val operationCount: Int = 0
+  val operationCount: Int = 0,
+  val exportedAt: Long = 0L
 )
+
+data class LocalOverwriteConflictStatus(
+  val hasLocalData: Boolean,
+  val hasNewerLocalDataThanBackup: Boolean,
+  val latestLocalTimestampMillis: Long,
+  val backupExportedAtMillis: Long,
+  val localSalesCount: Int,
+  val localPurchaseCount: Int,
+  val localAuditLogCount: Int
+)
+
+class NewerLocalDataOverwriteException(
+  val conflictStatus: LocalOverwriteConflictStatus,
+  override val message: String
+) : IllegalStateException(message)
 
 object BackupRestoreService {
 
@@ -700,6 +716,7 @@ object BackupRestoreService {
 
       val salesReturnsCount = arraySize("sales_returns")
       val purchaseReturnsCount = arraySize("purchase_returns")
+      val exportedAt = (root["exportedAt"] as? Number)?.toLong() ?: 0L
 
       BackupValidationResult(
         isValid = true,
@@ -716,11 +733,64 @@ object BackupRestoreService {
         auditLogCount = arraySize("financial_audit_logs"),
         baselineCount = arraySize("financial_invoice_baselines"),
         adjustmentEventCount = arraySize("financial_adjustment_events"),
-        operationCount = arraySize("financial_operations")
+        operationCount = arraySize("financial_operations"),
+        exportedAt = exportedAt
       )
     } catch (e: Exception) {
       BackupValidationResult(false, 0, 0, 0, 0, 0, "Malformed JSON: ${e.message}")
     }
+  }
+
+  /**
+   * Inspects local database records and timestamps against a backup's [backupExportedAtMillis]
+   * so the UI/caller can warn and require explicit user confirmation before overwriting newer data.
+   */
+  fun checkLocalOverwriteConflict(
+    db: IceTrackDatabase,
+    backupExportedAtMillis: Long
+  ): LocalOverwriteConflictStatus {
+    val readableDb = db.openHelper.readableDatabase
+    fun queryScalarLong(sql: String): Long {
+      return readableDb.query(sql).use { cursor ->
+        if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0) else 0L
+      }
+    }
+    val localSalesCount = queryScalarLong("SELECT COUNT(*) FROM sales_invoices").toInt()
+    val localPurchaseCount = queryScalarLong("SELECT COUNT(*) FROM purchase_invoices").toInt()
+    val localAuditCount = queryScalarLong("SELECT COUNT(*) FROM financial_audit_logs").toInt()
+    val localProductCount = queryScalarLong("SELECT COUNT(*) FROM products").toInt()
+    val localCustomerCount = queryScalarLong("SELECT COUNT(*) FROM customers").toInt()
+    val localSupplierCount = queryScalarLong("SELECT COUNT(*) FROM suppliers").toInt()
+    val hasLocalData = localSalesCount > 0 || localPurchaseCount > 0 || localAuditCount > 0 ||
+      localProductCount > 0 || localCustomerCount > 0 || localSupplierCount > 0
+
+    val latestTimestamp = listOf(
+      queryScalarLong("SELECT COALESCE(MAX(updatedAt), 0) FROM sales_invoices"),
+      queryScalarLong("SELECT COALESCE(MAX(updatedAt), 0) FROM purchase_invoices"),
+      queryScalarLong("SELECT COALESCE(MAX(createdAt), 0) FROM expenses"),
+      queryScalarLong("SELECT COALESCE(MAX(createdAt), 0) FROM financial_audit_logs"),
+      queryScalarLong("SELECT COALESCE(MAX(createdAt), 0) FROM subledger_entries"),
+      queryScalarLong("SELECT COALESCE(MAX(createdAt), 0) FROM sales_returns"),
+      queryScalarLong("SELECT COALESCE(MAX(createdAt), 0) FROM purchase_returns"),
+      queryScalarLong("SELECT COALESCE(MAX(createdAt), 0) FROM products"),
+      queryScalarLong("SELECT COALESCE(MAX(createdAt), 0) FROM customers"),
+      queryScalarLong("SELECT COALESCE(MAX(createdAt), 0) FROM suppliers")
+    ).maxOrNull() ?: 0L
+
+    val hasNewerLocalData = hasLocalData && (
+      (backupExportedAtMillis > 0L && latestTimestamp > backupExportedAtMillis) ||
+        (backupExportedAtMillis <= 0L && latestTimestamp > 0L)
+      )
+
+    return LocalOverwriteConflictStatus(
+      hasLocalData = hasLocalData,
+      hasNewerLocalDataThanBackup = hasNewerLocalData,
+      latestLocalTimestampMillis = latestTimestamp,
+      backupExportedAtMillis = backupExportedAtMillis,
+      localSalesCount = localSalesCount,
+      localPurchaseCount = localPurchaseCount,
+      localAuditLogCount = localAuditCount
+    )
   }
 
   /**
@@ -731,11 +801,22 @@ object BackupRestoreService {
     db: IceTrackDatabase,
     jsonString: String,
     reason: String = "Full database restore from backup",
-    mutationGate: SessionMutationGate? = null
+    mutationGate: SessionMutationGate? = null,
+    blockIfLocalDataIsNewerWithoutConfirmation: Boolean = false,
+    confirmedOverwriteNewerLocalData: Boolean = false
   ): BackupValidationResult = guardSessionMutation(mutationGate) {
     val validation = validateBackupJson(jsonString)
     if (!validation.isValid) {
       throw IllegalArgumentException(validation.errorMessage ?: "Invalid backup JSON")
+    }
+    if (blockIfLocalDataIsNewerWithoutConfirmation && !confirmedOverwriteNewerLocalData) {
+      val conflict = checkLocalOverwriteConflict(db, validation.exportedAt)
+      if (conflict.hasNewerLocalDataThanBackup) {
+        throw NewerLocalDataOverwriteException(
+          conflictStatus = conflict,
+          message = "Restore blocked: local database contains newer data (${conflict.localSalesCount} sales, ${conflict.localPurchaseCount} purchases) modified after backup timestamp. Explicit overwrite confirmation is required."
+        )
+      }
     }
 
     val root = StrictJson.parseObject(jsonString)

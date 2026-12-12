@@ -350,11 +350,11 @@ class Phase2ASafetyCorrectionsTest {
     } catch (_: IdempotencyPayloadConflictException) {
     }
 
-    // Expense softDelete idempotency
+    // Expense softDelete idempotency (same-day cleanup permitted; prior-day blocked by Phase 2F guard)
     val expId = expenseRepo.recordExpense(
       category = ExpenseCategory.VEHICLE_FUEL,
       amountPaise = 300L,
-      expenseDate = now,
+      expenseDate = System.currentTimeMillis(),
       paymentMethod = PaymentMethod.CASH,
       referenceNumber = "EXP-1",
       notes = "Fuel",

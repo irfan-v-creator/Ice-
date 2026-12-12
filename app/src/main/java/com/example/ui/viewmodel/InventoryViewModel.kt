@@ -20,6 +20,13 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
+enum class StockAlertFilter(val label: String) {
+  ALL("All Stock"),
+  LOW_STOCK("Low Stock"),
+  EXPIRING_SOON("Expiring Soon"),
+  EXPIRED("Expired Stock")
+}
+
 data class ProductStockSummary(
   val product: Product,
   val unit: ProductUnit?,
@@ -27,7 +34,8 @@ data class ProductStockSummary(
   val batches: List<ProductBatch>,
   val isLowStock: Boolean,
   val hasExpiredStock: Boolean,
-  val nearExpiryBatchCount: Int
+  val nearExpiryBatchCount: Int,
+  val expiredBatchCount: Int = 0
 )
 
 data class InventoryUiState(
@@ -38,8 +46,10 @@ data class InventoryUiState(
   val expiredStockValuePaise: Long = 0L,
   val lowStockItemCount: Int = 0,
   val expiringBatchCount: Int = 0,
+  val expiredBatchCount: Int = 0,
   val searchQuery: String = "",
-  val selectedTab: Int = 0 // 0: Stock by Product, 1: Batches & Expiry, 2: Movement History
+  val selectedTab: Int = 0, // 0: Stock by Product, 1: Movement History
+  val alertFilter: StockAlertFilter = StockAlertFilter.ALL
 )
 
 class InventoryViewModel(
@@ -53,24 +63,27 @@ class InventoryViewModel(
   private val _selectedTab = MutableStateFlow(0)
   val selectedTab = _selectedTab.asStateFlow()
 
+  private val _alertFilter = MutableStateFlow(StockAlertFilter.ALL)
+  val alertFilter: StateFlow<StockAlertFilter> = _alertFilter.asStateFlow()
+
   private val _isAdjusting = MutableStateFlow(false)
   val isAdjusting: StateFlow<Boolean> = _isAdjusting.asStateFlow()
 
   val uiState: StateFlow<InventoryUiState> = combine(
-    productRepo.allActiveProducts,
+    productRepo.allProductsIncludingArchived,
     inventoryRepo.allStockedBatches,
     inventoryRepo.recentMovements,
-    _searchQuery,
-    _selectedTab
-  ) { products, allBatches, movements, query, tab ->
+    combine(_searchQuery, _selectedTab, _alertFilter) { query, tab, filter -> Triple(query, tab, filter) }
+  ) { allProducts, allBatches, movements, (query, tab, filter) ->
     val now = System.currentTimeMillis()
     val batchesByProduct = allBatches.groupBy { it.productId }
+    val visibleProducts = allProducts.filter { it.isActive || it.id in batchesByProduct.keys }
 
-    val summaries = products.map { product ->
+    val summaries = visibleProducts.map { product ->
       val batches = batchesByProduct[product.id] ?: emptyList()
       val totalPieces = batches.sumOf { it.currentQuantityPieces }
-      val isLowStock = FefoInventoryEngine.isProductLowStock(product, batches, now)
-      val hasExpired = batches.any { it.expiryDate <= now }
+      val isLowStock = product.isActive && FefoInventoryEngine.isProductLowStock(product, batches, now)
+      val expiredBatches = FefoInventoryEngine.getExpiredBatches(batches, now)
       val nearExpiryCount = FefoInventoryEngine.getExpiringBatches(batches, 7, now).size
 
       ProductStockSummary(
@@ -79,15 +92,23 @@ class InventoryViewModel(
         totalPiecesInStock = totalPieces,
         batches = batches,
         isLowStock = isLowStock,
-        hasExpiredStock = hasExpired,
-        nearExpiryBatchCount = nearExpiryCount
+        hasExpiredStock = expiredBatches.isNotEmpty(),
+        nearExpiryBatchCount = nearExpiryCount,
+        expiredBatchCount = expiredBatches.size
       )
     }
 
+    val alertFilteredSummaries = when (filter) {
+      StockAlertFilter.ALL -> summaries.filter { it.product.isActive }
+      StockAlertFilter.LOW_STOCK -> summaries.filter { it.isLowStock }
+      StockAlertFilter.EXPIRING_SOON -> summaries.filter { it.nearExpiryBatchCount > 0 }
+      StockAlertFilter.EXPIRED -> summaries.filter { it.hasExpiredStock }
+    }
+
     val filteredSummaries = if (query.isBlank()) {
-      summaries
+      alertFilteredSummaries
     } else {
-      summaries.filter {
+      alertFilteredSummaries.filter {
         it.product.name.contains(query, ignoreCase = true) ||
         it.product.sku.contains(query, ignoreCase = true) ||
         it.product.category.contains(query, ignoreCase = true)
@@ -96,7 +117,8 @@ class InventoryViewModel(
 
     val valuation = FefoInventoryEngine.calculateInventoryValuation(allBatches, now)
     val lowStockCount = summaries.count { it.isLowStock }
-    val totalExpiring = summaries.sumOf { it.nearExpiryBatchCount }
+    val totalExpiring = FefoInventoryEngine.getExpiringBatches(allBatches, 7, now).size
+    val totalExpired = FefoInventoryEngine.getExpiredBatches(allBatches, now).size
 
     InventoryUiState(
       stockSummaries = filteredSummaries,
@@ -106,8 +128,10 @@ class InventoryViewModel(
       expiredStockValuePaise = valuation.expiredValuePaise,
       lowStockItemCount = lowStockCount,
       expiringBatchCount = totalExpiring,
+      expiredBatchCount = totalExpired,
       searchQuery = query,
-      selectedTab = tab
+      selectedTab = tab,
+      alertFilter = filter
     )
   }.stateIn(
     scope = viewModelScope,
@@ -121,6 +145,14 @@ class InventoryViewModel(
 
   fun setSelectedTab(tab: Int) {
     _selectedTab.value = tab
+  }
+
+  fun setAlertFilter(filter: StockAlertFilter) {
+    _alertFilter.value = filter
+  }
+
+  suspend fun getRestorableManualRemovalPieces(batchId: Long): Int {
+    return inventoryRepo.getRestorableManualRemovalPiecesSync(batchId)
   }
 
   fun adjustStock(

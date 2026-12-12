@@ -33,6 +33,9 @@ class ExportDocumentServiceTest {
   @get:Rule
   val tempFolder = TemporaryFolder()
 
+  @get:Rule
+  val testPdfBackendRule = TestPdfBackendRule()
+
   private val dayMillis = 86_400_000L
 
   private fun assertValidXlsx(file: File, expectedSheetNames: List<String>, expectedTextSnippets: List<String>) {

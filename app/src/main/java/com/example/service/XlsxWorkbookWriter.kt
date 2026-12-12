@@ -148,7 +148,7 @@ object XlsxWorkbookWriter {
     <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
     <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
       <numFmts count="2">
-        <numFmt numFmtId="164" formatCode="[&gt;=10000000]&quot;₹&quot;##\,##\,##\,##0.00;[&gt;=100000]&quot;₹&quot;##\,##\,##0.00;&quot;₹&quot;##,##0.00"/>
+        <numFmt numFmtId="164" formatCode="[&lt;0]-&quot;₹&quot;##,##0.00;[&gt;=100000]&quot;₹&quot;##\,##\,##0.00;&quot;₹&quot;##,##0.00"/>
         <numFmt numFmtId="165" formatCode="##,##0"/>
       </numFmts>
       <fonts count="5">

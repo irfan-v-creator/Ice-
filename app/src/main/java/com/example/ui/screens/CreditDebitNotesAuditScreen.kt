@@ -824,57 +824,48 @@ private fun ReasonMethodActionDialog(
   var reason by remember { mutableStateOf("") }
   var error by remember { mutableStateOf<String?>(null) }
 
-  AlertDialog(
-    onDismissRequest = onDismiss,
-    containerColor = FigmaWhite,
-    title = { Text(title, fontWeight = FontWeight.Bold, color = FigmaInk) },
-    text = {
-      Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(subtitle, fontSize = 12.sp, color = FigmaMuted)
-        if (showMethod) {
-          FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            PaymentMethod.values().forEach { pm ->
-              FilterChip(
-                selected = method == pm,
-                onClick = { method = pm },
-                label = { Text(pm.displayName, fontSize = 12.sp) },
-                colors = FilterChipDefaults.filterChipColors(selectedContainerColor = FigmaSoftTeal, selectedLabelColor = FigmaTeal),
-                modifier = Modifier.defaultMinSize(minHeight = 48.dp)
-              )
-            }
-          }
-        }
-        if (showReferenceField) {
-          OutlinedTextField(value = refNo, onValueChange = { refNo = it }, label = { Text("Reference / Transaction #") }, modifier = Modifier.fillMaxWidth())
-        }
-        OutlinedTextField(
-          value = reason,
-          onValueChange = { reason = it; error = null },
-          label = { Text("Mandatory Reason *") },
-          modifier = Modifier.fillMaxWidth()
-        )
-        FormErrorBanner(errorMessage = error, testTagValue = "action_dialog_error")
+  com.example.ui.components.IceTrackAdaptiveDialog(
+    title = title,
+    onDismiss = onDismiss,
+    confirmButtonText = if (isBusy) "Saving..." else confirmLabel,
+    confirmEnabled = !isBusy,
+    onConfirm = {
+      if (reason.isBlank()) {
+        error = "Mandatory reason is required."
+        return@IceTrackAdaptiveDialog
       }
+      onConfirm(method, refNo, reason) { error = it }
     },
-    confirmButton = {
-      Button(
-        onClick = {
-          if (reason.isBlank()) {
-            error = "Mandatory reason is required."
-            return@Button
-          }
-          onConfirm(method, refNo, reason) { error = it }
-        },
-        enabled = !isBusy,
-        colors = ButtonDefaults.buttonColors(containerColor = FigmaTeal, contentColor = FigmaWhite),
-        modifier = Modifier.defaultMinSize(minHeight = 48.dp)
-      ) { Text(if (isBusy) "Saving..." else confirmLabel) }
-    },
-    dismissButton = {
-      TextButton(
-        onClick = onDismiss,
-        modifier = Modifier.defaultMinSize(minHeight = 48.dp)
-      ) { Text("Close", color = FigmaMuted) }
+    dismissButtonText = "Close"
+  ) {
+    Text(subtitle, style = MaterialTheme.typography.bodySmall, color = FigmaMuted)
+    if (showMethod) {
+      FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        PaymentMethod.values().forEach { pm ->
+          FilterChip(
+            selected = method == pm,
+            onClick = { method = pm },
+            label = { Text(pm.displayName, style = MaterialTheme.typography.labelMedium) },
+            colors = FilterChipDefaults.filterChipColors(selectedContainerColor = FigmaSoftTeal, selectedLabelColor = FigmaNavy),
+            modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+          )
+        }
+      }
     }
-  )
+    if (showReferenceField) {
+      OutlinedTextField(
+        value = refNo,
+        onValueChange = { refNo = it },
+        label = { Text("Reference / Transaction #") },
+        modifier = Modifier.fillMaxWidth()
+      )
+    }
+    OutlinedTextField(
+      value = reason,
+      onValueChange = { reason = it; error = null },
+      label = { Text("Reason *") },
+      modifier = Modifier.fillMaxWidth()
+    )
+    FormErrorBanner(errorMessage = error, testTagValue = "action_dialog_error")
+  }
 }

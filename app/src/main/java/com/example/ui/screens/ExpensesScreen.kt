@@ -20,9 +20,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ReceiptLong
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.ReceiptLong
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
@@ -110,7 +110,7 @@ fun ExpensesScreen(
         .fillMaxSize()
         .background(FigmaBackground)
         .padding(padding)
-        .padding(horizontal = 24.dp, vertical = 12.dp)
+        .padding(horizontal = 16.dp, vertical = 12.dp)
         .testTag("expenses_screen"),
       verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
@@ -141,7 +141,7 @@ fun ExpensesScreen(
 
       if (expenses.isEmpty()) {
         EmptyStateView(
-          icon = Icons.Default.ReceiptLong,
+          icon = Icons.AutoMirrored.Filled.ReceiptLong,
           title = "No Expenses Logged",
           message = "Record distribution fuel, vehicle repairs, dry ice, and cold storage bills to track net business profitability."
         )
@@ -272,13 +272,16 @@ fun RecordExpenseDialog(
   var notesInput by remember { mutableStateOf("") }
   var errorMessage by remember { mutableStateOf<String?>(null) }
 
+  val hasUnsavedChanges = amountInput.isNotBlank() || referenceInput.isNotBlank() || notesInput.isNotBlank()
+
   FullScreenFormModal(
     title = "Record Business Expense",
-    subtitle = "Log operating costs for accurate P&L tracking",
+    subtitle = "Log operating costs for accurate profit tracking",
     primaryButtonText = if (isSubmitting) "Saving..." else "Save Expense",
     primaryEnabled = !isSubmitting,
     primaryTestTag = "save_expense_btn",
     modalTestTag = "record_expense_modal",
+    hasUnsavedChanges = hasUnsavedChanges,
     onDismiss = onDismiss,
     onPrimaryClick = {
       val paise = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(

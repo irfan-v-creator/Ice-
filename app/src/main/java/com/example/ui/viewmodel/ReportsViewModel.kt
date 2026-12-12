@@ -8,25 +8,40 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.repository.CustomerRepository
 import com.example.data.repository.ExpenseRepository
 import com.example.data.repository.InventoryRepository
+import com.example.data.repository.InvoiceLifecycleRepository
 import com.example.data.repository.ProductRepository
 import com.example.data.repository.PurchaseRepository
+import com.example.data.repository.RefundRepository
 import com.example.data.repository.ReturnRepository
 import com.example.data.repository.SalesRepository
 import com.example.data.repository.SubledgerRepository
 import com.example.data.repository.SupplierRepository
+import com.example.domain.engine.AdjustmentEventReportLine
+import com.example.domain.engine.AuthoritativePeriodReport
 import com.example.domain.engine.BusinessReportEngine
+import com.example.domain.engine.CashFlowPeriodSummary
 import com.example.domain.engine.FefoInventoryEngine
+import com.example.domain.engine.LegacyDataLimitations
 import com.example.domain.engine.ProductSalesPerformance
 import com.example.domain.engine.ProfitLossSummary
+import com.example.domain.engine.PurchasePeriodSummary
 import com.example.domain.engine.ShopSalesPerformance
 import com.example.domain.engine.SupplierPurchaseSummary
 import com.example.domain.model.Customer
 import com.example.domain.model.Expense
+import com.example.domain.model.FinancialAdjustmentEvent
+import com.example.domain.model.FinancialInvoiceBaseline
 import com.example.domain.model.PartyType
 import com.example.domain.model.Product
 import com.example.domain.model.ProductBatch
 import com.example.domain.model.PurchaseInvoice
+import com.example.domain.model.PurchaseInvoiceItem
+import com.example.domain.model.PurchaseReturn
+import com.example.domain.model.RefundRecord
 import com.example.domain.model.SalesInvoice
+import com.example.domain.model.SalesInvoiceItem
+import com.example.domain.model.SalesReturn
+import com.example.domain.model.SalesReturnItem
 import com.example.domain.model.SubledgerEntry
 import com.example.domain.model.Supplier
 import com.example.service.ExportDocumentService
@@ -43,6 +58,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.TimeZone
 
 enum class ReportExportType(val title: String) {
   PROFIT_LOSS("Profit & Loss Statement"),
@@ -57,7 +73,13 @@ data class ReportsUiState(
   val selectedTab: Int = 0, // 0: P&L, 1: Sales, 2: Purchases, 3: Products, 4: Shops, 5: Exports
   val selectedDateRange: String = "ALL", // "ALL", "TODAY", "WEEK", "MONTH"
   val filterStartDateMillis: Long? = null,
+  val filterEndDateMillis: Long? = null,
   val profitLossSummary: ProfitLossSummary = ProfitLossSummary(0, 0, 0, 0, 0, 0, 0),
+  val authoritativeReport: AuthoritativePeriodReport? = null,
+  val cashFlowSummary: CashFlowPeriodSummary = CashFlowPeriodSummary(),
+  val purchasePeriodSummary: PurchasePeriodSummary = PurchasePeriodSummary(),
+  val adjustmentEventLines: List<AdjustmentEventReportLine> = emptyList(),
+  val legacyLimitations: LegacyDataLimitations = LegacyDataLimitations(),
   val productSales: List<ProductSalesPerformance> = emptyList(),
   val shopSales: List<ShopSalesPerformance> = emptyList(),
   val supplierPurchases: List<SupplierPurchaseSummary> = emptyList(),
@@ -71,6 +93,7 @@ data class ReportsUiState(
   val suppliers: List<Supplier> = emptyList(),
   val expenses: List<Expense> = emptyList(),
   val subledgerEntries: List<SubledgerEntry> = emptyList(),
+  val refundRecords: List<RefundRecord> = emptyList(),
   val selectedCustomerId: Long? = null,
   val selectedSupplierId: Long? = null,
   val isExporting: Boolean = false,
@@ -87,7 +110,11 @@ class ReportsViewModel(
   private val inventoryRepo: InventoryRepository,
   private val expenseRepo: ExpenseRepository,
   private val subledgerRepo: SubledgerRepository,
-  private val returnRepo: ReturnRepository? = null
+  private val returnRepo: ReturnRepository? = null,
+  private val lifecycleRepo: InvoiceLifecycleRepository? = null,
+  private val refundRepo: RefundRepository? = null,
+  private val clockMillis: () -> Long = { System.currentTimeMillis() },
+  private val timeZoneProvider: () -> TimeZone = { TimeZone.getDefault() }
 ) : ViewModel() {
 
   private val _selectedTab = MutableStateFlow(0)
@@ -109,10 +136,27 @@ class ReportsViewModel(
 
   private data class ReportsSalesBundle(
     val sales: List<SalesInvoice>,
-    val items: List<com.example.domain.model.SalesInvoiceItem>,
+    val items: List<SalesInvoiceItem>,
     val expenses: List<Expense>,
-    val salesReturns: List<com.example.domain.model.SalesReturn>,
-    val salesReturnItems: List<com.example.domain.model.SalesReturnItem>
+    val salesReturns: List<SalesReturn>,
+    val salesReturnItems: List<SalesReturnItem>
+  )
+
+  private data class ReportsCatalogBundle(
+    val products: List<Product>,
+    val batches: List<ProductBatch>,
+    val purchases: List<PurchaseInvoice>,
+    val purchaseItems: List<PurchaseInvoiceItem>,
+    val purchaseReturns: List<PurchaseReturn>
+  )
+
+  private data class ReportsAccountingBundle(
+    val customers: List<Customer>,
+    val suppliers: List<Supplier>,
+    val ledger: List<SubledgerEntry>,
+    val baselines: List<FinancialInvoiceBaseline>,
+    val adjustmentEvents: List<FinancialAdjustmentEvent>,
+    val refunds: List<RefundRecord>
   )
 
   private val salesAndReturnsFlow = combine(
@@ -125,33 +169,71 @@ class ReportsViewModel(
     ReportsSalesBundle(sales, items, expenses, salesReturns, salesReturnItems)
   }
 
+  private val catalogAndPurchasesFlow = combine(
+    productRepo.allProductsIncludingArchived,
+    inventoryRepo.allBatchesIncludingInactive,
+    purchaseRepo.allPurchases,
+    purchaseRepo.allPurchaseItems,
+    returnRepo?.allPurchaseReturns ?: flowOf(emptyList())
+  ) { prods, allBatches, purchases, purchaseItems, purchaseReturns ->
+    ReportsCatalogBundle(prods, allBatches, purchases, purchaseItems, purchaseReturns)
+  }
+
+  private val partiesAndLifecycleFlow = combine(
+    combine(
+      customerRepo.allCustomersIncludingArchived,
+      supplierRepo.allSuppliersIncludingArchived,
+      subledgerRepo.allEntries
+    ) { custs, sups, ledger -> Triple(custs, sups, ledger) },
+    combine(
+      lifecycleRepo?.allBaselines ?: flowOf(emptyList()),
+      lifecycleRepo?.allAdjustmentEvents ?: flowOf(emptyList()),
+      refundRepo?.allRefunds ?: flowOf(emptyList())
+    ) { baselines, events, refunds -> Triple(baselines, events, refunds) }
+  ) { (custs, sups, ledger), (baselines, events, refunds) ->
+    ReportsAccountingBundle(custs, sups, ledger, baselines, events, refunds)
+  }
+
   val uiState: StateFlow<ReportsUiState> = combine(
     salesAndReturnsFlow,
-    combine(productRepo.allProductsIncludingArchived, inventoryRepo.allBatchesIncludingInactive, purchaseRepo.allPurchases) { prods, allBatches, purchases ->
-      Triple(prods, allBatches, purchases)
-    },
-    combine(customerRepo.allCustomersIncludingArchived, supplierRepo.allSuppliersIncludingArchived, subledgerRepo.allEntries) { custs, sups, ledger ->
-      Triple(custs, sups, ledger)
-    },
+    catalogAndPurchasesFlow,
+    partiesAndLifecycleFlow,
     combine(_selectedTab, _dateRange, _selectedCustomerId, _selectedSupplierId) { tab, range, custId, supId ->
       listOf(tab, range, custId, supId)
     },
     combine(_isExporting, _latestExport, _exportMessage) { exporting, latest, msg ->
       Triple(exporting, latest, msg)
     }
-  ) { salesBundle, (allProds, allBatches, purchases), (allCusts, allSups, ledger), navList, exportTuple ->
+  ) { salesBundle, catalogBundle, accountingBundle, navList, exportTuple ->
     val sales = salesBundle.sales
     val items = salesBundle.items
     val expenses = salesBundle.expenses
     val salesReturns = salesBundle.salesReturns
     val salesReturnItems = salesBundle.salesReturnItems
+
+    val allProds = catalogBundle.products
+    val allBatches = catalogBundle.batches
+    val purchases = catalogBundle.purchases
+    val purchaseItems = catalogBundle.purchaseItems
+    val purchaseReturns = catalogBundle.purchaseReturns
+
+    val allCusts = accountingBundle.customers
+    val allSups = accountingBundle.suppliers
+    val ledger = accountingBundle.ledger
+    val baselines = accountingBundle.baselines
+    val adjustmentEvents = accountingBundle.adjustmentEvents
+    val refunds = accountingBundle.refunds
+
     val tab = navList[0] as Int
     val range = navList[1] as String
     val custId = navList[2] as Long?
     val supId = navList[3] as Long?
-    val now = System.currentTimeMillis()
+    val now = clockMillis()
+    val timeZone = timeZoneProvider()
 
-    val startDate = BusinessReportEngine.computeStartDate(range, now)
+    val dateWindow = BusinessReportEngine.computeDateWindow(range, now, timeZone)
+    val startDate = dateWindow.startMillis
+    val endDate = dateWindow.endMillis
 
     // Use ALL batches (including deactivated & depleted) so historical COGS never disappears
     val batchCostMap = allBatches.associate { it.id to it.purchaseCostPerPiecePaise }
@@ -159,54 +241,82 @@ class ReportsViewModel(
     val stockedBatches = allBatches.filter { it.isActive && it.currentQuantityPieces > 0 }
     val invValuation = FefoInventoryEngine.calculateInventoryValuation(stockedBatches, now)
 
-    val filteredSales = BusinessReportEngine.filterSalesByDateRange(sales, startDate, null)
+    val filteredSales = BusinessReportEngine.filterSalesByDateWindow(sales, dateWindow)
     val filteredSaleIds = filteredSales.map { it.id }.toSet()
     val filteredSalesItems = items.filter { it.salesInvoiceId in filteredSaleIds }
-    val filteredPurchases = BusinessReportEngine.filterPurchasesByDateRange(purchases, startDate, null)
+    val filteredReturnsInWindowIds = salesReturns
+      .filter { BusinessReportEngine.isInWindow(it.returnDate, dateWindow) }
+      .map { it.id }
+      .toSet()
+    val filteredSalesReturnItems = salesReturnItems.filter { it.salesReturnId in filteredReturnsInWindowIds }
+    val filteredPurchases = BusinessReportEngine.filterPurchasesByDateWindow(purchases, dateWindow)
 
     // Keep all active entities + archived entities that still have financial/transaction/stock history
     val referencedProductIds = (items.map { it.productId } + stockedBatches.map { it.productId }).toSet()
     val relevantProducts = allProds.filter { it.isActive || it.id in referencedProductIds }
 
-    val referencedCustomerIds = (sales.map { it.customerId } +
-      ledger.filter { !it.isReversed && it.partyType == PartyType.CUSTOMER }.map { it.partyId }).toSet()
-    val relevantCustomers = allCusts.filter { it.isActive || it.id in referencedCustomerIds }
+    val referencedCustomerIds = (
+      sales.map { it.customerId } +
+        salesReturns.map { it.customerId } +
+        refunds.filter { it.partyType == PartyType.CUSTOMER }.map { it.partyId } +
+        ledger.filter { !it.isReversed && it.partyType == PartyType.CUSTOMER }.map { it.partyId }
+      ).toSet()
+    val relevantCustomers = allCusts.filter {
+      it.isActive || it.id in referencedCustomerIds || it.openingBalancePaise != 0L
+    }
 
-    val referencedSupplierIds = (purchases.map { it.supplierId } +
-      ledger.filter { !it.isReversed && it.partyType == PartyType.SUPPLIER }.map { it.partyId }).toSet()
-    val relevantSuppliers = allSups.filter { it.isActive || it.id in referencedSupplierIds }
+    val referencedSupplierIds = (
+      purchases.map { it.supplierId } +
+        purchaseReturns.map { it.supplierId } +
+        refunds.filter { it.partyType == PartyType.SUPPLIER }.map { it.partyId } +
+        ledger.filter { !it.isReversed && it.partyType == PartyType.SUPPLIER }.map { it.partyId }
+      ).toSet()
+    val relevantSuppliers = allSups.filter {
+      it.isActive || it.id in referencedSupplierIds || it.openingBalancePaise != 0L
+    }
 
-    val plSummary = BusinessReportEngine.calculateProfitAndLoss(
+    val custMapWithArchive = relevantCustomers.associate {
+      it.id to if (it.isActive) it.shopName else "${it.shopName} (Archived)"
+    }
+    val supMapWithArchive = relevantSuppliers.associate {
+      it.id to if (it.isActive) it.name else "${it.name} (Archived)"
+    }
+
+    val authoritativeReport = BusinessReportEngine.calculateAuthoritativePeriodReport(
+      baselines = baselines,
+      adjustmentEvents = adjustmentEvents,
       salesInvoices = sales,
       salesItems = items,
-      batchCostMap = batchCostMap,
+      purchaseInvoices = purchases,
+      purchaseItems = purchaseItems,
       expenses = expenses,
-      startDate = startDate,
-      endDate = null,
       salesReturns = salesReturns,
-      salesReturnItems = salesReturnItems
+      salesReturnItems = salesReturnItems,
+      purchaseReturns = purchaseReturns,
+      subledgerEntries = ledger,
+      refundRecords = refunds,
+      batches = allBatches,
+      customerNames = custMapWithArchive,
+      supplierNames = supMapWithArchive,
+      dateWindow = dateWindow,
+      nowMillis = now
     )
 
     val prodSales = BusinessReportEngine.calculateProductSales(
       products = relevantProducts,
       salesItems = filteredSalesItems,
-      batchCostMap = batchCostMap
+      batchCostMap = batchCostMap,
+      salesReturnItemsInWindow = filteredSalesReturnItems
     )
 
-    val custMap = relevantCustomers.associate {
-      it.id to if (it.isActive) it.shopName else "${it.shopName} (Archived)"
-    }
     val shpSales = BusinessReportEngine.calculateShopSales(
-      customers = custMap,
+      customers = custMapWithArchive,
       salesInvoices = filteredSales,
       subledgerEntries = ledger
     )
 
-    val supMap = relevantSuppliers.associate {
-      it.id to if (it.isActive) it.name else "${it.name} (Archived)"
-    }
     val supPurchases = BusinessReportEngine.calculateSupplierPurchases(
-      suppliers = supMap,
+      suppliers = supMapWithArchive,
       purchaseInvoices = filteredPurchases,
       subledgerEntries = ledger
     )
@@ -215,7 +325,13 @@ class ReportsViewModel(
       selectedTab = tab,
       selectedDateRange = range,
       filterStartDateMillis = startDate,
-      profitLossSummary = plSummary,
+      filterEndDateMillis = endDate,
+      profitLossSummary = authoritativeReport.profitLoss,
+      authoritativeReport = authoritativeReport,
+      cashFlowSummary = authoritativeReport.cashFlow,
+      purchasePeriodSummary = authoritativeReport.purchaseSummary,
+      adjustmentEventLines = authoritativeReport.adjustmentLines,
+      legacyLimitations = authoritativeReport.legacyLimitations,
       productSales = prodSales,
       shopSales = shpSales,
       supplierPurchases = supPurchases,
@@ -227,8 +343,9 @@ class ReportsViewModel(
       expiredStockValuePaise = invValuation.expiredValuePaise,
       customers = relevantCustomers,
       suppliers = relevantSuppliers,
-      expenses = expenses,
+      expenses = expenses.filter { it.deletedAt == null },
       subledgerEntries = ledger,
+      refundRecords = refunds,
       selectedCustomerId = custId,
       selectedSupplierId = supId,
       isExporting = exportTuple.first,
@@ -266,8 +383,14 @@ class ReportsViewModel(
     val state = uiState.value
     val dateLabel = BusinessReportEngine.formatDateRangeLabel(state.selectedDateRange)
     val startDate = state.filterStartDateMillis
-    val custMap = state.customers.associate { it.id to it.shopName }
-    val supMap = state.suppliers.associate { it.id to it.name }
+    val endDate = state.filterEndDateMillis
+    val custMap = state.customers.associate {
+      it.id to if (it.isActive) it.shopName else "${it.shopName} (Archived)"
+    }
+    val supMap = state.suppliers.associate {
+      it.id to if (it.isActive) it.name else "${it.name} (Archived)"
+    }
+    val authReport = state.authoritativeReport
 
     viewModelScope.launch {
       _isExporting.value = true
@@ -275,45 +398,172 @@ class ReportsViewModel(
         val result = withContext(Dispatchers.IO) {
           val file = when (type) {
             ReportExportType.PROFIT_LOSS -> when (format) {
-              ExportFormat.CSV -> ExportDocumentService.exportProfitLossCsvFile(context, state.profitLossSummary, dateLabel)
-              ExportFormat.XLSX -> ExportDocumentService.generateProfitLossXlsx(context, state.profitLossSummary, dateLabel)
-              ExportFormat.PDF -> ExportDocumentService.generateProfitLossPdf(context, state.profitLossSummary, dateLabel)
+              ExportFormat.CSV -> ExportDocumentService.exportProfitLossCsvFile(
+                context = context,
+                summary = state.profitLossSummary,
+                dateFilter = dateLabel,
+                authoritativeReport = authReport
+              )
+              ExportFormat.XLSX -> ExportDocumentService.generateProfitLossXlsx(
+                context = context,
+                summary = state.profitLossSummary,
+                dateFilter = dateLabel,
+                authoritativeReport = authReport
+              )
+              ExportFormat.PDF -> ExportDocumentService.generateProfitLossPdf(
+                context = context,
+                summary = state.profitLossSummary,
+                dateFilter = dateLabel,
+                authoritativeReport = authReport
+              )
             }
             ReportExportType.SALES -> when (format) {
-              ExportFormat.CSV -> ExportDocumentService.exportSalesReportCsvFile(context, state.salesInvoices, custMap, state.productSales, state.shopSales, dateLabel)
-              ExportFormat.XLSX -> ExportDocumentService.generateSalesReportXlsx(context, state.salesInvoices, custMap, state.productSales, state.shopSales, dateLabel)
-              ExportFormat.PDF -> ExportDocumentService.generateSalesReportPdf(context, state.salesInvoices, custMap, state.productSales, dateLabel)
+              ExportFormat.CSV -> ExportDocumentService.exportSalesReportCsvFile(
+                context = context,
+                salesInvoices = state.salesInvoices,
+                customers = custMap,
+                productSales = state.productSales,
+                shopSales = state.shopSales,
+                dateFilter = dateLabel,
+                authoritativeReport = authReport
+              )
+              ExportFormat.XLSX -> ExportDocumentService.generateSalesReportXlsx(
+                context = context,
+                salesInvoices = state.salesInvoices,
+                customers = custMap,
+                productSales = state.productSales,
+                shopSales = state.shopSales,
+                dateFilter = dateLabel,
+                authoritativeReport = authReport
+              )
+              ExportFormat.PDF -> ExportDocumentService.generateSalesReportPdf(
+                context = context,
+                salesInvoices = state.salesInvoices,
+                customers = custMap,
+                productSales = state.productSales,
+                dateFilter = dateLabel,
+                authoritativeReport = authReport
+              )
             }
             ReportExportType.PURCHASE -> when (format) {
-              ExportFormat.CSV -> ExportDocumentService.exportPurchaseReportCsvFile(context, state.purchaseInvoices, supMap, state.supplierPurchases, dateLabel)
-              ExportFormat.XLSX -> ExportDocumentService.generatePurchaseReportXlsx(context, state.purchaseInvoices, supMap, state.supplierPurchases, dateLabel)
-              ExportFormat.PDF -> ExportDocumentService.generatePurchaseReportPdf(context, state.purchaseInvoices, supMap, dateLabel)
+              ExportFormat.CSV -> ExportDocumentService.exportPurchaseReportCsvFile(
+                context = context,
+                purchases = state.purchaseInvoices,
+                suppliers = supMap,
+                supplierSummaries = state.supplierPurchases,
+                dateFilter = dateLabel,
+                authoritativeReport = authReport
+              )
+              ExportFormat.XLSX -> ExportDocumentService.generatePurchaseReportXlsx(
+                context = context,
+                purchases = state.purchaseInvoices,
+                suppliers = supMap,
+                supplierSummaries = state.supplierPurchases,
+                dateFilter = dateLabel,
+                authoritativeReport = authReport
+              )
+              ExportFormat.PDF -> ExportDocumentService.generatePurchaseReportPdf(
+                context = context,
+                purchases = state.purchaseInvoices,
+                suppliers = supMap,
+                dateFilter = dateLabel,
+                authoritativeReport = authReport
+              )
             }
             ReportExportType.CUSTOMER_STATEMENT -> {
               val selectedCust = state.selectedCustomerId?.let { id -> state.customers.find { it.id == id } }
               when (format) {
-                ExportFormat.CSV -> ExportDocumentService.exportCustomerStatementCsvFile(context, selectedCust, state.subledgerEntries, state.customers, startDate, null, dateLabel)
-                ExportFormat.XLSX -> ExportDocumentService.generateCustomerStatementXlsx(context, selectedCust, state.subledgerEntries, state.customers, startDate, null, dateLabel)
-                ExportFormat.PDF -> ExportDocumentService.generateCustomerStatementPdf(context, selectedCust, state.subledgerEntries, state.customers, startDate, null, dateLabel)
+                ExportFormat.CSV -> ExportDocumentService.exportCustomerStatementCsvFile(
+                  context = context,
+                  customer = selectedCust,
+                  entries = state.subledgerEntries,
+                  allCustomers = state.customers,
+                  startDate = startDate,
+                  endDate = endDate,
+                  periodLabel = dateLabel,
+                  refundRecords = state.refundRecords
+                )
+                ExportFormat.XLSX -> ExportDocumentService.generateCustomerStatementXlsx(
+                  context = context,
+                  customer = selectedCust,
+                  entries = state.subledgerEntries,
+                  allCustomers = state.customers,
+                  startDate = startDate,
+                  endDate = endDate,
+                  periodLabel = dateLabel,
+                  refundRecords = state.refundRecords
+                )
+                ExportFormat.PDF -> ExportDocumentService.generateCustomerStatementPdf(
+                  context = context,
+                  customer = selectedCust,
+                  entries = state.subledgerEntries,
+                  allCustomers = state.customers,
+                  startDate = startDate,
+                  endDate = endDate,
+                  periodLabel = dateLabel,
+                  refundRecords = state.refundRecords
+                )
               }
             }
             ReportExportType.SUPPLIER_STATEMENT -> {
               val selectedSup = state.selectedSupplierId?.let { id -> state.suppliers.find { it.id == id } }
               when (format) {
-                ExportFormat.CSV -> ExportDocumentService.exportSupplierStatementCsvFile(context, selectedSup, state.subledgerEntries, state.suppliers, startDate, null, dateLabel)
-                ExportFormat.XLSX -> ExportDocumentService.generateSupplierStatementXlsx(context, selectedSup, state.subledgerEntries, state.suppliers, startDate, null, dateLabel)
-                ExportFormat.PDF -> ExportDocumentService.generateSupplierStatementPdf(context, selectedSup, state.subledgerEntries, state.suppliers, startDate, null, dateLabel)
+                ExportFormat.CSV -> ExportDocumentService.exportSupplierStatementCsvFile(
+                  context = context,
+                  supplier = selectedSup,
+                  entries = state.subledgerEntries,
+                  allSuppliers = state.suppliers,
+                  startDate = startDate,
+                  endDate = endDate,
+                  periodLabel = dateLabel,
+                  refundRecords = state.refundRecords
+                )
+                ExportFormat.XLSX -> ExportDocumentService.generateSupplierStatementXlsx(
+                  context = context,
+                  supplier = selectedSup,
+                  entries = state.subledgerEntries,
+                  allSuppliers = state.suppliers,
+                  startDate = startDate,
+                  endDate = endDate,
+                  periodLabel = dateLabel,
+                  refundRecords = state.refundRecords
+                )
+                ExportFormat.PDF -> ExportDocumentService.generateSupplierStatementPdf(
+                  context = context,
+                  supplier = selectedSup,
+                  entries = state.subledgerEntries,
+                  allSuppliers = state.suppliers,
+                  startDate = startDate,
+                  endDate = endDate,
+                  periodLabel = dateLabel,
+                  refundRecords = state.refundRecords
+                )
               }
             }
             ReportExportType.INVENTORY_FEFO -> when (format) {
-              ExportFormat.CSV -> ExportDocumentService.exportInventoryCsvFile(context, state.products, state.batches)
-              ExportFormat.XLSX -> ExportDocumentService.generateInventoryXlsx(context, state.products, state.batches)
-              ExportFormat.PDF -> ExportDocumentService.generateInventoryPdf(context, state.products, state.batches)
+              ExportFormat.CSV -> ExportDocumentService.exportInventoryCsvFile(
+                context = context,
+                products = state.products,
+                batches = state.batches,
+                legacyLimitations = state.legacyLimitations
+              )
+              ExportFormat.XLSX -> ExportDocumentService.generateInventoryXlsx(
+                context = context,
+                products = state.products,
+                batches = state.batches,
+                legacyLimitations = state.legacyLimitations
+              )
+              ExportFormat.PDF -> ExportDocumentService.generateInventoryPdf(
+                context = context,
+                products = state.products,
+                batches = state.batches,
+                legacyLimitations = state.legacyLimitations
+              )
             }
           }
 
           val recordCount = when (type) {
-            ReportExportType.PROFIT_LOSS -> state.profitLossSummary.invoiceCount
+            ReportExportType.PROFIT_LOSS -> state.profitLossSummary.invoiceCount + state.profitLossSummary.adjustmentEventCount
             ReportExportType.SALES -> state.salesInvoices.size
             ReportExportType.PURCHASE -> state.purchaseInvoices.size
             ReportExportType.CUSTOMER_STATEMENT -> state.selectedCustomerId?.let { id ->
@@ -381,14 +631,22 @@ class ReportsViewModel(
   fun exportProfitLossCsv(): String {
     val state = uiState.value
     val dateLabel = BusinessReportEngine.formatDateRangeLabel(state.selectedDateRange)
-    val csv = ExportDocumentService.generateProfitLossCsv(state.profitLossSummary, dateLabel)
+    val csv = ExportDocumentService.generateProfitLossCsv(
+      summary = state.profitLossSummary,
+      dateFilter = dateLabel,
+      authoritativeReport = state.authoritativeReport
+    )
     _exportMessage.value = "Profit & Loss CSV exported successfully (${csv.length} bytes)"
     return csv
   }
 
   fun exportInventoryCsv(): String {
     val state = uiState.value
-    val csv = ExportDocumentService.generateInventoryCsv(state.products, state.batches)
+    val csv = ExportDocumentService.generateInventoryCsv(
+      products = state.products,
+      batches = state.batches,
+      legacyLimitations = state.legacyLimitations
+    )
     _exportMessage.value = "Inventory CSV exported successfully (${csv.length} bytes)"
     return csv
   }
@@ -406,20 +664,28 @@ class ReportsViewModel(
     private val inventoryRepo: InventoryRepository,
     private val expenseRepo: ExpenseRepository,
     private val subledgerRepo: SubledgerRepository,
-    private val returnRepo: ReturnRepository? = null
+    private val returnRepo: ReturnRepository? = null,
+    private val lifecycleRepo: InvoiceLifecycleRepository? = null,
+    private val refundRepo: RefundRepository? = null,
+    private val clockMillis: () -> Long = { System.currentTimeMillis() },
+    private val timeZoneProvider: () -> TimeZone = { TimeZone.getDefault() }
   ) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
       return ReportsViewModel(
-        salesRepo,
-        purchaseRepo,
-        productRepo,
-        customerRepo,
-        supplierRepo,
-        inventoryRepo,
-        expenseRepo,
-        subledgerRepo,
-        returnRepo
+        salesRepo = salesRepo,
+        purchaseRepo = purchaseRepo,
+        productRepo = productRepo,
+        customerRepo = customerRepo,
+        supplierRepo = supplierRepo,
+        inventoryRepo = inventoryRepo,
+        expenseRepo = expenseRepo,
+        subledgerRepo = subledgerRepo,
+        returnRepo = returnRepo,
+        lifecycleRepo = lifecycleRepo,
+        refundRepo = refundRepo,
+        clockMillis = clockMillis,
+        timeZoneProvider = timeZoneProvider
       ) as T
     }
   }

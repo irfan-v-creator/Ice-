@@ -217,7 +217,8 @@ data class PurchaseInvoiceItem(
   val boxesPerCartonSnapshot: Int? = null,
   val packSizeProvenance: PackSizeProvenance = PackSizeProvenance.NOT_APPLICABLE_PIECE,
   val returnedQuantityPieces: Int = 0,
-  val returnedCreditAmountPaise: Long = 0L
+  val returnedCreditAmountPaise: Long = 0L,
+  val pricingSourceKind: PricingSourceKind? = null
 )
 
 data class SalesInvoice(
@@ -461,6 +462,7 @@ data class SalesInvoiceDetail(
   val refunds: List<RefundRecord>,
   val auditLogs: List<FinancialAuditLog>,
   val returnedQtyByProductId: Map<Long, Int> = emptyMap(),
+  val returnedQtyByInvoiceItemId: Map<Long, Int> = emptyMap(),
   val totalReturnedAmountPaise: Long = 0L
 )
 
@@ -476,6 +478,7 @@ data class PurchaseInvoiceDetail(
   val refunds: List<RefundRecord>,
   val auditLogs: List<FinancialAuditLog>,
   val returnedQtyByProductId: Map<Long, Int> = emptyMap(),
+  val returnedQtyByInvoiceItemId: Map<Long, Int> = emptyMap(),
   val totalReturnedAmountPaise: Long = 0L
 )
 

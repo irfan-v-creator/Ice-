@@ -128,7 +128,7 @@ fun SupplierListScreen(
         .fillMaxSize()
         .background(FigmaBackground)
         .padding(padding)
-        .padding(horizontal = 24.dp, vertical = 16.dp)
+        .padding(horizontal = 16.dp, vertical = 12.dp)
     ) {
       // Search Input (White, Line border)
       OutlinedTextField(
@@ -191,17 +191,22 @@ fun SupplierListScreen(
                 shape = RoundedCornerShape(8.dp),
                 color = if (includeArchived) FigmaNavy else FigmaSoftTeal,
                 modifier = Modifier
+                  .defaultMinSize(minHeight = 48.dp)
                   .border(1.dp, if (includeArchived) FigmaNavy else FigmaTeal, RoundedCornerShape(8.dp))
                   .clickable { viewModel.toggleIncludeArchived() }
                   .testTag("toggle_archived_suppliers")
               ) {
-                Text(
-                  text = if (includeArchived) "Showing Archived (${listSummary.archivedCount})" else "Show Archived (${listSummary.archivedCount})",
-                  fontSize = 11.sp,
-                  fontWeight = FontWeight.SemiBold,
-                  color = if (includeArchived) FigmaWhite else FigmaTeal,
-                  modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
-                )
+                Row(
+                  modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                  verticalAlignment = Alignment.CenterVertically
+                ) {
+                  Text(
+                    text = if (includeArchived) "Showing Archived (${listSummary.archivedCount})" else "Show Archived (${listSummary.archivedCount})",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (includeArchived) FigmaWhite else FigmaNavy
+                  )
+                }
               }
             }
           }
@@ -221,9 +226,10 @@ fun SupplierListScreen(
                 showDialog = true
               },
               colors = ButtonDefaults.buttonColors(containerColor = FigmaTeal, contentColor = FigmaWhite),
-              shape = RoundedCornerShape(12.dp)
+              shape = RoundedCornerShape(12.dp),
+              modifier = Modifier.defaultMinSize(minHeight = 48.dp)
             ) {
-              Text("Add Supplier")
+              Text("Add Supplier", fontWeight = FontWeight.SemiBold)
             }
           }
         )
@@ -483,6 +489,12 @@ fun AddEditSupplierDialog(
     }
   }
 
+  val initialSnapshot = remember(formState.id, formState.isLoadingDetails) {
+    if (formState.isLoadingDetails) null else formState.copy(errorMessage = null, isSaving = false, isLoadingDetails = false)
+  }
+  val hasUnsavedChanges = initialSnapshot != null &&
+    formState.copy(errorMessage = null, isSaving = false, isLoadingDetails = false) != initialSnapshot
+
   FullScreenFormModal(
     title = if (formState.id == 0L) "Add Supplier" else "Edit Supplier",
     subtitle = "Supplier details, credit terms & product purchase costs",
@@ -494,6 +506,7 @@ fun AddEditSupplierDialog(
     primaryEnabled = !formState.isSaving && !formState.isLoadingDetails,
     primaryTestTag = "save_supplier_btn",
     modalTestTag = "supplier_form_modal",
+    hasUnsavedChanges = hasUnsavedChanges,
     onDismiss = onDismiss,
     onPrimaryClick = onSave
   ) {

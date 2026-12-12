@@ -5,6 +5,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -26,11 +28,11 @@ import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Security
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -56,6 +58,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.ui.components.IceTrackAdaptiveDialog
 import com.example.ui.theme.FigmaAmber
 import com.example.ui.theme.FigmaRed
 import com.example.ui.theme.FigmaBackground
@@ -117,13 +120,19 @@ fun SettingsScreen(
     snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
     modifier = modifier.fillMaxSize()
   ) { padding ->
-  Column(
+  Box(
     modifier = Modifier
       .fillMaxSize()
       .background(FigmaBackground)
-      .padding(padding)
+      .padding(padding),
+    contentAlignment = Alignment.TopCenter
+  ) {
+  Column(
+    modifier = Modifier
+      .fillMaxWidth()
+      .widthIn(max = 680.dp)
       .verticalScroll(scrollState)
-      .padding(horizontal = 24.dp, vertical = 16.dp)
+      .padding(horizontal = 16.dp, vertical = 16.dp)
       .testTag("settings_screen"),
     verticalArrangement = Arrangement.spacedBy(16.dp)
   ) {
@@ -317,7 +326,7 @@ fun SettingsScreen(
         verticalArrangement = Arrangement.spacedBy(10.dp)
       ) {
         Text(
-          text = "Exports and restores all ${com.example.service.BackupRestoreService.EXPORTED_TABLE_COUNT} SQLite tables including batches, subledger, returns, credit/debit notes, refunds, financial baselines, adjustment events, operations, and audit logs.",
+          text = "Saves or restores all ${com.example.service.BackupRestoreService.EXPORTED_TABLE_COUNT} SQLite tables (stock batches, bills, payments, returns, notes, refunds, and full history).",
           style = MaterialTheme.typography.bodySmall,
           color = FigmaMuted
         )
@@ -325,20 +334,23 @@ fun SettingsScreen(
         state.backupMessage?.let { msg ->
           Surface(
             color = FigmaSoftTeal,
-            shape = RoundedCornerShape(8.dp),
+            shape = RoundedCornerShape(10.dp),
             modifier = Modifier
               .fillMaxWidth()
-              .border(1.dp, FigmaTeal, RoundedCornerShape(8.dp))
+              .border(1.dp, FigmaTeal, RoundedCornerShape(10.dp))
               .testTag("backup_status_banner")
           ) {
             Row(
-              modifier = Modifier.padding(10.dp),
+              modifier = Modifier.padding(12.dp),
               horizontalArrangement = Arrangement.SpaceBetween,
               verticalAlignment = Alignment.CenterVertically
             ) {
-              Text(text = msg, fontSize = 12.sp, color = FigmaInk, modifier = Modifier.weight(1f))
-              TextButton(onClick = { viewModel.clearBackupMessage() }) {
-                Text("Dismiss", fontSize = 11.sp, color = FigmaNavy)
+              Text(text = msg, style = MaterialTheme.typography.bodySmall, color = FigmaInk, modifier = Modifier.weight(1f))
+              TextButton(
+                onClick = { viewModel.clearBackupMessage() },
+                modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+              ) {
+                Text("Dismiss", style = MaterialTheme.typography.labelMedium, color = FigmaNavy, fontWeight = FontWeight.SemiBold)
               }
             }
           }
@@ -401,47 +413,74 @@ fun SettingsScreen(
             fontSize = 13.sp
           )
           Text(
-            text = "Figma Design System • Room SQLite • Jetpack Compose",
+            text = "Offline-First Business Accounts & Inventory",
             color = FigmaMuted,
-            fontSize = 12.sp
+            style = MaterialTheme.typography.bodySmall
           )
         }
       }
     }
   }
   }
+  }
 
   state.pendingRestoreValidation?.let { preview ->
-    AlertDialog(
-      onDismissRequest = { viewModel.dismissRestorePreview() },
-      title = { Text("Confirm Full Backup Restore?", fontWeight = FontWeight.Bold, color = FigmaRed) },
-      text = {
-        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-          Text(
-            "Schema v${preview.schemaVersion} validated. Current local data will be atomically replaced:",
-            fontSize = 12.sp,
-            color = FigmaInk
-          )
-          Text("• Products: ${preview.productCount} | Shops: ${preview.customerCount} | Suppliers: ${preview.supplierCount}", fontSize = 12.sp, color = FigmaInk)
-          Text("• Sales: ${preview.salesCount} | Purchases: ${preview.purchaseCount} | Subledger: ${preview.subledgerCount}", fontSize = 12.sp, color = FigmaInk)
-          Text("• Returns: ${preview.returnCount} | Notes: ${preview.noteCount} | Refunds: ${preview.refundCount} | Audit Logs: ${preview.auditLogCount}", fontSize = 12.sp, color = FigmaInk)
-        }
-      },
-      confirmButton = {
-        Button(
-          onClick = { viewModel.confirmRestoreBackup() },
-          enabled = !state.isBackupBusy,
-          colors = ButtonDefaults.buttonColors(containerColor = FigmaRed, contentColor = FigmaWhite),
+    val conflict = state.pendingRestoreConflict
+    val needsNewerOverwriteConfirm = conflict?.hasNewerLocalDataThanBackup == true
+    IceTrackAdaptiveDialog(
+      title = "Confirm Full Backup Restore?",
+      onDismiss = { viewModel.dismissRestorePreview() },
+      confirmButtonText = "Replace & Restore",
+      onConfirm = { viewModel.confirmRestoreBackup() },
+      confirmEnabled = !state.isBackupBusy && (!needsNewerOverwriteConfirm || state.confirmedOverwriteNewerData),
+      isDestructive = true,
+      dismissButtonText = "Cancel",
+      confirmTestTag = "confirm_restore_backup_btn"
+    ) {
+      Text(
+        "Backup file verified (version ${preview.schemaVersion}). Restoring will replace all current business records on this device:",
+        style = MaterialTheme.typography.bodySmall,
+        color = FigmaInk
+      )
+      Text("• Products: ${preview.productCount} | Shops: ${preview.customerCount} | Suppliers: ${preview.supplierCount}", style = MaterialTheme.typography.bodySmall, color = FigmaInk)
+      Text("• Sales: ${preview.salesCount} | Purchases: ${preview.purchaseCount} | Ledger Entries: ${preview.subledgerCount}", style = MaterialTheme.typography.bodySmall, color = FigmaInk)
+      Text("• Returns: ${preview.returnCount} | Notes: ${preview.noteCount} | Refunds: ${preview.refundCount} | Audit Logs: ${preview.auditLogCount}", style = MaterialTheme.typography.bodySmall, color = FigmaInk)
+      if (conflict != null && conflict.hasNewerLocalDataThanBackup) {
+        Surface(
+          shape = RoundedCornerShape(10.dp),
+          color = FigmaAmber.copy(alpha = 0.14f),
           modifier = Modifier
-            .defaultMinSize(minHeight = 48.dp)
-            .testTag("confirm_restore_backup_btn")
-        ) { Text("Replace & Restore") }
-      },
-      dismissButton = {
-        TextButton(onClick = { viewModel.dismissRestorePreview() }) {
-          Text("Cancel", color = FigmaMuted)
+            .fillMaxWidth()
+            .border(1.dp, FigmaRed.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
+            .testTag("restore_newer_local_warning")
+        ) {
+          Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+              "Warning: This device has newer records than the backup file (${conflict.localSalesCount} sales, ${conflict.localPurchaseCount} purchases, ${conflict.localAuditLogCount} history entries). Export a fresh backup first unless you want to replace recent work.",
+              style = MaterialTheme.typography.bodySmall,
+              color = FigmaRed,
+              fontWeight = FontWeight.SemiBold
+            )
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              modifier = Modifier
+                .fillMaxWidth()
+                .defaultMinSize(minHeight = 48.dp)
+            ) {
+              Checkbox(
+                checked = state.confirmedOverwriteNewerData,
+                onCheckedChange = { viewModel.setConfirmedOverwriteNewerData(it) },
+                modifier = Modifier.testTag("confirm_newer_overwrite_checkbox")
+              )
+              Text(
+                "I understand newer local data will be permanently overwritten",
+                style = MaterialTheme.typography.bodySmall,
+                color = FigmaInk
+              )
+            }
+          }
         }
       }
-    )
+    }
   }
 }

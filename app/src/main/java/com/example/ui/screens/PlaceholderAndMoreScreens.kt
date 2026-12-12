@@ -8,24 +8,26 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.automirrored.filled.ReceiptLong
 import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.Assessment
 import androidx.compose.material.icons.filled.Business
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.NotificationsActive
-import androidx.compose.material.icons.filled.ReceiptLong
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Store
 import androidx.compose.material3.Card
@@ -41,7 +43,6 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.example.ui.components.EmptyStateView
 import com.example.ui.navigation.Screen
 import com.example.ui.theme.FigmaBackground
@@ -57,86 +58,93 @@ fun MoreScreen(
   onNavigate: (Screen) -> Unit,
   modifier: Modifier = Modifier
 ) {
-  Column(
+  Box(
     modifier = modifier
       .fillMaxSize()
       .background(FigmaBackground)
-      .verticalScroll(rememberScrollState())
-      .padding(horizontal = 24.dp, vertical = 16.dp)
       .testTag("more_screen"),
-    verticalArrangement = Arrangement.spacedBy(12.dp)
+    contentAlignment = Alignment.TopCenter
   ) {
-    Text(
-      text = "All Modules & Settings",
-      style = MaterialTheme.typography.titleLarge,
-      fontWeight = FontWeight.Bold,
-      color = FigmaInk
-    )
+    Column(
+      modifier = Modifier
+        .fillMaxWidth()
+        .widthIn(max = 680.dp)
+        .verticalScroll(rememberScrollState())
+        .padding(horizontal = 16.dp, vertical = 16.dp),
+      verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+      Text(
+        text = "All Modules & Settings",
+        style = MaterialTheme.typography.titleLarge,
+        fontWeight = FontWeight.Bold,
+        color = FigmaInk
+      )
 
-    Spacer(modifier = Modifier.height(2.dp))
+      Spacer(modifier = Modifier.height(2.dp))
 
-    MoreMenuItem(
-      title = "Product Catalog & Units",
-      subtitle = "Manage items, SKU codes, piece/box/carton ratios",
-      icon = Icons.Default.Inventory2,
-      onClick = { onNavigate(Screen.PRODUCTS) }
-    )
+      MoreMenuItem(
+        title = "Product Catalog & Units",
+        subtitle = "Manage items, item codes, and piece, box, or carton pack sizes",
+        icon = Icons.Default.Inventory2,
+        onClick = { onNavigate(Screen.PRODUCTS) }
+      )
 
-    MoreMenuItem(
-      title = "Retail Shops (Customers)",
-      subtitle = "Manage shops, custom prices, credit limits & AR balances",
-      icon = Icons.Default.Store,
-      onClick = { onNavigate(Screen.CUSTOMERS) }
-    )
+      MoreMenuItem(
+        title = "Retail Shops (Customers)",
+        subtitle = "Manage shops, special prices, credit limits, and money to receive",
+        icon = Icons.Default.Store,
+        onClick = { onNavigate(Screen.CUSTOMERS) }
+      )
 
-    MoreMenuItem(
-      title = "WhatsApp Payment Reminders",
-      subtitle = "Pending dues dashboard, ledger-verified messages & audit history",
-      icon = Icons.Default.NotificationsActive,
-      onClick = { onNavigate(Screen.PAYMENT_REMINDERS) }
-    )
+      MoreMenuItem(
+        title = "WhatsApp Payment Reminders",
+        subtitle = "Check pending dues, send verified reminders, and view reminder history",
+        icon = Icons.Default.NotificationsActive,
+        onClick = { onNavigate(Screen.PAYMENT_REMINDERS) }
+      )
 
-    MoreMenuItem(
-      title = "Suppliers & Factories",
-      subtitle = "Manage production units, credit terms & AP payables",
-      icon = Icons.Default.Business,
-      onClick = { onNavigate(Screen.SUPPLIERS) }
-    )
+      MoreMenuItem(
+        title = "Suppliers & Factories",
+        subtitle = "Manage factories, purchase prices, credit terms, and money to pay",
+        icon = Icons.Default.Business,
+        onClick = { onNavigate(Screen.SUPPLIERS) }
+      )
 
-    MoreMenuItem(
-      title = "Business Expenses",
-      subtitle = "Vehicle fuel, maintenance, cold storage electricity bills",
-      icon = Icons.Default.ReceiptLong,
-      onClick = { onNavigate(Screen.EXPENSES) }
-    )
+      MoreMenuItem(
+        title = "Business Expenses",
+        subtitle = "Record vehicle fuel, repairs, cold storage electricity, and daily costs",
+        icon = Icons.AutoMirrored.Filled.ReceiptLong,
+        onClick = { onNavigate(Screen.EXPENSES) }
+      )
 
-    MoreMenuItem(
-      title = "Reports & Analytics",
-      subtitle = "P&L Statements, Sales/Purchase Trends, CSV/Excel Exports",
-      icon = Icons.Default.Assessment,
-      onClick = { onNavigate(Screen.REPORTS) }
-    )
+      MoreMenuItem(
+        title = "Reports & Analytics",
+        subtitle = "Profit & Loss statements, sales and purchase summaries, and exports",
+        icon = Icons.Default.Assessment,
+        onClick = { onNavigate(Screen.REPORTS) }
+      )
 
-    MoreMenuItem(
-      title = "Transaction Subledger",
-      subtitle = "View immutable AR/AP records & reverse payments",
-      icon = Icons.Default.AccountBalanceWallet,
-      onClick = { onNavigate(Screen.LEDGER) }
-    )
+      MoreMenuItem(
+        title = "Customer & Supplier Ledger",
+        subtitle = "View full payment statements, balances, and payment reversals",
+        icon = Icons.Default.AccountBalanceWallet,
+        onClick = { onNavigate(Screen.LEDGER) }
+      )
 
-    MoreMenuItem(
-      title = "Credit/Debit Notes, Refunds & Audit",
-      subtitle = "Issue notes, execute refund payouts & inspect financial audit history",
-      icon = Icons.Default.History,
-      onClick = { onNavigate(Screen.NOTES_REFUNDS_AUDIT) }
-    )
+      MoreMenuItem(
+        title = "Credit/Debit Notes, Refunds & Audit",
+        subtitle = "Issue adjustment notes, record refund payouts, and check change history",
+        icon = Icons.Default.History,
+        onClick = { onNavigate(Screen.NOTES_REFUNDS_AUDIT) }
+      )
 
-    MoreMenuItem(
-      title = "Business Settings",
-      subtitle = "Trading details, backup & restore, reminder configuration",
-      icon = Icons.Default.Settings,
-      onClick = { onNavigate(Screen.SETTINGS) }
-    )
+      MoreMenuItem(
+        title = "Business Settings",
+        subtitle = "Business profile, full data backup & restore, and account settings",
+        icon = Icons.Default.Settings,
+        onClick = { onNavigate(Screen.SETTINGS) }
+      )
+    }
   }
 }
 
@@ -153,6 +161,7 @@ fun MoreMenuItem(
     elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
     modifier = Modifier
       .fillMaxWidth()
+      .defaultMinSize(minHeight = 64.dp)
       .border(1.dp, FigmaLine, RoundedCornerShape(12.dp))
       .clickable(onClick = onClick)
   ) {

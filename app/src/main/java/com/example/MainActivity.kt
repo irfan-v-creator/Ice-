@@ -97,6 +97,7 @@ import com.example.ui.viewmodel.PurchaseViewModel
 import com.example.ui.viewmodel.ReportsViewModel
 import com.example.ui.viewmodel.SalesViewModel
 import com.example.ui.viewmodel.SettingsViewModel
+import com.example.ui.viewmodel.StockAlertFilter
 import com.example.ui.viewmodel.SupplierViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -253,13 +254,18 @@ private fun IsolatedSessionHost(
         viewModelStoreOwner = session.viewModelStoreOwner,
         key = "dashboard_$token",
         factory = DashboardViewModel.Factory(
-          session.productRepo,
-          session.supplierRepo,
-          session.customerRepo,
-          session.subledgerRepo,
-          session.salesRepo,
-          session.purchaseRepo,
-          session.inventoryRepo
+          productRepository = session.productRepo,
+          supplierRepository = session.supplierRepo,
+          customerRepository = session.customerRepo,
+          subledgerRepository = session.subledgerRepo,
+          salesRepository = session.salesRepo,
+          purchaseRepository = session.purchaseRepo,
+          inventoryRepository = session.inventoryRepo,
+          expenseRepository = session.expenseRepo,
+          returnRepository = session.returnRepo,
+          lifecycleRepository = session.lifecycleRepo,
+          refundRepository = session.refundRepo,
+          settingsRepository = session.settingsRepo
         )
       )
       val productViewModel: ProductViewModel = viewModel(
@@ -329,7 +335,9 @@ private fun IsolatedSessionHost(
           inventoryRepo = session.inventoryRepo,
           expenseRepo = session.expenseRepo,
           subledgerRepo = session.subledgerRepo,
-          returnRepo = session.returnRepo
+          returnRepo = session.returnRepo,
+          lifecycleRepo = session.lifecycleRepo,
+          refundRepo = session.refundRepo
         )
       )
       val paymentReminderViewModel: PaymentReminderViewModel = viewModel(
@@ -561,7 +569,10 @@ fun MainAppContent(
         )
         NavigationBarItem(
           selected = currentScreen == Screen.STOCK,
-          onClick = { currentScreen = Screen.STOCK },
+          onClick = {
+            inventoryViewModel.setAlertFilter(StockAlertFilter.ALL)
+            currentScreen = Screen.STOCK
+          },
           icon = { Icon(Icons.Default.Inventory2, contentDescription = "Stock") },
           label = { Text("Stock", fontSize = 10.sp, maxLines = 1, fontWeight = if (currentScreen == Screen.STOCK) FontWeight.Bold else FontWeight.Normal) },
           colors = NavigationBarItemDefaults.colors(
@@ -587,7 +598,10 @@ fun MainAppContent(
         )
         NavigationBarItem(
           selected = currentScreen == Screen.PURCHASE,
-          onClick = { currentScreen = Screen.PURCHASE },
+          onClick = {
+            purchaseViewModel.setOverdueOnlyFilter(false)
+            currentScreen = Screen.PURCHASE
+          },
           icon = { Icon(Icons.Default.ShoppingCart, contentDescription = "Purchase") },
           label = { Text("Purchase", fontSize = 10.sp, maxLines = 1, fontWeight = if (currentScreen == Screen.PURCHASE) FontWeight.Bold else FontWeight.Normal) },
           colors = NavigationBarItemDefaults.colors(
@@ -640,7 +654,12 @@ fun MainAppContent(
       when (currentScreen) {
         Screen.DASHBOARD -> DashboardScreen(
           viewModel = dashboardViewModel,
-          onNavigate = { currentScreen = it },
+          onNavigate = {
+            if (it == Screen.PAYMENT_REMINDERS) {
+              paymentReminderViewModel.onToggleOverdueOnly(false)
+            }
+            currentScreen = it
+          },
           onQuickAddProduct = {
             productViewModel.openAddDialog()
             currentScreen = Screen.PRODUCTS
@@ -652,6 +671,30 @@ fun MainAppContent(
           onQuickAddSupplier = {
             supplierViewModel.openAddDialog()
             currentScreen = Screen.SUPPLIERS
+          },
+          onOpenLowStockAlert = {
+            inventoryViewModel.setSelectedTab(0)
+            inventoryViewModel.setAlertFilter(StockAlertFilter.LOW_STOCK)
+            currentScreen = Screen.STOCK
+          },
+          onOpenExpiringSoonAlert = {
+            inventoryViewModel.setSelectedTab(0)
+            inventoryViewModel.setAlertFilter(StockAlertFilter.EXPIRING_SOON)
+            currentScreen = Screen.STOCK
+          },
+          onOpenExpiredStockAlert = {
+            inventoryViewModel.setSelectedTab(0)
+            inventoryViewModel.setAlertFilter(StockAlertFilter.EXPIRED)
+            currentScreen = Screen.STOCK
+          },
+          onOpenOverdueCustomersAlert = {
+            paymentReminderViewModel.onToggleOutstandingOnly(true)
+            paymentReminderViewModel.onToggleOverdueOnly(true)
+            currentScreen = Screen.PAYMENT_REMINDERS
+          },
+          onOpenOverdueSuppliersAlert = {
+            purchaseViewModel.setOverdueOnlyFilter(true)
+            currentScreen = Screen.PURCHASE
           }
         )
         Screen.PRODUCTS -> ProductListScreen(viewModel = productViewModel)

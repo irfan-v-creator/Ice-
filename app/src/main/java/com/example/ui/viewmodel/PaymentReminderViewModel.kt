@@ -10,6 +10,7 @@ import com.example.data.repository.PrepareDraftResult
 import com.example.data.repository.SalesRepository
 import com.example.data.repository.SubledgerRepository
 import com.example.domain.engine.ComposedReminder
+import com.example.domain.engine.PaymentAllocationEngine
 import com.example.domain.engine.PaymentReminderEngine
 import com.example.domain.engine.PhoneValidationResult
 import com.example.domain.engine.SubledgerCalculationEngine
@@ -48,7 +49,9 @@ data class CustomerReminderRowUi(
   val netOutstandingPaise: Long,
   val unpaidInvoiceCount: Int,
   val phoneValidation: PhoneValidationResult,
-  val latestReminder: CustomerPaymentReminder?
+  val latestReminder: CustomerPaymentReminder?,
+  val overdueInvoiceCount: Int = 0,
+  val overdueAmountPaise: Long = 0L
 ) {
   val isEligibleForReminder: Boolean
     get() = netOutstandingPaise > 0L && phoneValidation.isValid
@@ -60,6 +63,7 @@ data class PaymentReminderDashboardUiState(
   val totalOutstandingReceivablesPaise: Long = 0L,
   val searchQuery: String = "",
   val outstandingOnly: Boolean = true,
+  val overdueOnly: Boolean = false,
   val statusFilter: ReminderStatusFilter = ReminderStatusFilter.ALL
 )
 
@@ -87,6 +91,7 @@ class PaymentReminderViewModel(
 
   val searchQuery = MutableStateFlow("")
   val outstandingOnly = MutableStateFlow(true)
+  val overdueOnly = MutableStateFlow(false)
   val statusFilter = MutableStateFlow(ReminderStatusFilter.ALL)
 
   private val _previewState = MutableStateFlow<ReminderPreviewUiState?>(null)
@@ -129,28 +134,35 @@ class PaymentReminderViewModel(
     salesRepository.allSales,
     reminderRepository.latestReminderByCustomer
   ) { customers, entries, sales, latestMap ->
+    val now = System.currentTimeMillis()
     val activeEntriesByCustomer = entries
       .filter { !it.isReversed && it.partyType == PartyType.CUSTOMER }
       .groupBy { it.partyId }
-    val unpaidSalesCountByCustomer = sales
-      .filter {
-        it.invoiceStatus == com.example.domain.model.InvoiceStatus.ACTIVE &&
-          it.paymentStatus != com.example.domain.model.PaymentStatus.PAID &&
-          it.balanceDuePaise > 0L
-      }
+    val unpaidSales = sales.filter {
+      it.invoiceStatus == com.example.domain.model.InvoiceStatus.ACTIVE &&
+        it.paymentStatus != com.example.domain.model.PaymentStatus.PAID &&
+        it.balanceDuePaise > 0L
+    }
+    val unpaidSalesCountByCustomer = unpaidSales
       .groupingBy { it.customerId }
       .eachCount()
+    val overdueSalesByCustomer = unpaidSales
+      .filter { PaymentAllocationEngine.isInvoiceOverdueAsOf(it.dueDate, now) }
+      .groupBy { it.customerId }
 
     customers.map { customer ->
       val partyEntries = activeEntriesByCustomer[customer.id] ?: emptyList()
       val netBalance = SubledgerCalculationEngine.calculateCustomerBalance(partyEntries)
       val phoneValidation = PaymentReminderEngine.normalizeAndValidatePhone(customer.phoneNumber)
+      val overdueList = overdueSalesByCustomer[customer.id] ?: emptyList()
       CustomerReminderRowUi(
         customer = customer,
         netOutstandingPaise = netBalance,
         unpaidInvoiceCount = unpaidSalesCountByCustomer[customer.id] ?: 0,
         phoneValidation = phoneValidation,
-        latestReminder = latestMap[customer.id]
+        latestReminder = latestMap[customer.id],
+        overdueInvoiceCount = overdueList.size,
+        overdueAmountPaise = overdueList.sumOf { it.balanceDuePaise }
       )
     }
   }
@@ -159,13 +171,15 @@ class PaymentReminderViewModel(
     rawCustomerInputs,
     searchQuery,
     outstandingOnly,
+    overdueOnly,
     statusFilter
-  ) { allRows, query, onlyOutstanding, status ->
+  ) { allRows, query, onlyOutstanding, onlyOverdue, status ->
     val q = query.trim().lowercase()
     val filtered = allRows
       .filter { row ->
-        val visibleArchive = row.customer.isActive || row.netOutstandingPaise > 0L || row.latestReminder != null
-        val matchesOutstanding = !onlyOutstanding || row.netOutstandingPaise > 0L
+        val visibleArchive = row.customer.isActive || row.netOutstandingPaise > 0L || row.latestReminder != null || row.overdueInvoiceCount > 0
+        val matchesOutstanding = !onlyOutstanding || row.netOutstandingPaise > 0L || (onlyOverdue && row.overdueInvoiceCount > 0)
+        val matchesOverdue = !onlyOverdue || row.overdueInvoiceCount > 0
         val matchesQuery = q.isEmpty() ||
           row.customer.shopName.lowercase().contains(q) ||
           row.customer.ownerName.lowercase().contains(q) ||
@@ -178,7 +192,7 @@ class PaymentReminderViewModel(
           ReminderStatusFilter.USER_CONFIRMED_SENT -> row.latestReminder?.status == ReminderStatus.USER_CONFIRMED_SENT
           ReminderStatusFilter.FAILED -> row.latestReminder?.status == ReminderStatus.FAILED
         }
-        visibleArchive && matchesOutstanding && matchesQuery && matchesStatus
+        visibleArchive && matchesOutstanding && matchesOverdue && matchesQuery && matchesStatus
       }
       .sortedWith(compareByDescending<CustomerReminderRowUi> { it.netOutstandingPaise }.thenBy { it.customer.shopName.lowercase() })
 
@@ -193,6 +207,7 @@ class PaymentReminderViewModel(
       totalOutstandingReceivablesPaise = totalOutstanding,
       searchQuery = query,
       outstandingOnly = onlyOutstanding,
+      overdueOnly = onlyOverdue,
       statusFilter = status
     )
   }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), PaymentReminderDashboardUiState())
@@ -203,6 +218,10 @@ class PaymentReminderViewModel(
 
   fun onToggleOutstandingOnly(onlyOutstanding: Boolean) {
     outstandingOnly.value = onlyOutstanding
+  }
+
+  fun onToggleOverdueOnly(onlyOverdue: Boolean) {
+    overdueOnly.value = onlyOverdue
   }
 
   fun onStatusFilterSelected(filter: ReminderStatusFilter) {

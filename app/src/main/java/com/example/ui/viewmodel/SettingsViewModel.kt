@@ -10,6 +10,7 @@ import com.example.data.local.IceTrackDatabase
 import com.example.data.repository.SettingsRepository
 import com.example.service.BackupRestoreService
 import com.example.service.BackupValidationResult
+import com.example.service.LocalOverwriteConflictStatus
 import com.example.session.SessionMutationGate
 import com.example.session.guardSessionMutation
 import kotlinx.coroutines.CancellationException
@@ -32,7 +33,9 @@ data class SettingsUiState(
   val isBackupBusy: Boolean = false,
   val backupMessage: String? = null,
   val pendingRestoreValidation: BackupValidationResult? = null,
-  val pendingRestoreJson: String? = null
+  val pendingRestoreJson: String? = null,
+  val pendingRestoreConflict: LocalOverwriteConflictStatus? = null,
+  val confirmedOverwriteNewerData: Boolean = false
 )
 
 class SettingsViewModel(
@@ -162,11 +165,17 @@ class SettingsViewModel(
     viewModelScope.launch {
       _uiState.value = _uiState.value.copy(isBackupBusy = true, backupMessage = null)
       try {
-        val (rawJson, validation) = withContext(Dispatchers.IO) {
+        val (rawJson, validation, conflict) = withContext(Dispatchers.IO) {
           val text = context.contentResolver.openInputStream(uri)?.use { input ->
             input.bufferedReader(Charsets.UTF_8).readText()
           } ?: error("Unable to read selected backup file.")
-          text to BackupRestoreService.validateBackupJson(text)
+          val validated = BackupRestoreService.validateBackupJson(text)
+          val conflictStatus = if (validated.isValid && database != null) {
+            BackupRestoreService.checkLocalOverwriteConflict(database, validated.exportedAt)
+          } else {
+            null
+          }
+          Triple(text, validated, conflictStatus)
         }
         if (!validation.isValid) {
           _uiState.value = _uiState.value.copy(
@@ -177,7 +186,9 @@ class SettingsViewModel(
           _uiState.value = _uiState.value.copy(
             isBackupBusy = false,
             pendingRestoreValidation = validation,
-            pendingRestoreJson = rawJson
+            pendingRestoreJson = rawJson,
+            pendingRestoreConflict = conflict,
+            confirmedOverwriteNewerData = !(conflict?.hasNewerLocalDataThanBackup ?: false)
           )
         }
       } catch (e: CancellationException) {
@@ -191,10 +202,16 @@ class SettingsViewModel(
     }
   }
 
+  fun setConfirmedOverwriteNewerData(confirmed: Boolean) {
+    _uiState.value = _uiState.value.copy(confirmedOverwriteNewerData = confirmed)
+  }
+
   fun dismissRestorePreview() {
     _uiState.value = _uiState.value.copy(
       pendingRestoreValidation = null,
-      pendingRestoreJson = null
+      pendingRestoreJson = null,
+      pendingRestoreConflict = null,
+      confirmedOverwriteNewerData = false
     )
   }
 
@@ -204,6 +221,7 @@ class SettingsViewModel(
       return
     }
     val json = _uiState.value.pendingRestoreJson ?: return
+    val confirmedNewerOverwrite = _uiState.value.confirmedOverwriteNewerData
     if (_uiState.value.isBackupBusy) return
     viewModelScope.launch {
       _uiState.value = _uiState.value.copy(isBackupBusy = true, backupMessage = null)
@@ -213,7 +231,9 @@ class SettingsViewModel(
             db = db,
             jsonString = json,
             reason = reason,
-            mutationGate = mutationGate
+            mutationGate = mutationGate,
+            blockIfLocalDataIsNewerWithoutConfirmation = true,
+            confirmedOverwriteNewerLocalData = confirmedNewerOverwrite
           )
         }
         if (result.isValid) {
@@ -221,6 +241,8 @@ class SettingsViewModel(
             isBackupBusy = false,
             pendingRestoreValidation = null,
             pendingRestoreJson = null,
+            pendingRestoreConflict = null,
+            confirmedOverwriteNewerData = false,
             backupMessage = "Restore complete: ${result.productCount} products, ${result.customerCount} shops, ${result.salesCount} sales, ${result.purchaseCount} purchases restored."
           )
         } else {
@@ -228,6 +250,8 @@ class SettingsViewModel(
             isBackupBusy = false,
             pendingRestoreValidation = null,
             pendingRestoreJson = null,
+            pendingRestoreConflict = null,
+            confirmedOverwriteNewerData = false,
             backupMessage = result.errorMessage ?: "Restore failed."
           )
         }
@@ -238,6 +262,8 @@ class SettingsViewModel(
           isBackupBusy = false,
           pendingRestoreValidation = null,
           pendingRestoreJson = null,
+          pendingRestoreConflict = null,
+          confirmedOverwriteNewerData = false,
           backupMessage = "Restore failed: ${e.message ?: "Unknown error"}"
         )
       }

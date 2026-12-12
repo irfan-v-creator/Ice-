@@ -257,7 +257,7 @@ class Phase2LedgerAdvanceAndIdempotencyTest {
         5000L, PaymentMethod.CASH, ""
       )
       salesRepo.createSalesInvoice(
-        custId, "INV-ST-1", now - dayMs, now - 1000L,
+        custId, "INV-ST-1", now - 2 * dayMs, now - dayMs,
         listOf(SalesRepository.RequestedSaleLine(prodId, 10, 2000L)),
         5000L, PaymentMethod.UPI, ""
       )

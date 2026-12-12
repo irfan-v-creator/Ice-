@@ -301,13 +301,33 @@ fun PaymentReminderDashboardScreen(
         }
       }
 
-      // Reminder Status Filter Chips
+      // Reminder Status & Overdue Filter Chips
       Row(
         modifier = Modifier
           .fillMaxWidth()
           .horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(8.dp)
       ) {
+        FilterChip(
+          selected = state.overdueOnly,
+          onClick = { viewModel.onToggleOverdueOnly(!state.overdueOnly) },
+          label = { Text("Overdue Only", maxLines = 1) },
+          colors = FilterChipDefaults.filterChipColors(
+            selectedContainerColor = FigmaRed.copy(alpha = 0.12f),
+            selectedLabelColor = FigmaRed,
+            containerColor = FigmaWhite,
+            labelColor = FigmaInk
+          ),
+          border = FilterChipDefaults.filterChipBorder(
+            borderColor = FigmaLine,
+            selectedBorderColor = FigmaRed,
+            enabled = true,
+            selected = state.overdueOnly
+          ),
+          modifier = Modifier
+            .defaultMinSize(minHeight = 48.dp)
+            .testTag("reminder_overdue_only_chip")
+        )
         ReminderStatusFilter.entries.forEach { filter ->
           val selected = state.statusFilter == filter
           FilterChip(
@@ -326,7 +346,9 @@ fun PaymentReminderDashboardScreen(
               enabled = true,
               selected = selected
             ),
-            modifier = Modifier.testTag("reminder_status_filter_${filter.name}")
+            modifier = Modifier
+              .defaultMinSize(minHeight = 48.dp)
+              .testTag("reminder_status_filter_${filter.name}")
           )
         }
       }
@@ -401,13 +423,19 @@ fun PaymentReminderDashboardScreen(
     AlertDialog(
       onDismissRequest = { appChooserCommand = null },
       containerColor = FigmaWhite,
+      shape = RoundedCornerShape(16.dp),
       title = {
-        Text("Choose WhatsApp App", fontWeight = FontWeight.Bold, color = FigmaInk)
+        Text("Choose WhatsApp App", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = FigmaInk)
       },
       text = {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(
+          modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState()),
+          verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
           Text(
-            text = "Select which WhatsApp application to open with the pre-filled reminder.",
+            text = "Select which WhatsApp app to open with the ready reminder message.",
             style = MaterialTheme.typography.bodySmall,
             color = FigmaMuted
           )
@@ -430,8 +458,11 @@ fun PaymentReminderDashboardScreen(
       },
       confirmButton = {},
       dismissButton = {
-        TextButton(onClick = { appChooserCommand = null }) {
-          Text("Cancel", color = FigmaMuted)
+        TextButton(
+          onClick = { appChooserCommand = null },
+          modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+        ) {
+          Text("Cancel", color = FigmaInk, fontWeight = FontWeight.SemiBold)
         }
       }
     )
@@ -470,25 +501,31 @@ fun PaymentReminderDashboardScreen(
         unavailableFallbackMessage = null
       },
       containerColor = FigmaWhite,
+      shape = RoundedCornerShape(16.dp),
       title = {
-        Text("WhatsApp Unavailable", fontWeight = FontWeight.Bold, color = FigmaRed)
+        Text("WhatsApp Unavailable", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = FigmaRed)
       },
       text = {
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(
+          modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState()),
+          verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
           Text(msg, style = MaterialTheme.typography.bodyMedium, color = FigmaInk)
           unavailableFallbackMessage?.let { fallbackText ->
             Surface(
-              shape = RoundedCornerShape(8.dp),
+              shape = RoundedCornerShape(10.dp),
               color = FigmaBackground,
               modifier = Modifier
                 .fillMaxWidth()
-                .border(1.dp, FigmaLine, RoundedCornerShape(8.dp))
+                .border(1.dp, FigmaLine, RoundedCornerShape(10.dp))
             ) {
               Text(
                 text = fallbackText,
                 style = MaterialTheme.typography.bodySmall,
                 color = FigmaInk,
-                modifier = Modifier.padding(10.dp)
+                modifier = Modifier.padding(12.dp)
               )
             }
           }
@@ -503,11 +540,13 @@ fun PaymentReminderDashboardScreen(
               unavailableFallbackMessage = null
               scope.launch { snackbarHostState.showSnackbar("Message copied to clipboard.") }
             },
-            colors = ButtonDefaults.buttonColors(containerColor = FigmaTeal, contentColor = FigmaWhite)
+            colors = ButtonDefaults.buttonColors(containerColor = FigmaTeal, contentColor = FigmaWhite),
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier.defaultMinSize(minHeight = 48.dp)
           ) {
             Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
             Spacer(modifier = Modifier.width(6.dp))
-            Text("Copy Message")
+            Text("Copy Message", fontWeight = FontWeight.SemiBold)
           }
         }
       },
@@ -516,9 +555,10 @@ fun PaymentReminderDashboardScreen(
           onClick = {
             whatsAppUnavailableMessage = null
             unavailableFallbackMessage = null
-          }
+          },
+          modifier = Modifier.defaultMinSize(minHeight = 48.dp)
         ) {
-          Text("Close", color = FigmaMuted)
+          Text("Close", color = FigmaInk, fontWeight = FontWeight.SemiBold)
         }
       }
     )
@@ -607,7 +647,9 @@ private fun CustomerReminderCard(
             }
           )
           Text(
-            text = if (row.unpaidInvoiceCount > 0) {
+            text = if (row.overdueInvoiceCount > 0) {
+              "${row.overdueInvoiceCount} overdue (${SubledgerCalculationEngine.formatPaise(row.overdueAmountPaise)})"
+            } else if (row.unpaidInvoiceCount > 0) {
               "${row.unpaidInvoiceCount} pending invoice(s)"
             } else if (row.netOutstandingPaise > 0L) {
               "Opening / Account Due"
@@ -615,7 +657,8 @@ private fun CustomerReminderCard(
               "Settled"
             },
             style = MaterialTheme.typography.labelSmall,
-            color = FigmaMuted
+            color = if (row.overdueInvoiceCount > 0) FigmaRed else FigmaMuted,
+            fontWeight = if (row.overdueInvoiceCount > 0) FontWeight.SemiBold else FontWeight.Normal
           )
         }
       }
@@ -747,10 +790,12 @@ private fun ReminderPreviewDialog(
   AlertDialog(
     onDismissRequest = onDismiss,
     containerColor = FigmaWhite,
+    shape = RoundedCornerShape(16.dp),
     title = {
       Column {
         Text(
           text = "WhatsApp Reminder Preview",
+          style = MaterialTheme.typography.titleMedium,
           fontWeight = FontWeight.Bold,
           color = FigmaInk
         )
@@ -793,7 +838,7 @@ private fun ReminderPreviewDialog(
         ) {
           StatusPill(
             text = preview.composed.dueKind.displayName,
-            textColor = FigmaTeal,
+            textColor = FigmaNavy,
             containerColor = FigmaSoftTeal
           )
           Text(
@@ -821,13 +866,16 @@ private fun ReminderPreviewDialog(
           )
         }
 
-        TextButton(
+        OutlinedButton(
           onClick = onCopyMessage,
-          modifier = Modifier.align(Alignment.End)
+          shape = RoundedCornerShape(10.dp),
+          modifier = Modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = 48.dp)
         ) {
-          Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp), tint = FigmaTeal)
+          Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp), tint = FigmaNavy)
           Spacer(modifier = Modifier.width(6.dp))
-          Text("Copy Message", color = FigmaTeal)
+          Text("Copy Message", color = FigmaNavy, fontWeight = FontWeight.SemiBold)
         }
       }
     },
@@ -836,22 +884,25 @@ private fun ReminderPreviewDialog(
         onClick = onLaunchWhatsApp,
         enabled = !preview.isLaunching,
         colors = ButtonDefaults.buttonColors(containerColor = FigmaTeal, contentColor = FigmaWhite),
+        shape = RoundedCornerShape(10.dp),
         modifier = Modifier
           .defaultMinSize(minHeight = 48.dp)
           .testTag("open_whatsapp_btn")
       ) {
         Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(16.dp))
         Spacer(modifier = Modifier.width(6.dp))
-        Text(if (preview.isLaunching) "Verifying..." else "Open WhatsApp")
+        Text(if (preview.isLaunching) "Verifying..." else "Open WhatsApp", fontWeight = FontWeight.SemiBold)
       }
     },
     dismissButton = {
       TextButton(
         onClick = onDismiss,
         enabled = !preview.isLaunching,
-        modifier = Modifier.testTag("cancel_preview_btn")
+        modifier = Modifier
+          .defaultMinSize(minHeight = 48.dp)
+          .testTag("cancel_preview_btn")
       ) {
-        Text("Cancel", color = FigmaMuted)
+        Text("Cancel", color = FigmaInk, fontWeight = FontWeight.SemiBold)
       }
     }
   )
@@ -868,14 +919,20 @@ internal fun ReminderSendConfirmationDialog(
   AlertDialog(
     onDismissRequest = onNotSent,
     containerColor = FigmaWhite,
+    shape = RoundedCornerShape(16.dp),
     title = {
       Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Icon(Icons.Default.CheckCircle, contentDescription = null, tint = FigmaTeal)
-        Text("Confirm Reminder Sent?", fontWeight = FontWeight.Bold, color = FigmaInk)
+        Text("Confirm Reminder Sent?", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = FigmaInk)
       }
     },
     text = {
-      Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+      ) {
         Text(
           text = "Did you review and send the WhatsApp reminder to $customerName (${reminder.targetPhoneE164})?",
           style = MaterialTheme.typography.bodyMedium,
@@ -885,42 +942,48 @@ internal fun ReminderSendConfirmationDialog(
           text = "Outstanding shown: ${SubledgerCalculationEngine.formatPaise(reminder.snapshotNetOutstandingPaise)}",
           style = MaterialTheme.typography.bodySmall,
           fontWeight = FontWeight.SemiBold,
-          color = FigmaMuted
+          color = FigmaNavy
         )
         Text(
           text = "Opening WhatsApp does not automatically mark a reminder as sent. Confirm only if you actually tapped Send in WhatsApp.",
-          style = MaterialTheme.typography.labelSmall,
+          style = MaterialTheme.typography.bodySmall,
           color = FigmaMuted
         )
-      }
-    },
-    confirmButton = {
-      Button(
-        onClick = onConfirmSent,
-        colors = ButtonDefaults.buttonColors(containerColor = FigmaTeal, contentColor = FigmaWhite),
-        modifier = Modifier
-          .defaultMinSize(minHeight = 48.dp)
-          .testTag("confirm_sent_yes_btn")
-      ) {
-        Text("Yes, Sent")
-      }
-    },
-    dismissButton = {
-      Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        TextButton(
-          onClick = onFailed,
-          modifier = Modifier.testTag("confirm_sent_failed_btn")
+        Spacer(modifier = Modifier.height(2.dp))
+        Button(
+          onClick = onConfirmSent,
+          colors = ButtonDefaults.buttonColors(containerColor = FigmaTeal, contentColor = FigmaWhite),
+          shape = RoundedCornerShape(10.dp),
+          modifier = Modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = 48.dp)
+            .testTag("confirm_sent_yes_btn")
         ) {
-          Text("Failed", color = FigmaRed)
+          Text("Yes, Sent", fontWeight = FontWeight.SemiBold)
         }
-        TextButton(
+        OutlinedButton(
           onClick = onNotSent,
-          modifier = Modifier.testTag("confirm_sent_no_btn")
+          shape = RoundedCornerShape(10.dp),
+          modifier = Modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = 48.dp)
+            .testTag("confirm_sent_no_btn")
         ) {
-          Text("No, Not Sent", color = FigmaMuted)
+          Text("No, Not Sent", color = FigmaInk, fontWeight = FontWeight.SemiBold)
+        }
+        OutlinedButton(
+          onClick = onFailed,
+          shape = RoundedCornerShape(10.dp),
+          modifier = Modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = 48.dp)
+            .testTag("confirm_sent_failed_btn")
+        ) {
+          Text("Mark as Failed", color = FigmaRed, fontWeight = FontWeight.SemiBold)
         }
       }
-    }
+    },
+    confirmButton = {}
   )
 }
 
@@ -933,6 +996,7 @@ private fun CustomerReminderHistoryDialog(
   AlertDialog(
     onDismissRequest = onDismiss,
     containerColor = FigmaWhite,
+    shape = RoundedCornerShape(16.dp),
     title = {
       Column {
         Text("Reminder Audit History", fontWeight = FontWeight.Bold, color = FigmaInk)
@@ -1009,7 +1073,10 @@ private fun CustomerReminderHistoryDialog(
       }
     },
     confirmButton = {
-      TextButton(onClick = onDismiss) {
+      TextButton(
+        onClick = onDismiss,
+        modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+      ) {
         Text("Close", color = FigmaTeal, fontWeight = FontWeight.SemiBold)
       }
     }

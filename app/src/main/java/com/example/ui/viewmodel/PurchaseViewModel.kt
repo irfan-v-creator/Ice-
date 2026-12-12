@@ -11,12 +11,17 @@ import com.example.data.repository.ReturnRepository
 import com.example.data.repository.SubledgerRepository
 import com.example.data.repository.SupplierRepository
 import com.example.domain.engine.CreditLimitAssessment
+import com.example.domain.engine.PricingResolutionEngine
+import com.example.domain.engine.ResolvedUnitRate
 import com.example.domain.engine.SubledgerCalculationEngine
 import com.example.domain.model.DiscountType
 import com.example.domain.model.InvoiceCancellationPaymentMode
+import com.example.domain.model.InvoiceStatus
+import com.example.domain.model.PackSizeProvenance
 import com.example.domain.model.PartyType
 import com.example.domain.model.PaymentAllocationType
 import com.example.domain.model.PaymentMethod
+import com.example.domain.model.PricingSourceKind
 import com.example.domain.model.Product
 import com.example.domain.model.ProductSupplier
 import com.example.domain.model.ProductUnit
@@ -47,9 +52,15 @@ data class PurchaseItemDraft(
   val costPerPiecePaise: Long,
   val unitType: UnitType = UnitType.PIECE,
   val unitQuantity: Int = quantityPieces,
-  val unitRatePaise: Long = costPerPiecePaise
+  val unitRatePaise: Long = costPerPiecePaise,
+  val itemDiscountPaise: Long = 0L,
+  val pricingSourceKind: PricingSourceKind? = null,
+  val piecesPerBoxSnapshot: Int? = null,
+  val boxesPerCartonSnapshot: Int? = null,
+  val isManualRateOverride: Boolean = false
 ) {
-  val lineTotalPaise: Long get() = quantityPieces.toLong() * costPerPiecePaise
+  val grossLineTotalPaise: Long get() = Math.multiplyExact(unitQuantity.toLong(), unitRatePaise)
+  val lineTotalPaise: Long get() = (grossLineTotalPaise - itemDiscountPaise).coerceAtLeast(0L)
 }
 
 data class PurchaseUiState(
@@ -79,6 +90,13 @@ class PurchaseViewModel(
 
   private val _isLoadingDetail = MutableStateFlow(false)
   val isLoadingDetail: StateFlow<Boolean> = _isLoadingDetail.asStateFlow()
+
+  private val _overdueOnlyFilter = MutableStateFlow(false)
+  val overdueOnlyFilter: StateFlow<Boolean> = _overdueOnlyFilter.asStateFlow()
+
+  fun setOverdueOnlyFilter(enabled: Boolean) {
+    _overdueOnlyFilter.value = enabled
+  }
 
   val suppliers = supplierRepo.allActiveSuppliers.stateIn(
     scope = viewModelScope,
@@ -148,6 +166,37 @@ class PurchaseViewModel(
       }.filterValues { it > 0L }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
 
+  val productUnitsMap: StateFlow<Map<Long, ProductUnit>> =
+    productRepo.allProductUnits.stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.WhileSubscribed(5000),
+      initialValue = emptyMap()
+    )
+
+  val productSuppliersMap: StateFlow<Map<Pair<Long, Long>, ProductSupplier>> =
+    supplierRepo.allProductSuppliers
+      .map { list -> list.associateBy { it.productId to it.supplierId } }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyMap()
+      )
+
+  fun resolveSupplierUnitRate(
+    supplierId: Long,
+    product: Product,
+    productUnit: ProductUnit?,
+    unitType: UnitType
+  ): Result<ResolvedUnitRate> = runCatching {
+    val mapping = if (supplierId != 0L) productSuppliersMap.value[product.id to supplierId] else null
+    PricingResolutionEngine.resolveSupplierUnitCost(
+      product = product,
+      productUnit = productUnit,
+      supplierMapping = mapping,
+      unitType = unitType
+    )
+  }
+
   suspend fun generateNextInvoiceNumber(): String {
     return purchaseRepo.generateNextInvoiceNumber()
   }
@@ -181,22 +230,48 @@ class PurchaseViewModel(
     val supName = inv.partyNameSnapshot.ifBlank { detail.supplier?.name ?: "Supplier #${inv.supplierId}" }
     return buildString {
       appendLine("IceTrack Purchase Invoice #${inv.invoiceNumber}")
+      if (inv.invoiceStatus == InvoiceStatus.CANCELLED) {
+        val cancelDate = inv.cancelledAt?.let { SubledgerCalculationEngine.formatDate(it) } ?: ""
+        appendLine("*** CANCELLED BILL *** ${if (cancelDate.isNotBlank()) "on $cancelDate " else ""}(Reason: ${inv.cancellationReason ?: "Cancelled"})")
+      }
+      if (inv.revisionVersion > 1) {
+        appendLine("Revision: v${inv.revisionVersion}")
+      }
       appendLine("Supplier: $supName")
       appendLine("Date: ${SubledgerCalculationEngine.formatDate(inv.invoiceDate)}")
       appendLine("Status: ${inv.invoiceStatus.displayName} • ${inv.paymentStatus.displayName}")
       appendLine("Batches / Items:")
       detail.items.forEach { item ->
         val name = item.productNameSnapshot.ifBlank { "Product #${item.productId}" }
-        appendLine("- $name [${item.batchNumber}]: ${item.quantityPieces} pcs = ${SubledgerCalculationEngine.formatPaise(item.lineTotalPaise)}")
+        val unitLabel = item.unitType.shortName
+        val qtyDisplay = if (item.unitType == UnitType.PIECE) {
+          "${item.quantityPieces} pcs"
+        } else {
+          "${item.unitQuantity} $unitLabel (${item.quantityPieces} pcs)"
+        }
+        val rateDisplay = "@ ${SubledgerCalculationEngine.formatPaise(item.unitRatePaise)}/$unitLabel"
+        val discDisplay = if (item.itemDiscountPaise > 0L) " - Disc ${SubledgerCalculationEngine.formatPaise(item.itemDiscountPaise)}" else ""
+        val legacyWarning = if (item.packSizeProvenance == PackSizeProvenance.UNAVAILABLE_LEGACY) {
+          " [Legacy pack ratio unavailable]"
+        } else ""
+        appendLine("- $name [${item.batchNumber}]: $qtyDisplay $rateDisplay$discDisplay = ${SubledgerCalculationEngine.formatPaise(item.lineTotalPaise)}$legacyWarning")
       }
       appendLine("Subtotal: ${SubledgerCalculationEngine.formatPaise(inv.subtotalPaise)}")
       if (inv.discountAmountPaise > 0L) {
-        appendLine("Discount: -${SubledgerCalculationEngine.formatPaise(inv.discountAmountPaise)}")
+        appendLine("Bill Discount: -${SubledgerCalculationEngine.formatPaise(inv.discountAmountPaise)}")
       }
-      if (inv.additionalChargesPaise > 0L) {
+      if (inv.capitalizedAcquisitionChargesPaise > 0L) {
+        appendLine("Capitalized Freight/Handling: ${SubledgerCalculationEngine.formatPaise(inv.capitalizedAcquisitionChargesPaise)}")
+      }
+      if (inv.nonInventoryChargesPaise > 0L) {
+        appendLine("Non-Inventory Supplier Charges: ${SubledgerCalculationEngine.formatPaise(inv.nonInventoryChargesPaise)}")
+      } else if (inv.additionalChargesPaise > 0L && inv.capitalizedAcquisitionChargesPaise == 0L) {
         appendLine("Additional Charges: ${SubledgerCalculationEngine.formatPaise(inv.additionalChargesPaise)}")
       }
       appendLine("Total: ${SubledgerCalculationEngine.formatPaise(inv.totalAmountPaise)}")
+      if (detail.totalReturnedAmountPaise > 0L) {
+        appendLine("Returned: -${SubledgerCalculationEngine.formatPaise(detail.totalReturnedAmountPaise)} (${detail.returns.size} return(s))")
+      }
       appendLine("Paid: ${SubledgerCalculationEngine.formatPaise(inv.paidAmountPaise)}")
       append("Balance Payable: ${SubledgerCalculationEngine.formatPaise(inv.balanceDuePaise)}")
     }
@@ -316,6 +391,8 @@ class PurchaseViewModel(
     discountType: DiscountType = DiscountType.NONE,
     discountValueRaw: Long = 0L,
     additionalChargesPaise: Long = 0L,
+    capitalizedAcquisitionChargesPaise: Long? = null,
+    nonInventoryChargesPaise: Long = 0L,
     idempotencyKey: String? = null,
     onCreditLimitExceeded: ((CreditLimitAssessment) -> Unit)? = null,
     onSuccess: () -> Unit,
@@ -335,7 +412,11 @@ class PurchaseViewModel(
             lineTotalPaise = draft.lineTotalPaise,
             unitType = draft.unitType,
             unitQuantity = draft.unitQuantity,
-            unitRatePaise = draft.unitRatePaise
+            unitRatePaise = draft.unitRatePaise,
+            itemDiscountPaise = draft.itemDiscountPaise,
+            piecesPerBoxSnapshot = draft.piecesPerBoxSnapshot,
+            boxesPerCartonSnapshot = draft.boxesPerCartonSnapshot,
+            pricingSourceKind = draft.pricingSourceKind
           )
         }
 
@@ -353,6 +434,8 @@ class PurchaseViewModel(
           discountType = discountType,
           discountValueRaw = discountValueRaw,
           additionalChargesPaise = additionalChargesPaise,
+          capitalizedAcquisitionChargesPaise = capitalizedAcquisitionChargesPaise,
+          nonInventoryChargesPaise = nonInventoryChargesPaise,
           idempotencyKey = idempotencyKey
         )
         onSuccess()

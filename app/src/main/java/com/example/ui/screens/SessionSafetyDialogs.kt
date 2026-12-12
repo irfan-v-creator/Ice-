@@ -117,7 +117,9 @@ fun SessionRecoveryRequiredScreen(
         .testTag("session_recovery_screen")
     ) {
       Column(
-        modifier = Modifier.padding(20.dp),
+        modifier = Modifier
+          .verticalScroll(rememberScrollState())
+          .padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
       ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -130,7 +132,7 @@ fun SessionRecoveryRequiredScreen(
           )
         }
         Text(
-          text = "A previous sign-out or cloud persistence cleanup (${state.marker.phase.name}) did not finish cleanly. Local databases remain preserved and isolated.",
+          text = "A previous sign-out cleanup (${state.marker.phase.name}) did not finish cleanly. Your local business records remain safely saved and separate.",
           style = MaterialTheme.typography.bodySmall,
           color = FigmaInk
         )
@@ -141,7 +143,7 @@ fun SessionRecoveryRequiredScreen(
         ) {
           Text(
             text = state.errorMessage,
-            fontSize = 12.sp,
+            style = MaterialTheme.typography.bodySmall,
             color = FigmaRed,
             modifier = Modifier.padding(10.dp)
           )
@@ -162,7 +164,7 @@ fun SessionRecoveryRequiredScreen(
             .fillMaxWidth()
             .defaultMinSize(minHeight = 48.dp)
         ) {
-          Text("Return to Sign In", color = FigmaNavy)
+          Text("Return to Sign In", color = FigmaNavy, fontWeight = FontWeight.SemiBold)
         }
       }
     }
@@ -191,11 +193,13 @@ fun SessionErrorScreen(
         .border(1.dp, FigmaRed.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
     ) {
       Column(
-        modifier = Modifier.padding(20.dp),
+        modifier = Modifier
+          .verticalScroll(rememberScrollState())
+          .padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
       ) {
         Text(
-          text = "Workspace Initialization Error",
+          text = "Could Not Open Business Workspace",
           style = MaterialTheme.typography.titleMedium,
           fontWeight = FontWeight.Bold,
           color = FigmaRed
@@ -212,7 +216,7 @@ fun SessionErrorScreen(
             .fillMaxWidth()
             .defaultMinSize(minHeight = 48.dp)
         ) {
-          Text("Retry")
+          Text("Retry", fontWeight = FontWeight.SemiBold)
         }
         OutlinedButton(
           onClick = onSignOut,
@@ -220,7 +224,7 @@ fun SessionErrorScreen(
             .fillMaxWidth()
             .defaultMinSize(minHeight = 48.dp)
         ) {
-          Text("Sign Out", color = FigmaNavy)
+          Text("Sign Out", color = FigmaNavy, fontWeight = FontWeight.SemiBold)
         }
       }
     }
@@ -460,6 +464,8 @@ fun SignOutBlockingDialog(
         onCancelSignOut()
       }
     },
+    containerColor = FigmaWhite,
+    shape = RoundedCornerShape(16.dp),
     properties = DialogProperties(
       dismissOnBackPress = prompt.state == SignOutFlowState.PENDING_WRITES_BLOCKED,
       dismissOnClickOutside = false
@@ -471,11 +477,12 @@ fun SignOutBlockingDialog(
           SignOutFlowState.MUTATIONS_FROZEN,
           SignOutFlowState.WAITING_FOR_SAFE_SHUTDOWN,
           SignOutFlowState.DISCARD_AND_SIGNOUT_PENDING -> "Safely Signing Out..."
-          SignOutFlowState.PENDING_WRITES_BLOCKED -> "Pending Cloud Writes Detected"
+          SignOutFlowState.PENDING_WRITES_BLOCKED -> "Pending Operations Detected"
           SignOutFlowState.SIGNOUT_FAILED -> "Sign-Out Cleanup Paused"
           SignOutFlowState.SIGNOUT_COMPLETED,
           SignOutFlowState.IDLE -> "Sign Out"
         },
+        style = MaterialTheme.typography.titleMedium,
         fontWeight = FontWeight.Bold,
         color = if (prompt.state == SignOutFlowState.PENDING_WRITES_BLOCKED || prompt.state == SignOutFlowState.SIGNOUT_FAILED) {
           FigmaRed
@@ -485,7 +492,12 @@ fun SignOutBlockingDialog(
       )
     },
     text = {
-      Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+      ) {
         when (prompt.state) {
           SignOutFlowState.SIGNOUT_CHECKING,
           SignOutFlowState.MUTATIONS_FROZEN,
@@ -493,82 +505,94 @@ fun SignOutBlockingDialog(
           SignOutFlowState.DISCARD_AND_SIGNOUT_PENDING -> {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
               CircularProgressIndicator(color = FigmaTeal, modifier = Modifier.size(24.dp))
-              Text(prompt.statusMessage, fontSize = 13.sp, color = FigmaInk)
+              Text(prompt.statusMessage, style = MaterialTheme.typography.bodySmall, color = FigmaInk)
             }
           }
 
           SignOutFlowState.PENDING_WRITES_BLOCKED -> {
             Text(
               text = prompt.statusMessage.ifBlank {
-                "Cloud write acknowledgement timed out or device is offline. Pending local records (${prompt.pendingLocalSyncCount}) remain safely saved in Room."
+                "Some cloud updates have not finished confirming yet, or the device is offline. Your ${prompt.pendingLocalSyncCount} local records remain safely saved on this device."
               },
-              fontSize = 13.sp,
+              style = MaterialTheme.typography.bodySmall,
               color = FigmaInk
             )
             prompt.errorMessage?.let { err ->
-              Text(err, fontSize = 12.sp, color = FigmaMuted)
+              Text(err, style = MaterialTheme.typography.bodySmall, color = FigmaMuted)
             }
             Text(
-              text = "Choose Wait to retry acknowledgement, Cancel to keep working, or Discard Pending Firestore Writes to clear only unacknowledged cloud cache (local Room data & sync queue stay preserved with reconciliationRequired).",
-              fontSize = 12.sp,
+              text = "Choose Wait to check again, Cancel to keep working, or Discard Pending Writes to clear only unconfirmed cloud cache (your local business records stay safely saved).",
+              style = MaterialTheme.typography.bodySmall,
               color = FigmaNavy
             )
+            Spacer(modifier = Modifier.height(2.dp))
+            Button(
+              onClick = onWaitRetry,
+              colors = ButtonDefaults.buttonColors(containerColor = FigmaTeal, contentColor = FigmaWhite),
+              shape = RoundedCornerShape(10.dp),
+              modifier = Modifier
+                .fillMaxWidth()
+                .defaultMinSize(minHeight = 48.dp)
+                .testTag("signout_wait_btn")
+            ) {
+              Text("Wait & Retry", fontWeight = FontWeight.SemiBold)
+            }
+            Button(
+              onClick = onConfirmDiscardAndSignOut,
+              colors = ButtonDefaults.buttonColors(containerColor = FigmaRed, contentColor = FigmaWhite),
+              shape = RoundedCornerShape(10.dp),
+              modifier = Modifier
+                .fillMaxWidth()
+                .defaultMinSize(minHeight = 48.dp)
+                .testTag("signout_discard_btn")
+            ) {
+              Text("Discard Pending Writes", fontWeight = FontWeight.SemiBold)
+            }
+            OutlinedButton(
+              onClick = onCancelSignOut,
+              shape = RoundedCornerShape(10.dp),
+              modifier = Modifier
+                .fillMaxWidth()
+                .defaultMinSize(minHeight = 48.dp)
+                .testTag("signout_cancel_btn")
+            ) {
+              Text("Cancel Sign-Out", color = FigmaInk, fontWeight = FontWeight.SemiBold)
+            }
           }
 
           SignOutFlowState.SIGNOUT_FAILED -> {
             Text(
-              text = prompt.errorMessage ?: "Cleanup failed before sign-out could complete safely.",
-              fontSize = 13.sp,
+              text = prompt.errorMessage ?: "Sign-out could not complete safely right now. Your local business data is intact.",
+              style = MaterialTheme.typography.bodySmall,
               color = FigmaRed
             )
+            Spacer(modifier = Modifier.height(2.dp))
+            Button(
+              onClick = onWaitRetry,
+              colors = ButtonDefaults.buttonColors(containerColor = FigmaTeal, contentColor = FigmaWhite),
+              shape = RoundedCornerShape(10.dp),
+              modifier = Modifier
+                .fillMaxWidth()
+                .defaultMinSize(minHeight = 48.dp)
+            ) {
+              Text("Retry Sign-Out", fontWeight = FontWeight.SemiBold)
+            }
+            OutlinedButton(
+              onClick = onCancelSignOut,
+              shape = RoundedCornerShape(10.dp),
+              modifier = Modifier
+                .fillMaxWidth()
+                .defaultMinSize(minHeight = 48.dp)
+                .testTag("signout_cancel_btn")
+            ) {
+              Text("Cancel Sign-Out", color = FigmaInk, fontWeight = FontWeight.SemiBold)
+            }
           }
 
           else -> Unit
         }
       }
     },
-    confirmButton = {
-      when (prompt.state) {
-        SignOutFlowState.PENDING_WRITES_BLOCKED -> {
-          Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(
-              onClick = onWaitRetry,
-              colors = ButtonDefaults.buttonColors(containerColor = FigmaTeal, contentColor = FigmaWhite),
-              modifier = Modifier.testTag("signout_wait_btn")
-            ) {
-              Text("Wait")
-            }
-            Button(
-              onClick = onConfirmDiscardAndSignOut,
-              colors = ButtonDefaults.buttonColors(containerColor = FigmaRed, contentColor = FigmaWhite),
-              modifier = Modifier.testTag("signout_discard_btn")
-            ) {
-              Text("Discard Pending Writes")
-            }
-          }
-        }
-
-        SignOutFlowState.SIGNOUT_FAILED -> {
-          Button(
-            onClick = onWaitRetry,
-            colors = ButtonDefaults.buttonColors(containerColor = FigmaTeal, contentColor = FigmaWhite)
-          ) {
-            Text("Retry Sign-Out")
-          }
-        }
-
-        else -> Unit
-      }
-    },
-    dismissButton = {
-      if (prompt.state == SignOutFlowState.PENDING_WRITES_BLOCKED || prompt.state == SignOutFlowState.SIGNOUT_FAILED) {
-        TextButton(
-          onClick = onCancelSignOut,
-          modifier = Modifier.testTag("signout_cancel_btn")
-        ) {
-          Text("Cancel Sign-Out", color = FigmaMuted)
-        }
-      }
-    }
+    confirmButton = {}
   )
 }

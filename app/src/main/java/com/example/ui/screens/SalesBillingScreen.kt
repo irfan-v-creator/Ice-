@@ -67,6 +67,7 @@ import java.util.UUID
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -78,16 +79,21 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.runtime.LaunchedEffect
 import com.example.data.repository.InvoiceLifecycleRepository
 import com.example.data.repository.SalesRepository
 import com.example.domain.engine.CreditLimitAssessment
 import com.example.domain.engine.PaymentAllocationEngine
+import com.example.domain.engine.PricingResolutionEngine
+import com.example.domain.engine.ResolvedUnitRate
 import com.example.domain.engine.SubledgerCalculationEngine
 import com.example.domain.model.Customer
+import com.example.domain.model.CustomerProductPrice
 import com.example.domain.model.DiscountType
 import com.example.domain.model.InvoiceStatus
 import com.example.domain.model.PaymentMethod
 import com.example.domain.model.PaymentStatus
+import com.example.domain.model.PricingSourceKind
 import com.example.domain.model.Product
 import com.example.domain.model.ProductBatch
 import com.example.domain.model.ProductUnit
@@ -102,7 +108,9 @@ import com.example.ui.components.FullScreenFormModal
 import com.example.ui.components.InvoiceDiscountAndChargesInputs
 import com.example.ui.components.SearchPickerOption
 import com.example.ui.components.UnitTypeSelectorRow
+import com.example.ui.components.ZeroPriceConfirmationDialog
 import com.example.ui.components.convertQuantityToPieces
+import com.example.ui.components.formatPricingSourceLabel
 import com.example.ui.components.formatUnitQuantitySummary
 import com.example.ui.theme.FigmaAmber
 import com.example.ui.theme.FigmaBackground
@@ -150,6 +158,8 @@ fun SalesBillingScreen(
   val customerAdvances by viewModel.customerAdvances.collectAsState()
   val customerUnpaidOpeningBalances by viewModel.customerUnpaidOpeningBalances.collectAsState()
   val overdueByCustomer by viewModel.overdueByCustomer.collectAsState()
+  val productUnitsMap by viewModel.productUnitsMap.collectAsState()
+  val customerProductPricesMap by viewModel.customerProductPricesMap.collectAsState()
   val isSubmitting by viewModel.isSubmitting.collectAsState()
   val selectedSalesDetail by viewModel.selectedSalesDetail.collectAsState()
   val context = LocalContext.current
@@ -293,6 +303,8 @@ fun SalesBillingScreen(
       customerBalances = customerBalances,
       customerAdvances = customerAdvances,
       overdueByCustomer = overdueByCustomer,
+      productUnitsMap = productUnitsMap,
+      customerProductPricesMap = customerProductPricesMap,
       isSubmitting = isSubmitting,
       externalErrorMessage = overrideFailureError,
       onClearExternalError = {
@@ -359,68 +371,55 @@ fun SalesBillingScreen(
   }
 
   pendingCreditOverride?.let { pending ->
-    val custName = customers.find { it.id == pending.customerId }?.shopName ?: "Customer #${pending.customerId}"
-    AlertDialog(
-      onDismissRequest = { pendingCreditOverride = null },
-      title = { Text("Customer Credit Limit Exceeded", fontWeight = FontWeight.Bold, color = FigmaRed) },
-      text = {
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-          Text("Shop: $custName", fontWeight = FontWeight.SemiBold, color = FigmaInk)
-          Text("Credit Limit: ${SubledgerCalculationEngine.formatPaise(pending.assessment.creditLimitPaise)}", fontSize = 13.sp, color = FigmaInk)
-          Text("Current Balance: ${SubledgerCalculationEngine.formatPaise(pending.assessment.currentBalancePaise)}", fontSize = 13.sp, color = FigmaMuted)
-          Text("Projected Balance: ${SubledgerCalculationEngine.formatPaise(pending.assessment.projectedBalancePaise)}", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = FigmaRed)
-          Text(
-            "Exceeded by ${SubledgerCalculationEngine.formatPaise(pending.assessment.exceededByPaise)}. Override credit limit and issue bill anyway?",
-            fontSize = 12.sp,
-            color = FigmaMuted
-          )
-        }
-      },
-      confirmButton = {
-        Button(
-          onClick = {
-            viewModel.createSalesInvoice(
-              customerId = pending.customerId,
-              invoiceNumber = pending.invoiceNumber,
-              invoiceDate = pending.invoiceDate,
-              dueDate = pending.dueDate,
-              items = pending.items,
-              paidAmountPaise = pending.paidAmountPaise,
-              paymentMethod = pending.paymentMethod,
-              notes = pending.notes,
-              allowExpired = pending.allowExpired,
-              applyAvailableAdvance = pending.applyAvailableAdvance,
-              allowCreditLimitOverride = true,
-              discountType = pending.discountType,
-              discountValueRaw = pending.discountValueRaw,
-              additionalChargesPaise = pending.additionalChargesPaise,
-              idempotencyKey = pending.idempotencyKey,
-              onSuccess = {
-                pendingCreditOverride = null
-                overrideFailureError = null
-                newSaleIdempotencyKey = UUID.randomUUID().toString()
-                showNewSaleDialog = false
-              },
-              onError = { err ->
-                pendingCreditOverride = null
-                overrideFailureError = err
-                scope.launch { snackbarHostState.showSnackbar(err) }
-              }
-            )
+    val custName = customers.find { it.id == pending.customerId }?.shopName ?: "Shop #${pending.customerId}"
+    com.example.ui.components.IceTrackAdaptiveDialog(
+      title = "Credit Limit Exceeded",
+      onDismiss = { pendingCreditOverride = null },
+      isDestructive = true,
+      confirmButtonText = "Override & Issue Bill",
+      confirmEnabled = !isSubmitting,
+      confirmTestTag = "confirm_sale_credit_override_btn",
+      onConfirm = {
+        viewModel.createSalesInvoice(
+          customerId = pending.customerId,
+          invoiceNumber = pending.invoiceNumber,
+          invoiceDate = pending.invoiceDate,
+          dueDate = pending.dueDate,
+          items = pending.items,
+          paidAmountPaise = pending.paidAmountPaise,
+          paymentMethod = pending.paymentMethod,
+          notes = pending.notes,
+          allowExpired = pending.allowExpired,
+          applyAvailableAdvance = pending.applyAvailableAdvance,
+          allowCreditLimitOverride = true,
+          discountType = pending.discountType,
+          discountValueRaw = pending.discountValueRaw,
+          additionalChargesPaise = pending.additionalChargesPaise,
+          idempotencyKey = pending.idempotencyKey,
+          onSuccess = {
+            pendingCreditOverride = null
+            overrideFailureError = null
+            newSaleIdempotencyKey = UUID.randomUUID().toString()
+            showNewSaleDialog = false
           },
-          enabled = !isSubmitting,
-          colors = ButtonDefaults.buttonColors(containerColor = FigmaRed, contentColor = FigmaWhite),
-          modifier = Modifier.testTag("confirm_sale_credit_override_btn")
-        ) {
-          Text("Override & Issue Bill")
-        }
+          onError = { err ->
+            pendingCreditOverride = null
+            overrideFailureError = err
+            scope.launch { snackbarHostState.showSnackbar(err) }
+          }
+        )
       },
-      dismissButton = {
-        TextButton(onClick = { pendingCreditOverride = null }) {
-          Text("Cancel", color = FigmaMuted)
-        }
-      }
-    )
+      dismissButtonText = "Cancel"
+    ) {
+      Text("Shop: $custName", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = FigmaInk)
+      Text("Credit Limit: ${SubledgerCalculationEngine.formatPaise(pending.assessment.creditLimitPaise)}", style = MaterialTheme.typography.bodyMedium, color = FigmaInk)
+      Text("Current Balance: ${SubledgerCalculationEngine.formatPaise(pending.assessment.currentBalancePaise)}", style = MaterialTheme.typography.bodyMedium, color = FigmaMuted)
+      Text("New Balance After Bill: ${SubledgerCalculationEngine.formatPaise(pending.assessment.projectedBalancePaise)}", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold, color = FigmaRed)
+      com.example.ui.components.IceTrackWarningBanner(
+        message = "Exceeded by ${SubledgerCalculationEngine.formatPaise(pending.assessment.exceededByPaise)}. Override credit limit and issue bill anyway?",
+        isError = true
+      )
+    }
   }
 
   // Receive Customer Payment Dialog
@@ -588,43 +587,38 @@ fun SalesBillingScreen(
   }
 
   pendingEditCreditOverride?.let { (req, assessment) ->
-    val custName = allCustomers.find { it.id == req.customerId }?.shopName ?: "Customer #${req.customerId}"
-    AlertDialog(
-      onDismissRequest = { pendingEditCreditOverride = null },
-      title = { Text("Credit Limit Exceeded on Edit", fontWeight = FontWeight.Bold, color = FigmaRed) },
-      text = {
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-          Text("Shop: $custName", fontWeight = FontWeight.SemiBold, color = FigmaInk)
-          Text("Credit Limit: ${SubledgerCalculationEngine.formatPaise(assessment.creditLimitPaise)}", fontSize = 13.sp, color = FigmaInk)
-          Text("Projected Balance: ${SubledgerCalculationEngine.formatPaise(assessment.projectedBalancePaise)}", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = FigmaRed)
-          Text("Exceeded by ${SubledgerCalculationEngine.formatPaise(assessment.exceededByPaise)}. Override limit and save invoice edits?", fontSize = 12.sp, color = FigmaMuted)
-        }
-      },
-      confirmButton = {
-        Button(
-          onClick = {
-            viewModel.editSalesInvoice(
-              request = req.copy(allowCreditLimitOverride = true),
-              onSuccess = {
-                pendingEditCreditOverride = null
-                editExternalError = null
-                showEditDetailDialog = false
-                scope.launch { snackbarHostState.showSnackbar("Invoice updated with credit limit override.") }
-              },
-              onError = { err ->
-                pendingEditCreditOverride = null
-                editExternalError = err
-              }
-            )
+    val custName = allCustomers.find { it.id == req.customerId }?.shopName ?: "Shop #${req.customerId}"
+    com.example.ui.components.IceTrackAdaptiveDialog(
+      title = "Credit Limit Exceeded on Edit",
+      onDismiss = { pendingEditCreditOverride = null },
+      isDestructive = true,
+      confirmButtonText = "Override & Save",
+      confirmEnabled = !isSubmitting,
+      onConfirm = {
+        viewModel.editSalesInvoice(
+          request = req.copy(allowCreditLimitOverride = true),
+          onSuccess = {
+            pendingEditCreditOverride = null
+            editExternalError = null
+            showEditDetailDialog = false
+            scope.launch { snackbarHostState.showSnackbar("Invoice updated with credit limit override.") }
           },
-          enabled = !isSubmitting,
-          colors = ButtonDefaults.buttonColors(containerColor = FigmaRed, contentColor = FigmaWhite)
-        ) { Text("Override & Save") }
+          onError = { err ->
+            pendingEditCreditOverride = null
+            editExternalError = err
+          }
+        )
       },
-      dismissButton = {
-        TextButton(onClick = { pendingEditCreditOverride = null }) { Text("Cancel", color = FigmaMuted) }
-      }
-    )
+      dismissButtonText = "Cancel"
+    ) {
+      Text("Shop: $custName", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = FigmaInk)
+      Text("Credit Limit: ${SubledgerCalculationEngine.formatPaise(assessment.creditLimitPaise)}", style = MaterialTheme.typography.bodyMedium, color = FigmaInk)
+      Text("Projected Balance: ${SubledgerCalculationEngine.formatPaise(assessment.projectedBalancePaise)}", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold, color = FigmaRed)
+      com.example.ui.components.IceTrackWarningBanner(
+        message = "Exceeded by ${SubledgerCalculationEngine.formatPaise(assessment.exceededByPaise)}. Override limit and save invoice edits?",
+        isError = true
+      )
+    }
   }
 }
 
@@ -739,6 +733,8 @@ fun CreateSalesInvoiceDialog(
   customerBalances: Map<Long, Long> = emptyMap(),
   customerAdvances: Map<Long, Long> = emptyMap(),
   overdueByCustomer: Map<Long, SalesRepository.OverdueInvoiceSummary> = emptyMap(),
+  productUnitsMap: Map<Long, ProductUnit> = emptyMap(),
+  customerProductPricesMap: Map<Pair<Long, Long>, CustomerProductPrice> = emptyMap(),
   isSubmitting: Boolean = false,
   externalErrorMessage: String? = null,
   onClearExternalError: () -> Unit = {},
@@ -763,7 +759,6 @@ fun CreateSalesInvoiceDialog(
     onError: (String) -> Unit
   ) -> Unit
 ) {
-  val coroutineScope = androidx.compose.runtime.rememberCoroutineScope()
   val initialNow = remember { System.currentTimeMillis() }
   var selectedCustomerId by remember { mutableStateOf(customers.firstOrNull()?.id ?: 0L) }
   var invoiceNumber by remember { mutableStateOf("") }
@@ -790,7 +785,7 @@ fun CreateSalesInvoiceDialog(
   var showProductPicker by remember { mutableStateOf(false) }
   var showOverdueConfirmDialog by remember { mutableStateOf(false) }
 
-  androidx.compose.runtime.LaunchedEffect(Unit) {
+  LaunchedEffect(Unit) {
     if (invoiceNumber.isBlank()) {
       invoiceNumber = onGenerateInvoiceNumber()
     }
@@ -803,30 +798,168 @@ fun CreateSalesInvoiceDialog(
   var selectedUnitType by remember { mutableStateOf(UnitType.PIECE) }
   var quantityInput by remember { mutableStateOf("") }
   var priceInput by remember { mutableStateOf("") }
+  var itemDiscountInput by remember { mutableStateOf("0") }
+  var isManualRateOverride by remember { mutableStateOf(false) }
+  var activePricingSourceKind by remember { mutableStateOf<PricingSourceKind?>(null) }
+  var overrideResetBanner by remember { mutableStateOf<String?>(null) }
+  var lastResolutionContext by remember { mutableStateOf<Triple<Long, Long, UnitType>?>(null) }
+  var lastMasterSignature by remember { mutableStateOf<String?>(null) }
+  var suppressAutoResolveOnce by remember { mutableStateOf(false) }
+  var pendingMasterSyncPrompt by remember { mutableStateOf<ResolvedUnitRate?>(null) }
+  var pendingZeroPriceLine by remember { mutableStateOf<SalesItemDraft?>(null) }
+  var pendingZeroTotalSubmit by remember { mutableStateOf<Triple<Long, Long, Long>?>(null) }
   var editingItemIndex by remember { mutableStateOf<Int?>(null) }
 
-  fun autoFillPrice(custId: Long, prodId: Long) {
-    val prod = products.find { it.id == prodId } ?: return
-    coroutineScope.launch {
-      val pricePaise = onGetPrice(custId, prodId, prod.defaultSellingPricePaise)
-      priceInput = SubledgerCalculationEngine.formatPaiseForInput(pricePaise)
-    }
-  }
-
-  androidx.compose.runtime.LaunchedEffect(selectedCustomerId, selectedProductId) {
-    if (selectedProductId != 0L && !unitCache.containsKey(selectedProductId)) {
+  LaunchedEffect(selectedProductId) {
+    if (selectedProductId != 0L && !productUnitsMap.containsKey(selectedProductId) && !unitCache.containsKey(selectedProductId)) {
       unitCache[selectedProductId] = onGetProductUnit(selectedProductId)
-    }
-    if (priceInput.isBlank() && selectedCustomerId != 0L && selectedProductId != 0L) {
-      autoFillPrice(selectedCustomerId, selectedProductId)
     }
   }
 
   val selectedCustomer = customers.find { it.id == selectedCustomerId }
   val selectedProduct = products.find { it.id == selectedProductId }
-  val selectedProductUnit = unitCache[selectedProductId]
+  val selectedProductUnit = productUnitsMap[selectedProductId] ?: unitCache[selectedProductId]
   val piecesPerBox = (selectedProductUnit?.piecesPerBox ?: 1).coerceAtLeast(1)
   val boxesPerCarton = (selectedProductUnit?.boxesPerCarton ?: 1).coerceAtLeast(1)
+
+  val liveCustomPrice = if (selectedCustomerId != 0L && selectedProductId != 0L) {
+    customerProductPricesMap[selectedCustomerId to selectedProductId]
+  } else null
+
+  fun resolveCustomerUnitRateForUi(
+    prod: Product,
+    unit: ProductUnit?,
+    custPrice: CustomerProductPrice?,
+    unitType: UnitType
+  ): ResolvedUnitRate {
+    val effectiveUnit = unit ?: ProductUnit(productId = prod.id, piecesPerBox = 1, boxesPerCarton = 1)
+    return PricingResolutionEngine.resolveCustomerUnitPrice(
+      product = prod,
+      productUnit = effectiveUnit,
+      customerPrice = custPrice,
+      unitType = unitType
+    )
+  }
+
+  val liveResolution = remember(selectedProduct, selectedProductUnit, liveCustomPrice, selectedUnitType) {
+    selectedProduct?.let { prod ->
+      runCatching {
+        resolveCustomerUnitRateForUi(prod, selectedProductUnit, liveCustomPrice, selectedUnitType)
+      }.getOrNull()
+    }
+  }
+
+  val currentMasterSignature = remember(selectedProduct, selectedProductUnit, liveCustomPrice) {
+    if (selectedProduct == null) {
+      ""
+    } else {
+      "${selectedProduct.defaultSellingPricePaise}|${selectedProduct.defaultSellingPricePerBoxPaise}|" +
+        "${selectedProductUnit?.piecesPerBox}|${selectedProductUnit?.boxesPerCarton}|" +
+        "${liveCustomPrice?.customSellingPricePaise}|${liveCustomPrice?.customSellingPricePerBoxPaise}"
+    }
+  }
+
+  LaunchedEffect(selectedCustomerId, selectedProductId, selectedUnitType, currentMasterSignature) {
+    val prod = selectedProduct ?: return@LaunchedEffect
+    if (selectedCustomerId == 0L) return@LaunchedEffect
+    val ctx = Triple(selectedCustomerId, selectedProductId, selectedUnitType)
+    if (suppressAutoResolveOnce) {
+      suppressAutoResolveOnce = false
+      lastResolutionContext = ctx
+      lastMasterSignature = currentMasterSignature
+      return@LaunchedEffect
+    }
+
+    val resolved = resolveCustomerUnitRateForUi(prod, selectedProductUnit, liveCustomPrice, selectedUnitType)
+    val contextChanged = lastResolutionContext != null && lastResolutionContext != ctx
+    val masterChanged = lastMasterSignature != null && lastMasterSignature != currentMasterSignature
+
+    when {
+      contextChanged -> {
+        if (isManualRateOverride) {
+          overrideResetBanner = "Manual rate cleared when switching context; auto-resolved new ${selectedUnitType.shortName} rate."
+        } else {
+          overrideResetBanner = null
+        }
+        isManualRateOverride = false
+        priceInput = SubledgerCalculationEngine.formatPaiseForInput(resolved.ratePaise)
+        activePricingSourceKind = resolved.sourceKind
+      }
+      lastResolutionContext == null -> {
+        priceInput = SubledgerCalculationEngine.formatPaiseForInput(resolved.ratePaise)
+        activePricingSourceKind = resolved.sourceKind
+      }
+      masterChanged && !isManualRateOverride -> {
+        priceInput = SubledgerCalculationEngine.formatPaiseForInput(resolved.ratePaise)
+        activePricingSourceKind = resolved.sourceKind
+        overrideResetBanner = "Master price or pack size updated; active rate refreshed."
+      }
+      masterChanged && isManualRateOverride -> {
+        pendingMasterSyncPrompt = resolved
+      }
+    }
+    lastResolutionContext = ctx
+    lastMasterSignature = currentMasterSignature
+  }
+
+  // Keep already-added auto-resolved draft lines synchronized if master product prices / pack sizes change live
+  LaunchedEffect(products, productUnitsMap, customerProductPricesMap, selectedCustomerId) {
+    if (items.isEmpty()) return@LaunchedEffect
+    var refreshedAny = false
+    for (idx in items.indices) {
+      val draft = items[idx]
+      val liveProd = products.find { it.id == draft.product.id } ?: continue
+      val liveUnit = productUnitsMap[liveProd.id] ?: unitCache[liveProd.id]
+      val custPrice = if (selectedCustomerId != 0L) customerProductPricesMap[selectedCustomerId to liveProd.id] else null
+      val ppb = (liveUnit?.piecesPerBox ?: draft.piecesPerBoxSnapshot ?: 1).coerceAtLeast(1)
+      val bpc = (liveUnit?.boxesPerCarton ?: draft.boxesPerCartonSnapshot ?: 1).coerceAtLeast(1)
+      val newPieces = convertQuantityToPieces(draft.unitQuantity, draft.unitType, ppb, bpc)
+
+      if (!draft.isManualRateOverride) {
+        val resolved = resolveCustomerUnitRateForUi(liveProd, liveUnit, custPrice, draft.unitType)
+        val unitMultiplier = convertQuantityToPieces(1, draft.unitType, ppb, bpc).coerceAtLeast(1)
+        val newUnitPrice = if (draft.unitType == UnitType.PIECE) {
+          resolved.ratePaise
+        } else {
+          (resolved.ratePaise + unitMultiplier / 2) / unitMultiplier
+        }
+        if (
+          draft.unitRatePaise != resolved.ratePaise ||
+          draft.quantityPieces != newPieces ||
+          draft.piecesPerBoxSnapshot != liveUnit?.piecesPerBox ||
+          draft.boxesPerCartonSnapshot != liveUnit?.boxesPerCarton
+        ) {
+          val maxDisc = Math.multiplyExact(draft.unitQuantity.toLong(), resolved.ratePaise)
+          items[idx] = draft.copy(
+            product = liveProd,
+            quantityPieces = newPieces,
+            unitPricePaise = newUnitPrice,
+            unitRatePaise = resolved.ratePaise,
+            itemDiscountPaise = draft.itemDiscountPaise.coerceAtMost(maxDisc),
+            pricingSourceKind = resolved.sourceKind,
+            piecesPerBoxSnapshot = liveUnit?.piecesPerBox,
+            boxesPerCartonSnapshot = liveUnit?.boxesPerCarton
+          )
+          refreshedAny = true
+        }
+      } else if (
+        draft.quantityPieces != newPieces ||
+        draft.piecesPerBoxSnapshot != liveUnit?.piecesPerBox ||
+        draft.boxesPerCartonSnapshot != liveUnit?.boxesPerCarton
+      ) {
+        items[idx] = draft.copy(
+          product = liveProd,
+          quantityPieces = newPieces,
+          piecesPerBoxSnapshot = liveUnit?.piecesPerBox,
+          boxesPerCartonSnapshot = liveUnit?.boxesPerCarton
+        )
+        refreshedAny = true
+      }
+    }
+    if (refreshedAny) {
+      overrideResetBanner = "Draft line items synchronized with updated master pricing / pack sizes."
+    }
+  }
 
   val selectedBalancePaise = customerBalances[selectedCustomerId] ?: 0L
   val selectedAdvancePaise = customerAdvances[selectedCustomerId] ?: 0L
@@ -885,6 +1018,22 @@ fun CreateSalesInvoiceDialog(
     }
   }
 
+  fun commitDraftLine(draft: SalesItemDraft) {
+    val editIdx = editingItemIndex
+    if (editIdx != null && editIdx in items.indices) {
+      items[editIdx] = draft
+      editingItemIndex = null
+    } else {
+      items.add(draft)
+    }
+    quantityInput = ""
+    itemDiscountInput = "0"
+    selectedUnitType = UnitType.PIECE
+    isManualRateOverride = false
+    overrideResetBanner = null
+    errorMessage = null
+  }
+
   FullScreenFormModal(
     title = "New Sales Invoice",
     subtitle = "FEFO batch dispatch, shop rates & billing",
@@ -938,8 +1087,19 @@ fun CreateSalesInvoiceDialog(
         return@FullScreenFormModal
       }
 
-      val advApplied = if (applyAvailableAdvance) kotlin.math.min(selectedAdvancePaise, totalAmountPaise) else 0L
-      val netCreditExposure = (totalAmountPaise - advApplied - paidPaise).coerceAtLeast(0L)
+      val finalTotals = SubledgerCalculationEngine.computeInvoiceTotals(
+        subtotalPaise = subtotalPaise,
+        discountType = discountType,
+        discountValueRaw = parsedDiscRaw,
+        additionalChargesPaise = parsedCharges
+      )
+      if (finalTotals.totalAmountPaise == 0L) {
+        pendingZeroTotalSubmit = Triple(parsedDiscRaw, parsedCharges, paidPaise)
+        return@FullScreenFormModal
+      }
+
+      val advApplied = if (applyAvailableAdvance) kotlin.math.min(selectedAdvancePaise, finalTotals.totalAmountPaise) else 0L
+      val netCreditExposure = (finalTotals.totalAmountPaise - advApplied - paidPaise).coerceAtLeast(0L)
       if (selectedOverdue != null && netCreditExposure > 0L) {
         showOverdueConfirmDialog = true
         return@FullScreenFormModal
@@ -1069,7 +1229,7 @@ fun CreateSalesInvoiceDialog(
     ) {
       EntitySearchSelectorField(
         label = "Product *",
-        selectedTitle = selectedProduct?.let { "${it.name} (Default: ${SubledgerCalculationEngine.formatPaise(it.defaultSellingPricePaise)})" } ?: "",
+        selectedTitle = selectedProduct?.let { "${it.name} (Default: ${SubledgerCalculationEngine.formatPaise(it.defaultSellingPricePaise)}/pc)" } ?: "",
         selectedSubtitle = "1 Box = $piecesPerBox pcs · 1 Carton = ${piecesPerBox * boxesPerCarton} pcs",
         buttonTestTag = "sales_product_picker_btn",
         placeholder = "Select a product",
@@ -1106,6 +1266,65 @@ fun CreateSalesInvoiceDialog(
         onSelectUnit = { selectedUnitType = it }
       )
 
+      val rateUnitSuffix = when (selectedUnitType) {
+        UnitType.PIECE -> "₹/pc"
+        UnitType.BOX -> "₹/Box"
+        UnitType.CARTON -> "₹/Ctn"
+      }
+
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+      ) {
+        Surface(
+          shape = RoundedCornerShape(6.dp),
+          color = if (isManualRateOverride) FigmaAmber.copy(alpha = 0.14f) else FigmaSoftTeal,
+          modifier = Modifier
+            .semantics(mergeDescendants = true) {}
+            .testTag("sales_rate_source_badge")
+        ) {
+          Text(
+            text = formatPricingSourceLabel(activePricingSourceKind, isManualRateOverride),
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = if (isManualRateOverride) FigmaAmber else FigmaTeal,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+          )
+        }
+        if (isManualRateOverride && liveResolution != null) {
+          TextButton(
+            onClick = {
+              isManualRateOverride = false
+              priceInput = SubledgerCalculationEngine.formatPaiseForInput(liveResolution.ratePaise)
+              activePricingSourceKind = liveResolution.sourceKind
+              overrideResetBanner = null
+            },
+            modifier = Modifier.defaultMinSize(minHeight = 32.dp)
+          ) {
+            Text("Reset Auto Rate", fontSize = 11.sp, color = FigmaTeal)
+          }
+        }
+      }
+
+      overrideResetBanner?.let { banner ->
+        Surface(
+          shape = RoundedCornerShape(8.dp),
+          color = FigmaAmber.copy(alpha = 0.12f),
+          modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, FigmaAmber.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
+            .testTag("sales_override_reset_notice")
+        ) {
+          Text(
+            text = banner,
+            style = MaterialTheme.typography.labelSmall,
+            color = FigmaInk,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+          )
+        }
+      }
+
       Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
         val qtyLabel = when (selectedUnitType) {
           UnitType.PIECE -> "Pieces"
@@ -1114,7 +1333,7 @@ fun CreateSalesInvoiceDialog(
         }
         OutlinedTextField(
           value = quantityInput,
-          onValueChange = { quantityInput = it },
+          onValueChange = { quantityInput = it; errorMessage = null },
           label = { Text(qtyLabel) },
           keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
           singleLine = true,
@@ -1124,20 +1343,58 @@ fun CreateSalesInvoiceDialog(
         )
         OutlinedTextField(
           value = priceInput,
-          onValueChange = { priceInput = it },
-          label = { Text("Price (₹/pc)") },
+          onValueChange = {
+            priceInput = it
+            isManualRateOverride = true
+            activePricingSourceKind = PricingSourceKind.MANUAL_OVERRIDE
+            overrideResetBanner = null
+            errorMessage = null
+          },
+          label = { Text("Rate ($rateUnitSuffix)") },
           keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
           singleLine = true,
-          modifier = Modifier.weight(1f)
+          modifier = Modifier
+            .weight(1f)
+            .testTag("sales_rate_input")
         )
       }
 
+      OutlinedTextField(
+        value = itemDiscountInput,
+        onValueChange = { itemDiscountInput = it; errorMessage = null },
+        label = { Text("Line Discount (₹ Optional)") },
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+        singleLine = true,
+        modifier = Modifier
+          .fillMaxWidth()
+          .testTag("sales_item_discount_input")
+      )
+
       val previewUnitQty = quantityInput.trim().toIntOrNull() ?: 0
       val previewPieces = convertQuantityToPieces(previewUnitQty, selectedUnitType, piecesPerBox, boxesPerCarton)
-      val previewPricePaise = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(priceInput, allowNegative = false, allowEmptyAsZero = true) ?: 0L
-      if (selectedUnitType != UnitType.PIECE && previewUnitQty > 0) {
+      val previewRatePaise = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(priceInput, allowNegative = false, allowEmptyAsZero = true) ?: 0L
+      val previewItemDiscPaise = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(itemDiscountInput, allowNegative = false, allowEmptyAsZero = true) ?: 0L
+      val previewMultiplier = convertQuantityToPieces(1, selectedUnitType, piecesPerBox, boxesPerCarton).coerceAtLeast(1)
+      val previewGross = runCatching { Math.multiplyExact(previewUnitQty.toLong(), previewRatePaise) }.getOrDefault(0L)
+      val previewNet = (previewGross - previewItemDiscPaise).coerceAtLeast(0L)
+
+      if (selectedUnitType != UnitType.PIECE && priceInput.isNotBlank()) {
+        val approxPiecePaise = (previewRatePaise + previewMultiplier / 2) / previewMultiplier
         Text(
-          text = "Converted quantity: $previewPieces pcs · Line amount: ${SubledgerCalculationEngine.formatPaise(previewPieces.toLong() * previewPricePaise)}",
+          text = "Equivalent: ~${SubledgerCalculationEngine.formatPaise(approxPiecePaise)}/pc (${previewMultiplier} pcs/${selectedUnitType.shortName})",
+          style = MaterialTheme.typography.labelSmall,
+          color = FigmaMuted,
+          modifier = Modifier.testTag("sales_piece_equivalent_label")
+        )
+      }
+
+      if (previewUnitQty > 0) {
+        Text(
+          text = if (selectedUnitType != UnitType.PIECE) {
+            "Converted: $previewPieces pcs · Line net: ${SubledgerCalculationEngine.formatPaise(previewNet)}"
+          } else {
+            "Line net: ${SubledgerCalculationEngine.formatPaise(previewNet)}"
+          },
           style = MaterialTheme.typography.labelSmall,
           color = FigmaTeal,
           fontWeight = FontWeight.SemiBold
@@ -1150,6 +1407,8 @@ fun CreateSalesInvoiceDialog(
             onClick = {
               editingItemIndex = null
               quantityInput = ""
+              itemDiscountInput = "0"
+              isManualRateOverride = false
             },
             shape = RoundedCornerShape(8.dp),
             modifier = Modifier.defaultMinSize(minHeight = 48.dp)
@@ -1161,12 +1420,40 @@ fun CreateSalesInvoiceDialog(
           onClick = {
             val prod = products.find { it.id == selectedProductId }
             val unitQty = quantityInput.trim().toIntOrNull()
-            val pricePaise = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(priceInput)
+            val ratePaise = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(
+              priceInput,
+              allowNegative = false,
+              allowEmptyAsZero = false
+            )
+            val lineDiscPaise = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(
+              itemDiscountInput,
+              allowNegative = false,
+              allowEmptyAsZero = true
+            )
 
-            if (prod == null || unitQty == null || unitQty <= 0 || pricePaise == null || pricePaise <= 0L) {
-              errorMessage = "Please enter valid product, positive quantity, and price."
+            if (prod == null || unitQty == null || unitQty <= 0) {
+              errorMessage = "Please select a product and enter a positive quantity."
               return@Button
             }
+            if (ratePaise == null) {
+              errorMessage = "Please enter a valid rate (enter 0 only for intentionally free items)."
+              return@Button
+            }
+            if (lineDiscPaise == null) {
+              errorMessage = "Please enter a valid line discount amount."
+              return@Button
+            }
+            val grossPaise = try {
+              Math.multiplyExact(unitQty.toLong(), ratePaise)
+            } catch (_: ArithmeticException) {
+              errorMessage = "Line total exceeds supported numeric limit."
+              return@Button
+            }
+            if (lineDiscPaise > grossPaise) {
+              errorMessage = "Line discount cannot exceed line amount."
+              return@Button
+            }
+
             val qtyPieces = convertQuantityToPieces(unitQty, selectedUnitType, piecesPerBox, boxesPerCarton)
             if (qtyPieces > selectedProductAvailablePieces) {
               errorMessage = "Requested $qtyPieces pcs exceeds sellable FEFO stock ($selectedProductAvailablePieces pcs)."
@@ -1174,24 +1461,35 @@ fun CreateSalesInvoiceDialog(
             }
 
             val multiplier = convertQuantityToPieces(1, selectedUnitType, piecesPerBox, boxesPerCarton).coerceAtLeast(1)
+            val approxPiecePaise = if (selectedUnitType == UnitType.PIECE) {
+              ratePaise
+            } else {
+              (ratePaise + multiplier / 2) / multiplier
+            }
+            val netPaise = grossPaise - lineDiscPaise
             val draft = SalesItemDraft(
               product = prod,
               quantityPieces = qtyPieces,
-              unitPricePaise = pricePaise,
+              unitPricePaise = approxPiecePaise,
               unitType = selectedUnitType,
               unitQuantity = unitQty,
-              unitRatePaise = pricePaise * multiplier.toLong()
+              unitRatePaise = ratePaise,
+              itemDiscountPaise = lineDiscPaise,
+              pricingSourceKind = if (isManualRateOverride) {
+                PricingSourceKind.MANUAL_OVERRIDE
+              } else {
+                activePricingSourceKind ?: liveResolution?.sourceKind
+              },
+              piecesPerBoxSnapshot = selectedProductUnit?.piecesPerBox,
+              boxesPerCartonSnapshot = selectedProductUnit?.boxesPerCarton,
+              isManualRateOverride = isManualRateOverride
             )
-            val editIdx = editingItemIndex
-            if (editIdx != null && editIdx in items.indices) {
-              items[editIdx] = draft
-              editingItemIndex = null
-            } else {
-              items.add(draft)
+
+            if (ratePaise == 0L || netPaise == 0L) {
+              pendingZeroPriceLine = draft
+              return@Button
             }
-            quantityInput = ""
-            selectedUnitType = UnitType.PIECE
-            errorMessage = null
+            commitDraftLine(draft)
           },
           colors = ButtonDefaults.buttonColors(containerColor = FigmaNavy, contentColor = FigmaWhite),
           shape = RoundedCornerShape(10.dp),
@@ -1237,22 +1535,36 @@ fun CreateSalesInvoiceDialog(
                   maxLines = 1,
                   overflow = TextOverflow.Ellipsis
                 )
+                val unitRateLabel = "${SubledgerCalculationEngine.formatPaise(item.unitRatePaise)}/${item.unitType.shortName}"
                 Text(
-                  text = "${formatUnitQuantitySummary(item.unitQuantity, item.unitType, item.quantityPieces)} @ ${SubledgerCalculationEngine.formatPaise(item.unitPricePaise)}/pc = ${SubledgerCalculationEngine.formatPaise(item.lineTotalPaise)}",
+                  text = "${formatUnitQuantitySummary(item.unitQuantity, item.unitType, item.quantityPieces)} @ $unitRateLabel = ${SubledgerCalculationEngine.formatPaise(item.lineTotalPaise)}",
                   style = MaterialTheme.typography.bodySmall,
                   color = FigmaMuted,
                   maxLines = 1,
                   overflow = TextOverflow.Ellipsis
                 )
+                if (item.itemDiscountPaise > 0L || item.pricingSourceKind != null) {
+                  val discSuffix = if (item.itemDiscountPaise > 0L) "Disc -${SubledgerCalculationEngine.formatPaise(item.itemDiscountPaise)} · " else ""
+                  Text(
+                    text = "$discSuffix${formatPricingSourceLabel(item.pricingSourceKind, item.isManualRateOverride)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = FigmaTeal
+                  )
+                }
               }
               Row {
                 IconButton(
                   onClick = {
                     editingItemIndex = idx
+                    suppressAutoResolveOnce = true
                     selectedProductId = item.product.id
                     selectedUnitType = item.unitType
                     quantityInput = item.unitQuantity.toString()
-                    priceInput = SubledgerCalculationEngine.formatPaiseForInput(item.unitPricePaise)
+                    priceInput = SubledgerCalculationEngine.formatPaiseForInput(item.unitRatePaise)
+                    itemDiscountInput = SubledgerCalculationEngine.formatPaiseForInput(item.itemDiscountPaise)
+                    isManualRateOverride = item.isManualRateOverride
+                    activePricingSourceKind = item.pricingSourceKind
+                    overrideResetBanner = null
                   },
                   modifier = Modifier.defaultMinSize(minWidth = 40.dp, minHeight = 40.dp)
                 ) {
@@ -1421,57 +1733,114 @@ fun CreateSalesInvoiceDialog(
   }
 
   if (showOverdueConfirmDialog && selectedOverdue != null) {
-    AlertDialog(
-      onDismissRequest = { showOverdueConfirmDialog = false },
-      modifier = Modifier.testTag("sales_overdue_confirm_dialog"),
-      title = { Text("Overdue Invoices Warning", fontWeight = FontWeight.Bold, color = FigmaAmber) },
-      text = {
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-          Text(
-            text = "${selectedCustomer?.shopName ?: "This shop"} has ${selectedOverdue.overdueCount} overdue bill(s) totaling ${SubledgerCalculationEngine.formatPaise(selectedOverdue.totalOverdueBalancePaise)}.",
-            fontSize = 13.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = FigmaInk
-          )
-          selectedOverdue.oldestOverdueDueDate?.let { oldest ->
-            Text(
-              text = "Oldest overdue date: ${SubledgerCalculationEngine.formatDate(oldest)}",
-              fontSize = 12.sp,
-              color = FigmaMuted
-            )
-          }
-          Text(
-            text = "Do you want to proceed with issuing another credit invoice?",
-            fontSize = 12.sp,
-            color = FigmaMuted
-          )
+    com.example.ui.components.IceTrackAdaptiveDialog(
+      title = "Overdue Invoices Warning",
+      onDismiss = { showOverdueConfirmDialog = false },
+      isWarning = true,
+      dialogTestTag = "sales_overdue_confirm_dialog",
+      confirmButtonText = "Proceed Anyway",
+      confirmTestTag = "confirm_overdue_sale_proceed_btn",
+      onConfirm = {
+        showOverdueConfirmDialog = false
+        val parsedDiscRaw = when (discountType) {
+          DiscountType.NONE -> 0L
+          DiscountType.FLAT -> SubledgerCalculationEngine.parseRupeesToPaiseOrNull(discountValueText, allowNegative = false, allowEmptyAsZero = true) ?: 0L
+          DiscountType.PERCENT -> runCatching { SubledgerCalculationEngine.parsePercentToBasisPoints(discountValueText) }.getOrDefault(0L)
         }
+        val parsedCharges = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(additionalChargesText, allowNegative = false, allowEmptyAsZero = true) ?: 0L
+        val paidPaise = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(paidAmountRupees, allowNegative = false, allowEmptyAsZero = true) ?: 0L
+        executeSubmit(parsedDiscRaw, parsedCharges, paidPaise)
       },
-      confirmButton = {
-        Button(
-          onClick = {
-            showOverdueConfirmDialog = false
-            val parsedDiscRaw = when (discountType) {
-              DiscountType.NONE -> 0L
-              DiscountType.FLAT -> SubledgerCalculationEngine.parseRupeesToPaiseOrNull(discountValueText, allowNegative = false, allowEmptyAsZero = true) ?: 0L
-              DiscountType.PERCENT -> runCatching { SubledgerCalculationEngine.parsePercentToBasisPoints(discountValueText) }.getOrDefault(0L)
-            }
-            val parsedCharges = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(additionalChargesText, allowNegative = false, allowEmptyAsZero = true) ?: 0L
-            val paidPaise = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(paidAmountRupees, allowNegative = false, allowEmptyAsZero = true) ?: 0L
-            executeSubmit(parsedDiscRaw, parsedCharges, paidPaise)
-          },
-          colors = ButtonDefaults.buttonColors(containerColor = FigmaAmber, contentColor = FigmaWhite),
-          modifier = Modifier.testTag("confirm_overdue_sale_proceed_btn")
-        ) {
-          Text("Proceed Anyway")
-        }
-      },
-      dismissButton = {
-        TextButton(onClick = { showOverdueConfirmDialog = false }) {
-          Text("Cancel", color = FigmaMuted)
-        }
+      dismissButtonText = "Cancel"
+    ) {
+      Text(
+        text = "${selectedCustomer?.shopName ?: "This shop"} has ${selectedOverdue.overdueCount} overdue bill(s) totaling ${SubledgerCalculationEngine.formatPaise(selectedOverdue.totalOverdueBalancePaise)}.",
+        style = MaterialTheme.typography.bodyMedium,
+        fontWeight = FontWeight.SemiBold,
+        color = FigmaInk
+      )
+      selectedOverdue.oldestOverdueDueDate?.let { oldest ->
+        Text(
+          text = "Oldest overdue date: ${SubledgerCalculationEngine.formatDate(oldest)}",
+          style = MaterialTheme.typography.bodySmall,
+          color = FigmaMuted
+        )
       }
+      Text(
+        text = "Do you want to proceed with issuing another credit invoice?",
+        style = MaterialTheme.typography.bodySmall,
+        color = FigmaMuted
+      )
+    }
+  }
+
+  pendingZeroPriceLine?.let { pendingLine ->
+    ZeroPriceConfirmationDialog(
+      zeroPriceLabels = listOf(
+        "${pendingLine.product.name} (${pendingLine.unitQuantity} ${pendingLine.unitType.shortName}, Net ${SubledgerCalculationEngine.formatPaise(pendingLine.lineTotalPaise)})"
+      ),
+      title = "Confirm ₹0.00 Sales Line",
+      introText = "This line item has a ₹0.00 rate or 100% line discount:",
+      hintText = "Confirm only if this stock is intentionally billed free (promotional / ₹0.00).",
+      confirmButtonText = "Confirm Free Line",
+      onConfirm = {
+        pendingZeroPriceLine = null
+        commitDraftLine(pendingLine)
+      },
+      onDismiss = { pendingZeroPriceLine = null }
     )
+  }
+
+  pendingZeroTotalSubmit?.let { (discRaw, charges, paid) ->
+    ZeroPriceConfirmationDialog(
+      zeroPriceLabels = listOf("Invoice #$invoiceNumber — Net Total ₹0.00"),
+      title = "Confirm ₹0.00 Total Invoice",
+      introText = "The total receivable for this sales invoice is ₹0.00:",
+      hintText = "FEFO stock will still be dispatched. Confirm only if this ₹0.00 invoice is intentional.",
+      confirmButtonText = "Issue ₹0.00 Bill",
+      onConfirm = {
+        pendingZeroTotalSubmit = null
+        val advApplied = if (applyAvailableAdvance) kotlin.math.min(selectedAdvancePaise, 0L) else 0L
+        val netCreditExposure = (0L - advApplied - paid).coerceAtLeast(0L)
+        if (selectedOverdue != null && netCreditExposure > 0L) {
+          showOverdueConfirmDialog = true
+        } else {
+          executeSubmit(discRaw, charges, paid)
+        }
+      },
+      onDismiss = { pendingZeroTotalSubmit = null }
+    )
+  }
+
+  pendingMasterSyncPrompt?.let { freshResolved ->
+    com.example.ui.components.IceTrackAdaptiveDialog(
+      title = "Master Pricing Changed",
+      onDismiss = { pendingMasterSyncPrompt = null },
+      dialogTestTag = "rate_override_confirm_dialog",
+      confirmButtonText = "Use New Master Rate",
+      confirmTestTag = "confirm_reset_auto_rate_btn",
+      onConfirm = {
+        pendingMasterSyncPrompt = null
+        isManualRateOverride = false
+        priceInput = SubledgerCalculationEngine.formatPaiseForInput(freshResolved.ratePaise)
+        activePricingSourceKind = freshResolved.sourceKind
+        overrideResetBanner = "Applied updated master ${selectedUnitType.shortName} rate."
+      },
+      dismissButtonText = "Keep Manual Override",
+      dismissTestTag = "confirm_keep_override_btn"
+    ) {
+      Text(
+        text = "Master pricing or pack size for ${selectedProduct?.name ?: "this item"} was updated while you had a manual override active.",
+        style = MaterialTheme.typography.bodyMedium,
+        color = FigmaInk
+      )
+      Text(
+        text = "New Auto Rate: ${SubledgerCalculationEngine.formatPaise(freshResolved.ratePaise)}/${selectedUnitType.shortName}",
+        style = MaterialTheme.typography.titleSmall,
+        fontWeight = FontWeight.Bold,
+        color = FigmaTeal
+      )
+    }
   }
 
   if (showCustomerPicker) {
@@ -1499,7 +1868,6 @@ fun CreateSalesInvoiceDialog(
         }
         errorMessage = null
         onClearExternalError()
-        autoFillPrice(cust.id, selectedProductId)
         showCustomerPicker = false
       }
     )
@@ -1524,7 +1892,6 @@ fun CreateSalesInvoiceDialog(
       onDismiss = { showProductPicker = false },
       onSelect = { prod ->
         selectedProductId = prod.id
-        autoFillPrice(selectedCustomerId, prod.id)
         showProductPicker = false
       }
     )

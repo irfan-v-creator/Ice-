@@ -137,7 +137,8 @@ object FefoInventoryEngine {
   }
 
   /**
-   * Checks for batches expiring within a threshold (e.g. within next 7 days).
+   * Checks for active, stocked, non-expired batches expiring within a threshold (e.g. within next 7 days).
+   * Already expired batches (expiryDate <= currentTimestamp) are strictly excluded.
    */
   fun getExpiringBatches(
     batches: List<ProductBatch>,
@@ -149,7 +150,20 @@ object FefoInventoryEngine {
 
     return batches
       .filter { it.isActive && it.currentQuantityPieces > 0 }
-      .filter { it.expiryDate in currentTimestamp..targetTime }
+      .filter { it.expiryDate > currentTimestamp && it.expiryDate <= targetTime }
+      .sortedBy { it.expiryDate }
+  }
+
+  /**
+   * Returns active batches that have already expired (expiryDate <= currentTimestamp)
+   * with remaining stock > 0. Depleted zero-stock batches are excluded.
+   */
+  fun getExpiredBatches(
+    batches: List<ProductBatch>,
+    currentTimestamp: Long = System.currentTimeMillis()
+  ): List<ProductBatch> {
+    return batches
+      .filter { it.isActive && it.currentQuantityPieces > 0 && it.expiryDate <= currentTimestamp }
       .sortedBy { it.expiryDate }
   }
 }

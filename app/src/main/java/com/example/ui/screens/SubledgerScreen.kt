@@ -51,6 +51,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.repository.SubledgerRepository
+import com.example.domain.engine.PaymentAllocationEngine
 import com.example.domain.engine.SubledgerCalculationEngine
 import com.example.domain.model.AdvanceReversalStrategy
 import com.example.domain.model.Customer
@@ -66,6 +67,8 @@ import com.example.domain.model.SubledgerEntryType
 import com.example.domain.model.Supplier
 import com.example.ui.components.CurrencyText
 import com.example.ui.components.EmptyStateView
+import com.example.ui.components.IceTrackAdaptiveDialog
+import com.example.ui.components.IceTrackWarningBanner
 import com.example.ui.theme.FigmaAmber
 import com.example.ui.theme.FigmaBackground
 import com.example.ui.theme.FigmaInk
@@ -302,7 +305,7 @@ fun SubledgerScreen(
         val now = System.currentTimeMillis()
         val overdueInvoices = partySalesInvoices.filter {
           it.invoiceStatus == InvoiceStatus.ACTIVE && it.paymentStatus != PaymentStatus.PAID &&
-            it.dueDate > 0L && it.dueDate < now && it.balanceDuePaise > 0L
+            PaymentAllocationEngine.isInvoiceOverdueAsOf(it.dueDate, now) && it.balanceDuePaise > 0L
         }
 
         // Preserve exact testTag & title for reminder/statement tests
@@ -419,7 +422,7 @@ fun SubledgerScreen(
         val now = System.currentTimeMillis()
         val overdueBills = partyPurchaseInvoices.filter {
           it.invoiceStatus == InvoiceStatus.ACTIVE && it.paymentStatus != PaymentStatus.PAID &&
-            it.dueDate > 0L && it.dueDate < now && it.balanceDuePaise > 0L
+            PaymentAllocationEngine.isInvoiceOverdueAsOf(it.dueDate, now) && it.balanceDuePaise > 0L
         }
 
         Surface(
@@ -754,71 +757,70 @@ fun SubledgerScreen(
 
   entryToReverse?.let { target ->
     val reverseIdemKey = rememberSaveable(target.id) { UUID.randomUUID().toString() }
-    AlertDialog(
-      onDismissRequest = { entryToReverse = null },
-      title = { Text("Reverse Payment #${target.id}", fontWeight = FontWeight.Bold, color = FigmaRed) },
-      text = {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-          val amtPaise = maxOf(target.debitPaise, target.creditPaise)
-          Text(
-            text = "${if (target.partyType == PartyType.CUSTOMER) "Shop Receipt" else "Supplier Payment"}: ${SubledgerCalculationEngine.formatPaise(amtPaise)}",
-            fontWeight = FontWeight.SemiBold,
-            fontSize = 13.sp,
-            color = FigmaInk
-          )
-          Text("If part of this payment became Advance Credit that was later used:", fontSize = 11.sp, color = FigmaMuted)
-          FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            AdvanceReversalStrategy.values().forEach { strategy ->
-              FilterChip(
-                selected = reverseStrategy == strategy,
-                onClick = { reverseStrategy = strategy },
-                label = { Text(strategy.displayName, fontSize = 12.sp) },
-                modifier = Modifier.defaultMinSize(minHeight = 48.dp)
-              )
-            }
-          }
-          OutlinedTextField(
-            value = reverseReason,
-            onValueChange = { reverseReason = it; reverseError = null },
-            label = { Text("Mandatory Reversal Reason *") },
-            modifier = Modifier
-              .fillMaxWidth()
-              .testTag("reverse_payment_reason_input")
-          )
-          InvoiceErrorBanner(reverseError, "reverse_payment_error")
+    IceTrackAdaptiveDialog(
+      title = "Reverse Payment #${target.id}",
+      onDismiss = { entryToReverse = null },
+      isDestructive = true,
+      dialogTestTag = "reverse_payment_dialog",
+      confirmButtonText = if (isSubmitting) "Reversing..." else "Reverse Payment",
+      confirmEnabled = !isSubmitting,
+      confirmTestTag = "confirm_reverse_payment_btn",
+      onConfirm = {
+        if (reverseReason.isBlank()) {
+          reverseError = "Mandatory reversal reason is required."
+          return@IceTrackAdaptiveDialog
         }
+        financeViewModel?.reversePayment(
+          entryId = target.id,
+          reason = reverseReason,
+          strategy = reverseStrategy,
+          idempotencyKey = reverseIdemKey,
+          onSuccess = { entryToReverse = null },
+          onError = { reverseError = it }
+        )
       },
-      confirmButton = {
-        Button(
-          onClick = {
-            if (reverseReason.isBlank()) {
-              reverseError = "Mandatory reversal reason is required."
-              return@Button
-            }
-            financeViewModel?.reversePayment(
-              entryId = target.id,
-              reason = reverseReason,
-              strategy = reverseStrategy,
-              idempotencyKey = reverseIdemKey,
-              onSuccess = { entryToReverse = null },
-              onError = { reverseError = it }
-            )
-          },
-          enabled = !isSubmitting,
-          colors = ButtonDefaults.buttonColors(containerColor = FigmaRed, contentColor = FigmaWhite),
-          modifier = Modifier
-            .defaultMinSize(minHeight = 48.dp)
-            .testTag("confirm_reverse_payment_btn")
-        ) {
-          Text(if (isSubmitting) "Reversing..." else "Reverse Payment")
-        }
-      },
-      dismissButton = {
-        TextButton(onClick = { entryToReverse = null }) {
-          Text("Cancel", color = FigmaMuted)
+      dismissButtonText = "Cancel"
+    ) {
+      val amtPaise = maxOf(target.debitPaise, target.creditPaise)
+      Text(
+        text = "${if (target.partyType == PartyType.CUSTOMER) "Shop Receipt" else "Supplier Payment"}: ${SubledgerCalculationEngine.formatPaise(amtPaise)}",
+        style = MaterialTheme.typography.titleSmall,
+        fontWeight = FontWeight.Bold,
+        color = FigmaInk
+      )
+      IceTrackWarningBanner(
+        message = "This creates a permanent reversal audit entry and updates affected invoice balances. Enter a clear reason before confirming.",
+        isError = false
+      )
+      Text(
+        text = "If part of this payment created Advance Credit that was later used:",
+        style = MaterialTheme.typography.bodySmall,
+        color = FigmaMuted
+      )
+      FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        AdvanceReversalStrategy.values().forEach { strategy ->
+          FilterChip(
+            selected = reverseStrategy == strategy,
+            onClick = { reverseStrategy = strategy },
+            label = { Text(strategy.displayName, style = MaterialTheme.typography.labelMedium) },
+            colors = FilterChipDefaults.filterChipColors(
+              selectedContainerColor = FigmaSoftTeal,
+              selectedLabelColor = FigmaNavy
+            ),
+            modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+          )
         }
       }
-    )
+      OutlinedTextField(
+        value = reverseReason,
+        onValueChange = { reverseReason = it; reverseError = null },
+        label = { Text("Reason for Reversal *") },
+        modifier = Modifier
+          .fillMaxWidth()
+          .testTag("reverse_payment_reason_input")
+      )
+      InvoiceErrorBanner(reverseError, "reverse_payment_error")
+    }
   }
 }
 
@@ -1043,7 +1045,7 @@ private fun StatementInvoicesList(
       items(salesInvoices, key = { it.id }) { inv ->
         val isOverdue = inv.invoiceStatus == InvoiceStatus.ACTIVE &&
           inv.paymentStatus != PaymentStatus.PAID &&
-          inv.dueDate > 0L && inv.dueDate < now && inv.balanceDuePaise > 0L
+          PaymentAllocationEngine.isInvoiceOverdueAsOf(inv.dueDate, now) && inv.balanceDuePaise > 0L
         StatementInvoiceBreakdownCard(
           invoiceNumber = inv.invoiceNumber,
           invoiceDate = inv.invoiceDate,
@@ -1064,7 +1066,7 @@ private fun StatementInvoicesList(
       items(purchaseInvoices, key = { it.id }) { inv ->
         val isOverdue = inv.invoiceStatus == InvoiceStatus.ACTIVE &&
           inv.paymentStatus != PaymentStatus.PAID &&
-          inv.dueDate > 0L && inv.dueDate < now && inv.balanceDuePaise > 0L
+          PaymentAllocationEngine.isInvoiceOverdueAsOf(inv.dueDate, now) && inv.balanceDuePaise > 0L
         StatementInvoiceBreakdownCard(
           invoiceNumber = inv.invoiceNumber,
           invoiceDate = inv.invoiceDate,

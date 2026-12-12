@@ -96,14 +96,24 @@ fun FullScreenFormModal(
   primaryEnabled: Boolean = true,
   primaryTestTag: String? = null,
   modalTestTag: String? = null,
+  hasUnsavedChanges: Boolean = false,
   onDismiss: () -> Unit,
   onPrimaryClick: () -> Unit,
   content: @Composable ColumnScope.() -> Unit
 ) {
-  BackHandler(onBack = onDismiss)
+  var showUnsavedConfirm by remember { mutableStateOf(false) }
+  val requestDismiss: () -> Unit = {
+    if (hasUnsavedChanges) {
+      showUnsavedConfirm = true
+    } else {
+      onDismiss()
+    }
+  }
+
+  BackHandler(onBack = requestDismiss)
 
   Dialog(
-    onDismissRequest = onDismiss,
+    onDismissRequest = requestDismiss,
     properties = DialogProperties(
       usePlatformDefaultWidth = false,
       decorFitsSystemWindows = false
@@ -151,8 +161,10 @@ fun FullScreenFormModal(
                 }
               }
               IconButton(
-                onClick = onDismiss,
-                modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                onClick = requestDismiss,
+                modifier = Modifier
+                  .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                  .testTag("form_modal_close_btn")
               ) {
                 Icon(
                   imageVector = Icons.Default.Close,
@@ -202,12 +214,14 @@ fun FullScreenFormModal(
               verticalAlignment = Alignment.CenterVertically
             ) {
               OutlinedButton(
-                onClick = onDismiss,
+                onClick = requestDismiss,
                 shape = RoundedCornerShape(10.dp),
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-                modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                modifier = Modifier
+                  .defaultMinSize(minHeight = 48.dp)
+                  .testTag("form_modal_cancel_btn")
               ) {
-                Text(text = "Cancel", color = FigmaMuted, fontWeight = FontWeight.SemiBold)
+                Text(text = "Cancel", color = FigmaInk, fontWeight = FontWeight.SemiBold)
               }
 
               Button(
@@ -224,7 +238,7 @@ fun FullScreenFormModal(
                 Text(
                   text = primaryButtonText,
                   fontWeight = FontWeight.SemiBold,
-                  maxLines = 1,
+                  maxLines = 2,
                   overflow = TextOverflow.Ellipsis
                 )
               }
@@ -232,6 +246,157 @@ fun FullScreenFormModal(
           }
         }
       }
+    }
+  }
+
+  if (showUnsavedConfirm) {
+    IceTrackAdaptiveDialog(
+      title = "Discard unsaved changes?",
+      onDismiss = { showUnsavedConfirm = false },
+      isDestructive = true,
+      dialogTestTag = "unsaved_changes_dialog",
+      confirmButtonText = "Discard",
+      confirmTestTag = "discard_changes_btn",
+      onConfirm = {
+        showUnsavedConfirm = false
+        onDismiss()
+      },
+      dismissButtonText = "Keep Editing",
+      dismissTestTag = "keep_editing_btn"
+    ) {
+      Text(
+        text = "You have unsaved details in this form. If you leave now, those changes will be lost.",
+        style = MaterialTheme.typography.bodyMedium,
+        color = FigmaInk
+      )
+    }
+  }
+}
+
+/**
+ * Standardized Figma-styled responsive confirmation/info dialog with scrollable content,
+ * WCAG-accessible contrast, and >= 48dp touch targets on all action buttons.
+ */
+@Composable
+fun IceTrackAdaptiveDialog(
+  title: String,
+  onDismiss: () -> Unit,
+  confirmButtonText: String? = null,
+  onConfirm: (() -> Unit)? = null,
+  confirmEnabled: Boolean = true,
+  confirmTestTag: String? = null,
+  dismissButtonText: String = "Cancel",
+  dismissTestTag: String? = null,
+  dialogTestTag: String? = null,
+  isDestructive: Boolean = false,
+  isWarning: Boolean = false,
+  dismissOnBackPress: Boolean = true,
+  dismissOnClickOutside: Boolean = true,
+  content: @Composable ColumnScope.() -> Unit
+) {
+  val accentColor = when {
+    isDestructive -> FigmaRed
+    isWarning -> com.example.ui.theme.FigmaAmber
+    else -> FigmaTeal
+  }
+  val titleColor = when {
+    isDestructive -> FigmaRed
+    isWarning -> com.example.ui.theme.FigmaAmber
+    else -> FigmaInk
+  }
+
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    properties = DialogProperties(
+      usePlatformDefaultWidth = false,
+      dismissOnBackPress = dismissOnBackPress,
+      dismissOnClickOutside = dismissOnClickOutside
+    ),
+    containerColor = FigmaWhite,
+    shape = RoundedCornerShape(16.dp),
+    modifier = Modifier
+      .fillMaxWidth(0.94f)
+      .widthIn(max = 520.dp)
+      .then(if (dialogTestTag != null) Modifier.testTag(dialogTestTag) else Modifier),
+    title = {
+      Text(
+        text = title,
+        style = MaterialTheme.typography.titleMedium,
+        fontWeight = FontWeight.Bold,
+        color = titleColor
+      )
+    },
+    text = {
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        content = content
+      )
+    },
+    confirmButton = {
+      if (confirmButtonText != null && onConfirm != null) {
+        Button(
+          onClick = onConfirm,
+          enabled = confirmEnabled,
+          colors = ButtonDefaults.buttonColors(containerColor = accentColor, contentColor = FigmaWhite),
+          shape = RoundedCornerShape(10.dp),
+          modifier = Modifier
+            .defaultMinSize(minHeight = 48.dp)
+            .then(if (confirmTestTag != null) Modifier.testTag(confirmTestTag) else Modifier)
+        ) {
+          Text(confirmButtonText, fontWeight = FontWeight.SemiBold)
+        }
+      }
+    },
+    dismissButton = {
+      OutlinedButton(
+        onClick = onDismiss,
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier
+          .defaultMinSize(minHeight = 48.dp)
+          .then(if (dismissTestTag != null) Modifier.testTag(dismissTestTag) else Modifier)
+      ) {
+        Text(dismissButtonText, color = FigmaInk, fontWeight = FontWeight.Medium)
+      }
+    }
+  )
+}
+
+@Composable
+fun IceTrackWarningBanner(
+  message: String,
+  modifier: Modifier = Modifier,
+  isError: Boolean = false,
+  testTagValue: String? = null
+) {
+  val accent = if (isError) FigmaRed else com.example.ui.theme.FigmaAmber
+  Surface(
+    color = accent.copy(alpha = if (isError) 0.08f else 0.12f),
+    shape = RoundedCornerShape(10.dp),
+    modifier = modifier
+      .fillMaxWidth()
+      .border(1.dp, accent.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+      .then(if (testTagValue != null) Modifier.testTag(testTagValue) else Modifier)
+  ) {
+    Row(
+      modifier = Modifier.padding(12.dp),
+      verticalAlignment = Alignment.Top,
+      horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+      Icon(
+        imageVector = Icons.Default.WarningAmber,
+        contentDescription = if (isError) "Error notice" else "Important warning",
+        tint = accent,
+        modifier = Modifier.size(20.dp)
+      )
+      Text(
+        text = message,
+        color = if (isError) FigmaRed else FigmaInk,
+        style = MaterialTheme.typography.bodySmall,
+        fontWeight = FontWeight.Medium
+      )
     }
   }
 }
@@ -456,10 +621,12 @@ fun <T> EntitySearchSelectorDialog(
   AlertDialog(
     onDismissRequest = onDismiss,
     properties = DialogProperties(usePlatformDefaultWidth = false),
+    containerColor = FigmaWhite,
+    shape = RoundedCornerShape(16.dp),
     modifier = Modifier
       .fillMaxWidth(0.94f)
       .widthIn(max = 520.dp),
-    title = { Text(text = title, style = MaterialTheme.typography.titleMedium, color = FigmaInk) },
+    title = { Text(text = title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = FigmaInk) },
     text = {
       Column(
         modifier = Modifier
@@ -567,8 +734,12 @@ fun <T> EntitySearchSelectorDialog(
       }
     },
     confirmButton = {
-      TextButton(onClick = onDismiss) {
-        Text("Close", color = FigmaMuted)
+      OutlinedButton(
+        onClick = onDismiss,
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+      ) {
+        Text("Close", color = FigmaInk, fontWeight = FontWeight.SemiBold)
       }
     }
   )
@@ -597,12 +768,14 @@ fun UnitTypeSelectorRow(
       FilterChip(
         selected = selectedUnit == unit,
         onClick = { onSelectUnit(unit) },
-        label = { Text(labelText, fontSize = 12.sp) },
+        label = { Text(labelText, style = MaterialTheme.typography.labelMedium) },
         colors = FilterChipDefaults.filterChipColors(
           selectedContainerColor = FigmaSoftTeal,
-          selectedLabelColor = FigmaTeal
+          selectedLabelColor = FigmaNavy
         ),
-        modifier = Modifier.testTag("${tagPrefix}_${unit.name}")
+        modifier = Modifier
+          .defaultMinSize(minHeight = 48.dp)
+          .testTag("${tagPrefix}_${unit.name}")
       )
     }
   }
@@ -617,12 +790,13 @@ fun InvoiceDiscountAndChargesInputs(
   tagPrefix: String,
   onDiscountTypeChange: (DiscountType) -> Unit,
   onDiscountValueChange: (String) -> Unit,
-  onAdditionalChargesChange: (String) -> Unit
+  onAdditionalChargesChange: (String) -> Unit,
+  chargesLabel: String = "Extra Charges (₹)"
 ) {
   Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
     Text(
-      text = "Invoice Discount & Additional Charges",
-      style = MaterialTheme.typography.labelMedium,
+      text = "Invoice Discount & Extra Charges",
+      style = MaterialTheme.typography.labelLarge,
       color = FigmaNavy,
       fontWeight = FontWeight.SemiBold
     )
@@ -639,12 +813,14 @@ fun InvoiceDiscountAndChargesInputs(
         FilterChip(
           selected = discountType == dtype,
           onClick = { onDiscountTypeChange(dtype) },
-          label = { Text(label, fontSize = 11.sp) },
+          label = { Text(label, style = MaterialTheme.typography.labelMedium) },
           colors = FilterChipDefaults.filterChipColors(
             selectedContainerColor = FigmaSoftTeal,
-            selectedLabelColor = FigmaTeal
+            selectedLabelColor = FigmaNavy
           ),
-          modifier = Modifier.testTag("${tagPrefix}_discount_type_${dtype.name}")
+          modifier = Modifier
+            .defaultMinSize(minHeight = 48.dp)
+            .testTag("${tagPrefix}_discount_type_${dtype.name}")
         )
       }
     }
@@ -665,7 +841,7 @@ fun InvoiceDiscountAndChargesInputs(
       OutlinedTextField(
         value = additionalChargesText,
         onValueChange = onAdditionalChargesChange,
-        label = { Text("Extra Charges (₹)") },
+        label = { Text(chargesLabel) },
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
         singleLine = true,
         modifier = Modifier
@@ -708,7 +884,11 @@ fun formatUnitQuantitySummary(
 fun ZeroPriceConfirmationDialog(
   zeroPriceLabels: List<String>,
   onConfirm: () -> Unit,
-  onDismiss: () -> Unit
+  onDismiss: () -> Unit,
+  title: String = "Confirm ₹0.00 Price",
+  introText: String = "You entered ₹0.00 (free or promotional rate) for:",
+  hintText: String = "Leave optional fields blank if you want them to use the default price instead. Save with ₹0.00?",
+  confirmButtonText: String = "Yes, Save ₹0.00"
 ) {
   AlertDialog(
     onDismissRequest = onDismiss,
@@ -723,7 +903,7 @@ fun ZeroPriceConfirmationDialog(
     },
     title = {
       Text(
-        text = "Confirm ₹0.00 Price",
+        text = title,
         style = MaterialTheme.typography.titleMedium,
         color = FigmaInk
       )
@@ -731,7 +911,7 @@ fun ZeroPriceConfirmationDialog(
     text = {
       Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(
-          text = "You entered ₹0.00 (free or promotional rate) for:",
+          text = introText,
           style = MaterialTheme.typography.bodyMedium,
           color = FigmaInk
         )
@@ -745,7 +925,7 @@ fun ZeroPriceConfirmationDialog(
         }
         Spacer(modifier = Modifier.height(4.dp))
         Text(
-          text = "Leave optional fields blank if you want them to use the default price instead. Save with ₹0.00?",
+          text = hintText,
           style = MaterialTheme.typography.bodySmall,
           color = FigmaMuted
         )
@@ -760,7 +940,7 @@ fun ZeroPriceConfirmationDialog(
           .defaultMinSize(minHeight = 48.dp)
           .testTag("confirm_zero_price_btn")
       ) {
-        Text("Yes, Save ₹0.00", fontWeight = FontWeight.SemiBold)
+        Text(confirmButtonText, fontWeight = FontWeight.SemiBold)
       }
     },
     dismissButton = {
@@ -775,5 +955,26 @@ fun ZeroPriceConfirmationDialog(
       }
     }
   )
+}
+
+fun formatPricingSourceLabel(
+  sourceKind: com.example.domain.model.PricingSourceKind?,
+  isManualOverride: Boolean = false
+): String {
+  if (isManualOverride) return "Manual Override"
+  return when (sourceKind) {
+    com.example.domain.model.PricingSourceKind.CUSTOMER_PIECE_OVERRIDE -> "Customer Piece Rate"
+    com.example.domain.model.PricingSourceKind.CUSTOMER_BOX_OVERRIDE -> "Customer Box Rate"
+    com.example.domain.model.PricingSourceKind.CUSTOMER_PIECE_DERIVED_BOX -> "Customer Piece × Pack"
+    com.example.domain.model.PricingSourceKind.SUPPLIER_PIECE_OVERRIDE -> "Supplier Piece Cost"
+    com.example.domain.model.PricingSourceKind.SUPPLIER_BOX_OVERRIDE -> "Supplier Box Cost"
+    com.example.domain.model.PricingSourceKind.SUPPLIER_PIECE_DERIVED_BOX -> "Supplier Piece × Pack"
+    com.example.domain.model.PricingSourceKind.PRODUCT_DEFAULT_BOX -> "Product Box Rate"
+    com.example.domain.model.PricingSourceKind.PRODUCT_PIECE_DERIVED_BOX -> "Default Piece × Pack"
+    com.example.domain.model.PricingSourceKind.PRODUCT_DEFAULT_PIECE -> "Default Piece Rate"
+    com.example.domain.model.PricingSourceKind.CARTON_DERIVED_FROM_BOX -> "Derived Carton (Box × N)"
+    com.example.domain.model.PricingSourceKind.MANUAL_OVERRIDE -> "Manual Override"
+    null -> "Standard Rate"
+  }
 }
 

@@ -12,15 +12,21 @@ import com.example.data.repository.ReturnRepository
 import com.example.data.repository.SalesRepository
 import com.example.data.repository.SubledgerRepository
 import com.example.domain.engine.CreditLimitAssessment
+import com.example.domain.engine.PaymentAllocationEngine
+import com.example.domain.engine.PricingResolutionEngine
+import com.example.domain.engine.ResolvedUnitRate
 import com.example.domain.engine.SubledgerCalculationEngine
 import com.example.domain.model.Customer
+import com.example.domain.model.CustomerProductPrice
 import com.example.domain.model.DiscountType
 import com.example.domain.model.InvoiceCancellationPaymentMode
 import com.example.domain.model.InvoiceStatus
+import com.example.domain.model.PackSizeProvenance
 import com.example.domain.model.PartyType
 import com.example.domain.model.PaymentAllocationType
 import com.example.domain.model.PaymentMethod
 import com.example.domain.model.PaymentStatus
+import com.example.domain.model.PricingSourceKind
 import com.example.domain.model.Product
 import com.example.domain.model.ProductUnit
 import com.example.domain.model.ReturnSettlementType
@@ -46,9 +52,15 @@ data class SalesItemDraft(
   val unitPricePaise: Long,
   val unitType: UnitType = UnitType.PIECE,
   val unitQuantity: Int = quantityPieces,
-  val unitRatePaise: Long = unitPricePaise
+  val unitRatePaise: Long = unitPricePaise,
+  val itemDiscountPaise: Long = 0L,
+  val pricingSourceKind: PricingSourceKind? = null,
+  val piecesPerBoxSnapshot: Int? = null,
+  val boxesPerCartonSnapshot: Int? = null,
+  val isManualRateOverride: Boolean = false
 ) {
-  val lineTotalPaise: Long get() = quantityPieces.toLong() * unitPricePaise
+  val grossLineTotalPaise: Long get() = Math.multiplyExact(unitQuantity.toLong(), unitRatePaise)
+  val lineTotalPaise: Long get() = (grossLineTotalPaise - itemDiscountPaise).coerceAtLeast(0L)
 }
 
 class SalesViewModel(
@@ -144,6 +156,22 @@ class SalesViewModel(
       }.filterValues { it > 0L }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
 
+  val productUnitsMap: StateFlow<Map<Long, ProductUnit>> =
+    productRepo.allProductUnits.stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.WhileSubscribed(5000),
+      initialValue = emptyMap()
+    )
+
+  val customerProductPricesMap: StateFlow<Map<Pair<Long, Long>, CustomerProductPrice>> =
+    customerRepo.allCustomerProductPrices
+      .map { list -> list.associateBy { it.customerId to it.productId } }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyMap()
+      )
+
   val overdueByCustomer: StateFlow<Map<Long, SalesRepository.OverdueInvoiceSummary>> =
     salesInvoices
       .map { list ->
@@ -151,8 +179,7 @@ class SalesViewModel(
         list.filter {
           it.invoiceStatus == InvoiceStatus.ACTIVE &&
             it.paymentStatus != PaymentStatus.PAID &&
-            it.dueDate > 0L &&
-            it.dueDate < now &&
+            PaymentAllocationEngine.isInvoiceOverdueAsOf(it.dueDate, now) &&
             it.balanceDuePaise > 0L
         }.groupBy { it.customerId }
           .mapValues { (_, overdueList) ->
@@ -164,6 +191,21 @@ class SalesViewModel(
           }
       }
       .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
+  fun resolveCustomerUnitRate(
+    customerId: Long,
+    product: Product,
+    productUnit: ProductUnit?,
+    unitType: UnitType
+  ): Result<ResolvedUnitRate> = runCatching {
+    val customPrice = if (customerId != 0L) customerProductPricesMap.value[customerId to product.id] else null
+    PricingResolutionEngine.resolveCustomerUnitPrice(
+      product = product,
+      productUnit = productUnit,
+      customerPrice = customPrice,
+      unitType = unitType
+    )
+  }
 
   suspend fun getSellingPriceForShop(customerId: Long, productId: Long, defaultPricePaise: Long): Long {
     val customPrice = customerRepo.getPriceForCustomerProduct(customerId, productId)
@@ -201,24 +243,53 @@ class SalesViewModel(
   fun formatSalesInvoiceSummary(detail: SalesInvoiceDetail): String {
     val inv = detail.invoice
     val party = inv.partyNameSnapshot.ifBlank { detail.customer?.shopName ?: "Customer #${inv.customerId}" }
+    val groupedLines = detail.items.groupBy { item ->
+      item.lineGroupId.ifBlank { "item-${item.id}" }
+    }.values.toList()
     return buildString {
       appendLine("IceTrack Sales Invoice #${inv.invoiceNumber}")
+      if (inv.invoiceStatus == InvoiceStatus.CANCELLED) {
+        val cancelDate = inv.cancelledAt?.let { SubledgerCalculationEngine.formatDate(it) } ?: ""
+        appendLine("*** CANCELLED INVOICE *** ${if (cancelDate.isNotBlank()) "on $cancelDate " else ""}(Reason: ${inv.cancellationReason ?: "Cancelled"})")
+      }
+      if (inv.revisionVersion > 1) {
+        appendLine("Revision: v${inv.revisionVersion}")
+      }
       appendLine("Shop: $party")
       appendLine("Date: ${SubledgerCalculationEngine.formatDate(inv.invoiceDate)}")
       appendLine("Status: ${inv.invoiceStatus.displayName} • ${inv.paymentStatus.displayName}")
       appendLine("Items:")
-      detail.items.forEach { item ->
-        val name = item.productNameSnapshot.ifBlank { "Product #${item.productId}" }
-        appendLine("- $name: ${item.quantityPieces} pcs = ${SubledgerCalculationEngine.formatPaise(item.lineTotalPaise)}")
+      groupedLines.forEach { group ->
+        val first = group.first()
+        val name = first.productNameSnapshot.ifBlank { "Product #${first.productId}" }
+        val totalPcs = group.sumOf { it.quantityPieces }
+        val groupDiscount = group.sumOf { it.itemDiscountPaise }
+        val groupLineTotal = group.sumOf { it.lineTotalPaise }
+        val unitLabel = first.logicalUnitType.shortName
+        val qtyDisplay = if (first.logicalUnitType == UnitType.PIECE) {
+          "$totalPcs pcs"
+        } else {
+          "${first.logicalUnitQuantity} $unitLabel ($totalPcs pcs)"
+        }
+        val rateDisplay = "@ ${SubledgerCalculationEngine.formatPaise(first.logicalUnitRatePaise)}/$unitLabel"
+        val discDisplay = if (groupDiscount > 0L) " - Disc ${SubledgerCalculationEngine.formatPaise(groupDiscount)}" else ""
+        val legacyWarning = if (group.any { it.packSizeProvenance == PackSizeProvenance.UNAVAILABLE_LEGACY }) {
+          " [Legacy pack ratio unavailable]"
+        } else ""
+        val fefoNote = if (group.size > 1) " [${group.size} FEFO batches]" else ""
+        appendLine("- $name: $qtyDisplay $rateDisplay$discDisplay = ${SubledgerCalculationEngine.formatPaise(groupLineTotal)}$fefoNote$legacyWarning")
       }
       appendLine("Subtotal: ${SubledgerCalculationEngine.formatPaise(inv.subtotalPaise)}")
       if (inv.discountAmountPaise > 0L) {
-        appendLine("Discount: -${SubledgerCalculationEngine.formatPaise(inv.discountAmountPaise)}")
+        appendLine("Invoice Discount: -${SubledgerCalculationEngine.formatPaise(inv.discountAmountPaise)}")
       }
       if (inv.additionalChargesPaise > 0L) {
         appendLine("Additional Charges: ${SubledgerCalculationEngine.formatPaise(inv.additionalChargesPaise)}")
       }
       appendLine("Total: ${SubledgerCalculationEngine.formatPaise(inv.totalAmountPaise)}")
+      if (detail.totalReturnedAmountPaise > 0L) {
+        appendLine("Returned: -${SubledgerCalculationEngine.formatPaise(detail.totalReturnedAmountPaise)} (${detail.returns.size} return(s))")
+      }
       appendLine("Paid: ${SubledgerCalculationEngine.formatPaise(inv.paidAmountPaise)}")
       append("Balance Due: ${SubledgerCalculationEngine.formatPaise(inv.balanceDuePaise)}")
     }
@@ -362,7 +433,10 @@ class SalesViewModel(
             unitPricePaise = draft.unitPricePaise,
             unitType = draft.unitType,
             unitQuantity = draft.unitQuantity,
-            unitRatePaise = draft.unitRatePaise
+            unitRatePaise = draft.unitRatePaise,
+            itemDiscountPaise = draft.itemDiscountPaise,
+            isLogicalUnitRateExplicit = true,
+            pricingSourceKind = draft.pricingSourceKind
           )
         }
 

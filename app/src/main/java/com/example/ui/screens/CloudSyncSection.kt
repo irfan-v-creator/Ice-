@@ -140,18 +140,21 @@ fun CloudSyncSection(
         syncState.lastSummaryMessage?.let { summary ->
           Surface(
             color = FigmaSoftTeal,
-            shape = RoundedCornerShape(8.dp),
+            shape = RoundedCornerShape(10.dp),
             modifier = Modifier
               .fillMaxWidth()
-              .border(1.dp, FigmaTeal, RoundedCornerShape(8.dp))
+              .border(1.dp, FigmaTeal, RoundedCornerShape(10.dp))
           ) {
             Row(
-              modifier = Modifier.padding(10.dp),
+              modifier = Modifier.padding(12.dp),
               verticalAlignment = Alignment.CenterVertically
             ) {
-              Text(summary, fontSize = 12.sp, color = FigmaInk, modifier = Modifier.weight(1f))
-              TextButton(onClick = cloudSyncViewModel::clearMessages) {
-                Text("Dismiss", fontSize = 11.sp, color = FigmaNavy)
+              Text(summary, style = MaterialTheme.typography.bodySmall, color = FigmaInk, modifier = Modifier.weight(1f))
+              TextButton(
+                onClick = cloudSyncViewModel::clearMessages,
+                modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+              ) {
+                Text("Dismiss", style = MaterialTheme.typography.labelMedium, color = FigmaNavy, fontWeight = FontWeight.SemiBold)
               }
             }
           }
@@ -160,19 +163,22 @@ fun CloudSyncSection(
         syncState.errorMessage?.let { err ->
           Surface(
             color = FigmaRed.copy(alpha = 0.08f),
-            shape = RoundedCornerShape(8.dp),
+            shape = RoundedCornerShape(10.dp),
             modifier = Modifier
               .fillMaxWidth()
-              .border(1.dp, FigmaRed.copy(alpha = 0.4f), RoundedCornerShape(8.dp))
+              .border(1.dp, FigmaRed.copy(alpha = 0.4f), RoundedCornerShape(10.dp))
               .testTag("cloud_sync_error_banner")
           ) {
             Row(
-              modifier = Modifier.padding(10.dp),
+              modifier = Modifier.padding(12.dp),
               verticalAlignment = Alignment.CenterVertically
             ) {
-              Text(err, fontSize = 12.sp, color = FigmaRed, modifier = Modifier.weight(1f))
-              TextButton(onClick = cloudSyncViewModel::clearMessages) {
-                Text("Dismiss", fontSize = 11.sp, color = FigmaRed)
+              Text(err, style = MaterialTheme.typography.bodySmall, color = FigmaRed, modifier = Modifier.weight(1f))
+              TextButton(
+                onClick = cloudSyncViewModel::clearMessages,
+                modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+              ) {
+                Text("Dismiss", style = MaterialTheme.typography.labelMedium, color = FigmaRed, fontWeight = FontWeight.SemiBold)
               }
             }
           }
@@ -196,7 +202,7 @@ fun CloudSyncSection(
                 Text(
                   text = "${syncState.conflicts.size} Sync Conflicts Require Review",
                   fontWeight = FontWeight.Bold,
-                  fontSize = 13.sp,
+                  style = MaterialTheme.typography.bodyMedium,
                   color = FigmaInk
                 )
               }
@@ -205,13 +211,13 @@ fun CloudSyncSection(
                   modifier = Modifier
                     .fillMaxWidth()
                     .border(0.5.dp, FigmaLine, RoundedCornerShape(8.dp))
-                    .padding(8.dp),
-                  verticalArrangement = Arrangement.spacedBy(6.dp)
+                    .padding(10.dp),
+                  verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                  Text(conflict.displayLabel, fontWeight = FontWeight.SemiBold, fontSize = 12.sp, color = FigmaInk)
+                  Text(conflict.displayLabel, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodySmall, color = FigmaInk)
                   Text(
                     "Local Rev ${conflict.localRevision} vs Cloud Rev ${conflict.cloudRevision}",
-                    fontSize = 11.sp,
+                    style = MaterialTheme.typography.labelSmall,
                     color = FigmaMuted
                   )
                   Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -223,9 +229,11 @@ fun CloudSyncSection(
                         )
                       },
                       enabled = !syncState.isSyncing,
-                      modifier = Modifier.weight(1f)
+                      modifier = Modifier
+                        .weight(1f)
+                        .defaultMinSize(minHeight = 48.dp)
                     ) {
-                      Text("Keep Local", fontSize = 11.sp, color = FigmaNavy)
+                      Text("Keep Local", style = MaterialTheme.typography.labelMedium, color = FigmaNavy, fontWeight = FontWeight.SemiBold)
                     }
                     OutlinedButton(
                       onClick = {
@@ -235,9 +243,11 @@ fun CloudSyncSection(
                         )
                       },
                       enabled = !syncState.isSyncing,
-                      modifier = Modifier.weight(1f)
+                      modifier = Modifier
+                        .weight(1f)
+                        .defaultMinSize(minHeight = 48.dp)
                     ) {
-                      Text("Use Cloud", fontSize = 11.sp, color = FigmaTeal)
+                      Text("Use Cloud", style = MaterialTheme.typography.labelMedium, color = FigmaTeal, fontWeight = FontWeight.SemiBold)
                     }
                   }
                 }
@@ -246,9 +256,9 @@ fun CloudSyncSection(
           }
         }
 
-        Row(
+        Column(
           modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.spacedBy(10.dp)
+          verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
           Button(
             onClick = { cloudSyncViewModel.syncNow(forceRetryFailed = true) },
@@ -256,21 +266,21 @@ fun CloudSyncSection(
             colors = ButtonDefaults.buttonColors(containerColor = FigmaTeal, contentColor = FigmaWhite),
             shape = RoundedCornerShape(10.dp),
             modifier = Modifier
-              .weight(1f)
+              .fillMaxWidth()
               .defaultMinSize(minHeight = 48.dp)
               .testTag("cloud_sync_now_btn")
           ) {
             if (syncState.isSyncing) {
               CircularProgressIndicator(color = FigmaWhite, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
-              Spacer(modifier = Modifier.width(6.dp))
+              Spacer(modifier = Modifier.width(8.dp))
               Text("Syncing...")
             } else if (syncState.isCloudSyncPaused) {
               Icon(Icons.Default.Sync, contentDescription = null)
-              Spacer(modifier = Modifier.width(6.dp))
-              Text("Sync Paused (Phase 1)", fontWeight = FontWeight.SemiBold, maxLines = 1)
+              Spacer(modifier = Modifier.width(8.dp))
+              Text("Sync Paused (Phase 1)", fontWeight = FontWeight.SemiBold)
             } else {
               Icon(Icons.Default.Sync, contentDescription = null)
-              Spacer(modifier = Modifier.width(6.dp))
+              Spacer(modifier = Modifier.width(8.dp))
               Text("Sync Now", fontWeight = FontWeight.SemiBold)
             }
           }
@@ -280,11 +290,12 @@ fun CloudSyncSection(
             enabled = !syncState.isSyncing,
             shape = RoundedCornerShape(10.dp),
             modifier = Modifier
+              .fillMaxWidth()
               .defaultMinSize(minHeight = 48.dp)
               .testTag("cloud_sign_out_btn")
           ) {
             Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = null, tint = FigmaRed)
-            Spacer(modifier = Modifier.width(6.dp))
+            Spacer(modifier = Modifier.width(8.dp))
             Text("Sign Out", color = FigmaRed, fontWeight = FontWeight.SemiBold)
           }
         }

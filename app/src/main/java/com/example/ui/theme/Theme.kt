@@ -69,7 +69,10 @@ fun IceTrackTheme(
     SideEffect {
       val window = (view.context as? Activity)?.window
       if (window != null) {
-        window.statusBarColor = colorScheme.background.toArgb()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+          @Suppress("DEPRECATION")
+          window.statusBarColor = colorScheme.background.toArgb()
+        }
         WindowCompat.getInsetsController(window, view).isAppearanceLightStatusBars = true
       }
     }
