@@ -452,8 +452,9 @@ class SessionScopeManager(
     }
     activeSession = null
     outgoing.cancelJobsAndClearViewModels()
-    val bizClose = databaseGateway.closeBusinessDb(outgoing.uid)
-    val syncClose = databaseGateway.closeSyncDb(outgoing.uid)
+    val (bizClose, syncClose) = withContext(Dispatchers.IO) {
+      databaseGateway.closeBusinessDb(outgoing.uid) to databaseGateway.closeSyncDb(outgoing.uid)
+    }
     if (bizClose.isFailure || syncClose.isFailure) {
       _sessionState.value = SessionState.Error(
         uid = outgoing.uid,

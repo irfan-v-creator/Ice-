@@ -750,12 +750,12 @@ fun CreatePurchaseInvoiceDialog(
     onError: (String) -> Unit
   ) -> Unit
 ) {
-  val initialNow = remember { System.currentTimeMillis() }
-  var selectedSupplierId by remember { mutableStateOf(suppliers.firstOrNull()?.id ?: 0L) }
-  var invoiceNumber by remember { mutableStateOf("") }
-  var invoiceDate by remember { mutableStateOf(initialNow) }
-  var dueDateManuallyEdited by remember { mutableStateOf(false) }
-  var dueDate by remember {
+  val initialNow = rememberSaveable { System.currentTimeMillis() }
+  var selectedSupplierId by rememberSaveable { mutableStateOf(suppliers.firstOrNull()?.id ?: 0L) }
+  var invoiceNumber by rememberSaveable { mutableStateOf("") }
+  var invoiceDate by rememberSaveable { mutableStateOf(initialNow) }
+  var dueDateManuallyEdited by rememberSaveable { mutableStateOf(false) }
+  var dueDate by rememberSaveable {
     mutableStateOf(
       PaymentAllocationEngine.calculateDueDate(
         initialNow,
@@ -763,14 +763,14 @@ fun CreatePurchaseInvoiceDialog(
       )
     )
   }
-  var notes by remember { mutableStateOf("") }
-  var paidAmountRupees by remember { mutableStateOf("0") }
+  var notes by rememberSaveable { mutableStateOf("") }
+  var paidAmountRupees by rememberSaveable { mutableStateOf("0") }
   var paymentMethod by remember { mutableStateOf(PaymentMethod.CASH) }
-  var applyAvailableAdvance by remember { mutableStateOf(true) }
+  var applyAvailableAdvance by rememberSaveable { mutableStateOf(true) }
   var discountType by remember { mutableStateOf(DiscountType.NONE) }
-  var discountValueText by remember { mutableStateOf("0") }
-  var additionalChargesText by remember { mutableStateOf("0") }
-  var nonInventoryChargesText by remember { mutableStateOf("0") }
+  var discountValueText by rememberSaveable { mutableStateOf("0") }
+  var additionalChargesText by rememberSaveable { mutableStateOf("0") }
+  var nonInventoryChargesText by rememberSaveable { mutableStateOf("0") }
   var errorMessage by remember { mutableStateOf<String?>(null) }
 
   var showSupplierPicker by remember { mutableStateOf(false) }
@@ -785,14 +785,14 @@ fun CreatePurchaseInvoiceDialog(
   val items = remember { mutableStateListOf<PurchaseItemDraft>() }
   val unitCache = remember { mutableStateMapOf<Long, ProductUnit?>() }
 
-  var selectedProductId by remember { mutableStateOf(products.firstOrNull()?.id ?: 0L) }
+  var selectedProductId by rememberSaveable { mutableStateOf(products.firstOrNull()?.id ?: 0L) }
   var selectedUnitType by remember { mutableStateOf(UnitType.PIECE) }
-  var batchNumberInput by remember { mutableStateOf("B-${(100..999).random()}") }
-  var quantityInput by remember { mutableStateOf("") }
-  var costInput by remember { mutableStateOf("") }
-  var itemDiscountInput by remember { mutableStateOf("0") }
-  var expiryDate by remember { mutableStateOf(initialNow + (90 * 86400000L)) }
-  var isManualRateOverride by remember { mutableStateOf(false) }
+  var batchNumberInput by rememberSaveable { mutableStateOf("B-${(100..999).random()}") }
+  var quantityInput by rememberSaveable { mutableStateOf("") }
+  var costInput by rememberSaveable { mutableStateOf("") }
+  var itemDiscountInput by rememberSaveable { mutableStateOf("0") }
+  var expiryDate by rememberSaveable { mutableStateOf(initialNow + (90 * 86400000L)) }
+  var isManualRateOverride by rememberSaveable { mutableStateOf(false) }
   var activePricingSourceKind by remember { mutableStateOf<PricingSourceKind?>(null) }
   var overrideResetBanner by remember { mutableStateOf<String?>(null) }
   var lastResolutionContext by remember { mutableStateOf<Triple<Long, Long, UnitType>?>(null) }
@@ -1035,6 +1035,14 @@ fun CreatePurchaseInvoiceDialog(
     }
   }
 
+  val hasUnsavedChanges = items.isNotEmpty() ||
+    quantityInput.isNotBlank() ||
+    notes.isNotBlank() ||
+    (paidAmountRupees.isNotBlank() && paidAmountRupees != "0") ||
+    (discountValueText.isNotBlank() && discountValueText != "0") ||
+    (additionalChargesText.isNotBlank() && additionalChargesText != "0") ||
+    (nonInventoryChargesText.isNotBlank() && nonInventoryChargesText != "0")
+
   FullScreenFormModal(
     title = "New Purchase Invoice",
     subtitle = "Stock receipt, landed cost & supplier payable",
@@ -1042,6 +1050,7 @@ fun CreatePurchaseInvoiceDialog(
     primaryEnabled = !isSubmitting,
     primaryTestTag = "purchase_submit_btn",
     modalTestTag = "purchase_form_modal",
+    hasUnsavedChanges = hasUnsavedChanges,
     onDismiss = onDismiss,
     onPrimaryClick = {
       if (selectedSupplierId == 0L) {
@@ -1891,6 +1900,7 @@ fun RecordSupplierPaymentDialog(
   supplierUnpaidOpeningBalances: Map<Long, Long> = emptyMap(),
   allPurchaseInvoices: List<PurchaseInvoice> = emptyList(),
   isSubmitting: Boolean = false,
+  externalOperationRef: String? = null,
   onDismiss: () -> Unit,
   onApplyAdvance: (
     supplierId: Long,
@@ -1912,34 +1922,53 @@ fun RecordSupplierPaymentDialog(
     onError: (String) -> Unit
   ) -> Unit
 ) {
-  var selectedSupId by remember { mutableStateOf(supplier.id) }
+  val activeSuppliers = remember(allSuppliers, supplier) {
+    val source = if (allSuppliers.isNotEmpty()) allSuppliers else listOf(supplier)
+    source.filter { it.isActive }
+  }
+  val dialogSessionKey = externalOperationRef?.takeIf { it.isNotBlank() } ?: "sup_${supplier.id}"
+  var selectedSupId by rememberSaveable(dialogSessionKey) { mutableStateOf(supplier.id) }
   var showSupplierPicker by remember { mutableStateOf(false) }
-  var amountInput by remember { mutableStateOf("") }
-  var paymentDate by remember { mutableStateOf(System.currentTimeMillis()) }
+  var amountInput by rememberSaveable(dialogSessionKey) { mutableStateOf("") }
+  var paymentDate by rememberSaveable(dialogSessionKey) { mutableStateOf(System.currentTimeMillis()) }
   var selectedMethod by remember { mutableStateOf(PaymentMethod.UPI) }
-  var notes by remember { mutableStateOf("") }
-  var useManualAllocation by remember { mutableStateOf(false) }
-  var manualObInput by remember(selectedSupId) { mutableStateOf("") }
-  var manualInvInputs by remember(selectedSupId) { mutableStateOf<Map<Long, String>>(emptyMap()) }
-  val operationRef = rememberSaveable(supplier.id) { UUID.randomUUID().toString() }
+  var notes by rememberSaveable(dialogSessionKey) { mutableStateOf("") }
+  var useManualAllocation by rememberSaveable(dialogSessionKey) { mutableStateOf(false) }
+  val generatedOperationRef = rememberSaveable(dialogSessionKey) { UUID.randomUUID().toString() }
+  val operationRef = externalOperationRef?.takeIf { it.isNotBlank() } ?: generatedOperationRef
   var submitInFlight by remember { mutableStateOf(false) }
   var errorText by remember { mutableStateOf<String?>(null) }
 
-  val currentSup = allSuppliers.find { it.id == selectedSupId } ?: supplier
-  val currentDue = supplierBalances[selectedSupId] ?: 0L
-  val currentAdvance = supplierAdvances[selectedSupId] ?: 0L
-  val currentOpeningDue = supplierUnpaidOpeningBalances[selectedSupId] ?: 0L
-  val unpaidBills = remember(allPurchaseInvoices, selectedSupId) {
-    allPurchaseInvoices
-      .filter {
-        it.supplierId == selectedSupId &&
-          it.invoiceStatus == InvoiceStatus.ACTIVE &&
-          it.paymentStatus != PaymentStatus.PAID &&
-          it.balanceDuePaise > 0L
-      }
-      .sortedWith(compareBy<PurchaseInvoice> { it.invoiceDate }.thenBy { it.id })
+  val currentSup = activeSuppliers.find { it.id == selectedSupId }
+    ?: activeSuppliers.find { it.id == supplier.id }
+    ?: activeSuppliers.firstOrNull()
+  val effectiveSupId = currentSup?.id
+  var manualObInput by remember(effectiveSupId) { mutableStateOf("") }
+  var manualInvInputs by remember(effectiveSupId) { mutableStateOf<Map<Long, String>>(emptyMap()) }
+  val currentDue = effectiveSupId?.let { supplierBalances[it] } ?: 0L
+  val currentAdvance = effectiveSupId?.let { supplierAdvances[it] } ?: 0L
+  val currentOpeningDue = effectiveSupId?.let { supplierUnpaidOpeningBalances[it] } ?: 0L
+  val unpaidBills = remember(allPurchaseInvoices, effectiveSupId) {
+    if (effectiveSupId == null) {
+      emptyList()
+    } else {
+      allPurchaseInvoices
+        .filter {
+          it.supplierId == effectiveSupId &&
+            it.invoiceStatus == InvoiceStatus.ACTIVE &&
+            it.paymentStatus != PaymentStatus.PAID &&
+            it.balanceDuePaise > 0L
+        }
+        .sortedWith(compareBy<PurchaseInvoice> { it.invoiceDate }.thenBy { it.id })
+    }
   }
   val hasOpenDuesForAdvance = unpaidBills.isNotEmpty() || currentOpeningDue > 0L
+
+  fun supplierDisambiguation(sup: Supplier): String = listOfNotNull(
+    sup.contactPerson.trim().takeIf { it.isNotEmpty() },
+    sup.phoneNumber.trim().takeIf { it.isNotEmpty() },
+    "ID #${sup.id}"
+  ).joinToString(" • ")
 
   fun parseManualAllocationsOrError(): Triple<Long, Map<Long, Long>, String?> {
     if (!useManualAllocation) return Triple(0L, emptyMap(), null)
@@ -1968,16 +1997,27 @@ fun RecordSupplierPaymentDialog(
     return Triple(obPaise, map, null)
   }
 
+  val hasUnsavedChanges = amountInput.isNotBlank() ||
+    notes.isNotBlank() ||
+    manualObInput.isNotBlank() ||
+    manualInvInputs.values.any { it.isNotBlank() }
+
   FullScreenFormModal(
     title = "Record Supplier Payment",
-    subtitle = currentSup.name,
+    subtitle = currentSup?.name ?: "No active supplier available",
     primaryButtonText = if (isSubmitting || submitInFlight) "Saving..." else "Record Payment",
-    primaryEnabled = !isSubmitting && !submitInFlight,
+    primaryEnabled = !isSubmitting && !submitInFlight && effectiveSupId != null,
     primaryTestTag = "confirm_supplier_payment_btn",
     modalTestTag = "record_supplier_payment_modal",
+    hasUnsavedChanges = hasUnsavedChanges,
     onDismiss = onDismiss,
     onPrimaryClick = {
       if (isSubmitting || submitInFlight) return@FullScreenFormModal
+      val targetSupId = effectiveSupId
+      if (targetSupId == null) {
+        errorText = "Selected supplier is archived or unavailable."
+        return@FullScreenFormModal
+      }
       val paise = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(amountInput)
       if (paise == null || paise <= 0L) {
         errorText = "Please enter a valid positive payment amount"
@@ -1995,7 +2035,7 @@ fun RecordSupplierPaymentDialog(
       errorText = null
       submitInFlight = true
       onSubmit(
-        selectedSupId,
+        targetSupId,
         paise,
         paymentDate,
         selectedMethod,
@@ -2017,8 +2057,12 @@ fun RecordSupplierPaymentDialog(
     ) {
       EntitySearchSelectorField(
         label = "Supplier",
-        selectedTitle = currentSup.name,
+        selectedTitle = currentSup?.name ?: "No active supplier",
         selectedSubtitle = buildString {
+          if (currentSup != null) {
+            append(supplierDisambiguation(currentSup))
+            append(" • ")
+          }
           append("Net Payable: ")
           append(if (currentDue < 0L) "Adv ${SubledgerCalculationEngine.formatPaise(kotlin.math.abs(currentDue))}" else SubledgerCalculationEngine.formatPaise(currentDue))
           if (currentAdvance > 0L) {
@@ -2026,10 +2070,10 @@ fun RecordSupplierPaymentDialog(
           }
         },
         buttonTestTag = "supplier_payment_party_selector",
-        onClick = { showSupplierPicker = true }
+        onClick = { if (activeSuppliers.isNotEmpty()) showSupplierPicker = true }
       )
 
-      if (currentAdvance > 0L && hasOpenDuesForAdvance) {
+      if (currentAdvance > 0L && hasOpenDuesForAdvance && effectiveSupId != null) {
         OutlinedButton(
           onClick = {
             if (submitInFlight || isSubmitting) return@OutlinedButton
@@ -2039,7 +2083,7 @@ fun RecordSupplierPaymentDialog(
               return@OutlinedButton
             }
             submitInFlight = true
-            onApplyAdvance(selectedSupId, useManualAllocation, mapP, obP) { err ->
+            onApplyAdvance(effectiveSupId, useManualAllocation, mapP, obP) { err ->
               submitInFlight = false
               errorText = err
             }
@@ -2281,17 +2325,17 @@ fun RecordSupplierPaymentDialog(
   if (showSupplierPicker) {
     EntitySearchSelectorDialog(
       title = "Select Supplier",
-      options = allSuppliers.map { sup ->
+      options = activeSuppliers.map { sup ->
         val bal = supplierBalances[sup.id] ?: 0L
         SearchPickerOption(
           item = sup,
           id = sup.id,
           title = sup.name,
-          subtitle = sup.phoneNumber,
+          subtitle = supplierDisambiguation(sup),
           badge = if (bal < 0L) "Adv ${SubledgerCalculationEngine.formatPaise(kotlin.math.abs(bal))}" else SubledgerCalculationEngine.formatPaise(bal)
         )
       },
-      selectedId = selectedSupId,
+      selectedId = effectiveSupId ?: -1L,
       searchTag = "supplier_payment_party_search",
       itemTagPrefix = "supplier_payment_party_option",
       onDismiss = { showSupplierPicker = false },

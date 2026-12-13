@@ -29,6 +29,8 @@ import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -38,6 +40,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.runtime.CompositionLocalProvider
@@ -54,6 +57,9 @@ import com.example.service.NotificationService
 import com.example.session.ActiveUserSession
 import com.example.session.SessionScopeManager
 import com.example.session.SessionState
+import com.example.ui.navigation.QuickActionPrerequisiteEvaluator
+import com.example.ui.navigation.QuickActionPrerequisiteSnapshot
+import com.example.ui.navigation.QuickActionType
 import com.example.ui.navigation.Screen
 import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.CreditDebitNotesAuditScreen
@@ -66,6 +72,7 @@ import com.example.ui.screens.MoreScreen
 import com.example.ui.screens.PaymentReminderDashboardScreen
 import com.example.ui.screens.ProductListScreen
 import com.example.ui.screens.PurchaseManagementScreen
+import com.example.ui.screens.QuickActionFormHost
 import com.example.ui.screens.ReminderSendConfirmationDialog
 import com.example.ui.screens.ReportsAnalyticsScreen
 import com.example.ui.screens.SalesBillingScreen
@@ -94,6 +101,8 @@ import com.example.ui.viewmodel.InventoryViewModel
 import com.example.ui.viewmodel.PaymentReminderViewModel
 import com.example.ui.viewmodel.ProductViewModel
 import com.example.ui.viewmodel.PurchaseViewModel
+import com.example.ui.viewmodel.QuickActionViewModel
+import com.example.ui.viewmodel.QuickActionViewModelFactory
 import com.example.ui.viewmodel.ReportsViewModel
 import com.example.ui.viewmodel.SalesViewModel
 import com.example.ui.viewmodel.SettingsViewModel
@@ -253,127 +262,162 @@ private fun IsolatedSessionHost(
       val dashboardViewModel: DashboardViewModel = viewModel(
         viewModelStoreOwner = session.viewModelStoreOwner,
         key = "dashboard_$token",
-        factory = DashboardViewModel.Factory(
-          productRepository = session.productRepo,
-          supplierRepository = session.supplierRepo,
-          customerRepository = session.customerRepo,
-          subledgerRepository = session.subledgerRepo,
-          salesRepository = session.salesRepo,
-          purchaseRepository = session.purchaseRepo,
-          inventoryRepository = session.inventoryRepo,
-          expenseRepository = session.expenseRepo,
-          returnRepository = session.returnRepo,
-          lifecycleRepository = session.lifecycleRepo,
-          refundRepository = session.refundRepo,
-          settingsRepository = session.settingsRepo
+        factory = session.trackFactory(
+          DashboardViewModel.Factory(
+            productRepository = session.productRepo,
+            supplierRepository = session.supplierRepo,
+            customerRepository = session.customerRepo,
+            subledgerRepository = session.subledgerRepo,
+            salesRepository = session.salesRepo,
+            purchaseRepository = session.purchaseRepo,
+            inventoryRepository = session.inventoryRepo,
+            expenseRepository = session.expenseRepo,
+            returnRepository = session.returnRepo,
+            lifecycleRepository = session.lifecycleRepo,
+            refundRepository = session.refundRepo,
+            settingsRepository = session.settingsRepo
+          )
         )
       )
       val productViewModel: ProductViewModel = viewModel(
         viewModelStoreOwner = session.viewModelStoreOwner,
         key = "product_$token",
-        factory = ProductViewModel.Factory(session.productRepo, session.supplierRepo, session.inventoryRepo)
+        factory = session.trackFactory(
+          ProductViewModel.Factory(session.productRepo, session.supplierRepo, session.inventoryRepo)
+        )
       )
       val supplierViewModel: SupplierViewModel = viewModel(
         viewModelStoreOwner = session.viewModelStoreOwner,
         key = "supplier_$token",
-        factory = SupplierViewModel.Factory(session.supplierRepo, session.subledgerRepo, session.productRepo)
+        factory = session.trackFactory(
+          SupplierViewModel.Factory(session.supplierRepo, session.subledgerRepo, session.productRepo)
+        )
       )
       val customerViewModel: CustomerViewModel = viewModel(
         viewModelStoreOwner = session.viewModelStoreOwner,
         key = "customer_$token",
-        factory = CustomerViewModel.Factory(session.customerRepo, session.productRepo, session.subledgerRepo)
+        factory = session.trackFactory(
+          CustomerViewModel.Factory(session.customerRepo, session.productRepo, session.subledgerRepo)
+        )
       )
       val settingsViewModel: SettingsViewModel = viewModel(
         viewModelStoreOwner = session.viewModelStoreOwner,
         key = "settings_$token",
-        factory = SettingsViewModel.Factory(session.settingsRepo, session.database, session.mutationGate)
+        factory = session.trackFactory(
+          SettingsViewModel.Factory(session.settingsRepo, session.database, session.mutationGate)
+        )
       )
       val inventoryViewModel: InventoryViewModel = viewModel(
         viewModelStoreOwner = session.viewModelStoreOwner,
         key = "inventory_$token",
-        factory = InventoryViewModel.Factory(session.inventoryRepo, session.productRepo)
+        factory = session.trackFactory(
+          InventoryViewModel.Factory(session.inventoryRepo, session.productRepo)
+        )
       )
       val purchaseViewModel: PurchaseViewModel = viewModel(
         viewModelStoreOwner = session.viewModelStoreOwner,
         key = "purchase_$token",
-        factory = PurchaseViewModel.Factory(
-          session.purchaseRepo,
-          session.supplierRepo,
-          session.productRepo,
-          session.subledgerRepo,
-          session.lifecycleRepo,
-          session.returnRepo
+        factory = session.trackFactory(
+          PurchaseViewModel.Factory(
+            session.purchaseRepo,
+            session.supplierRepo,
+            session.productRepo,
+            session.subledgerRepo,
+            session.lifecycleRepo,
+            session.returnRepo
+          )
         )
       )
       val salesViewModel: SalesViewModel = viewModel(
         viewModelStoreOwner = session.viewModelStoreOwner,
         key = "sales_$token",
-        factory = SalesViewModel.Factory(
-          session.salesRepo,
-          session.customerRepo,
-          session.productRepo,
-          session.inventoryRepo,
-          session.subledgerRepo,
-          session.lifecycleRepo,
-          session.returnRepo
+        factory = session.trackFactory(
+          SalesViewModel.Factory(
+            session.salesRepo,
+            session.customerRepo,
+            session.productRepo,
+            session.inventoryRepo,
+            session.subledgerRepo,
+            session.lifecycleRepo,
+            session.returnRepo
+          )
         )
       )
       val expenseViewModel: ExpenseViewModel = viewModel(
         viewModelStoreOwner = session.viewModelStoreOwner,
         key = "expense_$token",
-        factory = ExpenseViewModel.Factory(session.expenseRepo)
+        factory = session.trackFactory(ExpenseViewModel.Factory(session.expenseRepo))
       )
       val reportsViewModel: ReportsViewModel = viewModel(
         viewModelStoreOwner = session.viewModelStoreOwner,
         key = "reports_$token",
-        factory = ReportsViewModel.Factory(
-          salesRepo = session.salesRepo,
-          purchaseRepo = session.purchaseRepo,
-          productRepo = session.productRepo,
-          customerRepo = session.customerRepo,
-          supplierRepo = session.supplierRepo,
-          inventoryRepo = session.inventoryRepo,
-          expenseRepo = session.expenseRepo,
-          subledgerRepo = session.subledgerRepo,
-          returnRepo = session.returnRepo,
-          lifecycleRepo = session.lifecycleRepo,
-          refundRepo = session.refundRepo
+        factory = session.trackFactory(
+          ReportsViewModel.Factory(
+            salesRepo = session.salesRepo,
+            purchaseRepo = session.purchaseRepo,
+            productRepo = session.productRepo,
+            customerRepo = session.customerRepo,
+            supplierRepo = session.supplierRepo,
+            inventoryRepo = session.inventoryRepo,
+            expenseRepo = session.expenseRepo,
+            subledgerRepo = session.subledgerRepo,
+            returnRepo = session.returnRepo,
+            lifecycleRepo = session.lifecycleRepo,
+            refundRepo = session.refundRepo
+          )
         )
       )
       val paymentReminderViewModel: PaymentReminderViewModel = viewModel(
         viewModelStoreOwner = session.viewModelStoreOwner,
         key = "reminder_$token",
-        factory = PaymentReminderViewModel.Factory(
-          customerRepository = session.customerRepo,
-          salesRepository = session.salesRepo,
-          subledgerRepository = session.subledgerRepo,
-          reminderRepository = session.reminderRepo
+        factory = session.trackFactory(
+          PaymentReminderViewModel.Factory(
+            customerRepository = session.customerRepo,
+            salesRepository = session.salesRepo,
+            subledgerRepository = session.subledgerRepo,
+            reminderRepository = session.reminderRepo
+          )
         )
       )
       val financeLifecycleViewModel: FinanceLifecycleViewModel = viewModel(
         viewModelStoreOwner = session.viewModelStoreOwner,
         key = "finance_$token",
-        factory = FinanceLifecycleViewModel.Factory(
-          subledgerRepo = session.subledgerRepo,
-          noteRepo = session.noteRepo,
-          refundRepo = session.refundRepo,
-          auditRepo = session.auditRepo,
-          customerRepo = session.customerRepo,
-          supplierRepo = session.supplierRepo,
-          salesRepo = session.salesRepo,
-          purchaseRepo = session.purchaseRepo
+        factory = session.trackFactory(
+          FinanceLifecycleViewModel.Factory(
+            subledgerRepo = session.subledgerRepo,
+            noteRepo = session.noteRepo,
+            refundRepo = session.refundRepo,
+            auditRepo = session.auditRepo,
+            customerRepo = session.customerRepo,
+            supplierRepo = session.supplierRepo,
+            salesRepo = session.salesRepo,
+            purchaseRepo = session.purchaseRepo
+          )
         )
       )
       val cloudSyncViewModel: CloudSyncViewModel = viewModel(
         viewModelStoreOwner = session.viewModelStoreOwner,
         key = "cloud_sync_$token",
-        factory = CloudSyncViewModel.Factory(
-          uid = session.uid,
-          userEmail = session.userEmail,
-          userDisplayName = session.userDisplayName,
-          syncRepository = session.cloudSyncRepo,
-          isReconciliationRequired = { session.reconciliationRequired },
-          mutationGate = session.mutationGate
+        factory = session.trackFactory(
+          CloudSyncViewModel.Factory(
+            uid = session.uid,
+            userEmail = session.userEmail,
+            userDisplayName = session.userDisplayName,
+            syncRepository = session.cloudSyncRepo,
+            isReconciliationRequired = { session.reconciliationRequired },
+            mutationGate = session.mutationGate
+          )
+        )
+      )
+
+      val quickActionViewModel: QuickActionViewModel = viewModel(
+        viewModelStoreOwner = session.viewModelStoreOwner,
+        key = "quick_action_$token",
+        factory = session.trackFactory(
+          QuickActionViewModelFactory(
+            ownerUid = session.uid,
+            sessionToken = session.sessionToken
+          )
         )
       )
 
@@ -392,6 +436,9 @@ private fun IsolatedSessionHost(
         financeLifecycleViewModel = financeLifecycleViewModel,
         subledgerRepo = session.subledgerRepo,
         cloudSyncViewModel = cloudSyncViewModel,
+        quickActionViewModel = quickActionViewModel,
+        sessionUid = session.uid,
+        sessionToken = session.sessionToken,
         onSignOut = onSignOut
       )
     }
@@ -415,9 +462,25 @@ fun MainAppContent(
   financeLifecycleViewModel: FinanceLifecycleViewModel,
   subledgerRepo: SubledgerRepository,
   cloudSyncViewModel: CloudSyncViewModel? = null,
+  quickActionViewModel: QuickActionViewModel? = null,
+  sessionUid: String = "local-session",
+  sessionToken: Long = 1L,
   onSignOut: (() -> Unit)? = null
 ) {
-  var currentScreen by remember { mutableStateOf(Screen.DASHBOARD) }
+  var currentScreenName by rememberSaveable(sessionUid, sessionToken) { mutableStateOf(Screen.DASHBOARD.name) }
+  val currentScreen = remember(currentScreenName) {
+    runCatching { Screen.valueOf(currentScreenName) }.getOrDefault(Screen.DASHBOARD)
+  }
+  fun navigateTo(screen: Screen) {
+    currentScreenName = screen.name
+  }
+
+  val resolvedQuickActionViewModel = quickActionViewModel ?: remember(sessionUid, sessionToken) {
+    QuickActionViewModel(ownerUid = sessionUid, sessionToken = sessionToken)
+  }
+  val snackbarHostState = remember { SnackbarHostState() }
+  val snackbarScope = rememberCoroutineScope()
+
   var selectedLedgerCustomerId by remember { mutableStateOf<Long?>(null) }
   var selectedLedgerCustomerName by remember { mutableStateOf<String?>(null) }
   var selectedLedgerSupplierId by remember { mutableStateOf<Long?>(null) }
@@ -427,6 +490,11 @@ fun MainAppContent(
   val customerShopNamesById by paymentReminderViewModel.customerShopNamesById.collectAsState()
   val allCustomersForNames by salesViewModel.allCustomersIncludingArchived.collectAsState()
   val allSuppliersForNames by purchaseViewModel.allSuppliersIncludingArchived.collectAsState()
+  val activeCustomersForQuickAction by salesViewModel.customers.collectAsState()
+  val activeSuppliersForQuickAction by purchaseViewModel.suppliers.collectAsState()
+  val activeProductsForSalesQuickAction by salesViewModel.products.collectAsState()
+  val activeProductsForPurchaseQuickAction by purchaseViewModel.products.collectAsState()
+  val stockedBatchesForQuickAction by salesViewModel.stockedBatches.collectAsState()
   val customerNamesMap = remember(customerShopNamesById, allCustomersForNames) {
     customerShopNamesById + allCustomersForNames.associate { it.id to it.shopName }
   }
@@ -442,18 +510,43 @@ fun MainAppContent(
     ledgerReturnScreen = null
   }
 
+  fun launchDashboardQuickAction(actionType: QuickActionType) {
+    val snapshot = QuickActionPrerequisiteSnapshot.fromBatches(
+      activeCustomerCount = activeCustomersForQuickAction.size,
+      activeSupplierCount = activeSuppliersForQuickAction.size,
+      activeProductCount = maxOf(
+        activeProductsForSalesQuickAction.size,
+        activeProductsForPurchaseQuickAction.size
+      ),
+      stockedBatches = stockedBatchesForQuickAction
+    )
+    resolvedQuickActionViewModel.requestAction(
+      action = actionType,
+      origin = Screen.DASHBOARD,
+      callerUid = sessionUid,
+      callerSessionToken = sessionToken,
+      prerequisiteCheck = {
+        QuickActionPrerequisiteEvaluator.evaluate(
+          action = actionType,
+          snapshot = snapshot,
+          origin = Screen.DASHBOARD
+        )
+      }
+    )
+  }
+
   // BackHandler: Return from party-filtered ledger to origin screen, or sub-screens to Dashboard
   if (currentScreen != Screen.DASHBOARD) {
     BackHandler {
       val targetBack = ledgerReturnScreen
       if (currentScreen == Screen.LEDGER && targetBack != null) {
         clearLedgerSelection()
-        currentScreen = targetBack
+        navigateTo(targetBack)
       } else if (currentScreen == Screen.NOTES_REFUNDS_AUDIT) {
-        currentScreen = Screen.MORE
+        navigateTo(Screen.MORE)
       } else {
         clearLedgerSelection()
-        currentScreen = Screen.DASHBOARD
+        navigateTo(Screen.DASHBOARD)
       }
     }
   }
@@ -469,6 +562,7 @@ fun MainAppContent(
 
   Scaffold(
     containerColor = FigmaBackground,
+    snackbarHost = { SnackbarHost(snackbarHostState) },
     topBar = {
       CenterAlignedTopAppBar(
         title = {
@@ -504,12 +598,12 @@ fun MainAppContent(
                 val targetBack = ledgerReturnScreen
                 if (currentScreen == Screen.LEDGER && targetBack != null) {
                   clearLedgerSelection()
-                  currentScreen = targetBack
+                  navigateTo(targetBack)
                 } else if (currentScreen == Screen.NOTES_REFUNDS_AUDIT) {
-                  currentScreen = Screen.MORE
+                  navigateTo(Screen.MORE)
                 } else {
                   clearLedgerSelection()
-                  currentScreen = Screen.DASHBOARD
+                  navigateTo(Screen.DASHBOARD)
                 }
               },
               modifier = Modifier.testTag("nav_back_button")
@@ -530,7 +624,7 @@ fun MainAppContent(
         },
         actions = {
           IconButton(
-            onClick = { currentScreen = Screen.SETTINGS },
+            onClick = { navigateTo(Screen.SETTINGS) },
             modifier = Modifier.testTag("nav_settings_button")
           ) {
             Icon(
@@ -556,7 +650,7 @@ fun MainAppContent(
       ) {
         NavigationBarItem(
           selected = currentScreen == Screen.DASHBOARD,
-          onClick = { currentScreen = Screen.DASHBOARD },
+          onClick = { navigateTo(Screen.DASHBOARD) },
           icon = { Icon(Icons.Default.Dashboard, contentDescription = "Dashboard") },
           label = { Text("Dashboard", fontSize = 10.sp, maxLines = 1, fontWeight = if (currentScreen == Screen.DASHBOARD) FontWeight.Bold else FontWeight.Normal) },
           colors = NavigationBarItemDefaults.colors(
@@ -571,7 +665,7 @@ fun MainAppContent(
           selected = currentScreen == Screen.STOCK,
           onClick = {
             inventoryViewModel.setAlertFilter(StockAlertFilter.ALL)
-            currentScreen = Screen.STOCK
+            navigateTo(Screen.STOCK)
           },
           icon = { Icon(Icons.Default.Inventory2, contentDescription = "Stock") },
           label = { Text("Stock", fontSize = 10.sp, maxLines = 1, fontWeight = if (currentScreen == Screen.STOCK) FontWeight.Bold else FontWeight.Normal) },
@@ -585,7 +679,7 @@ fun MainAppContent(
         )
         NavigationBarItem(
           selected = currentScreen == Screen.SALES,
-          onClick = { currentScreen = Screen.SALES },
+          onClick = { navigateTo(Screen.SALES) },
           icon = { Icon(Icons.Default.PointOfSale, contentDescription = "Sales") },
           label = { Text("Sales", fontSize = 10.sp, maxLines = 1, fontWeight = if (currentScreen == Screen.SALES) FontWeight.Bold else FontWeight.Normal) },
           colors = NavigationBarItemDefaults.colors(
@@ -600,7 +694,7 @@ fun MainAppContent(
           selected = currentScreen == Screen.PURCHASE,
           onClick = {
             purchaseViewModel.setOverdueOnlyFilter(false)
-            currentScreen = Screen.PURCHASE
+            navigateTo(Screen.PURCHASE)
           },
           icon = { Icon(Icons.Default.ShoppingCart, contentDescription = "Purchase") },
           label = { Text("Purchase", fontSize = 10.sp, maxLines = 1, fontWeight = if (currentScreen == Screen.PURCHASE) FontWeight.Bold else FontWeight.Normal) },
@@ -616,7 +710,7 @@ fun MainAppContent(
           selected = currentScreen == Screen.LEDGER,
           onClick = {
             clearLedgerSelection()
-            currentScreen = Screen.LEDGER
+            navigateTo(Screen.LEDGER)
           },
           icon = { Icon(Icons.Default.AccountBalanceWallet, contentDescription = "Ledger") },
           label = { Text("Ledger", fontSize = 10.sp, maxLines = 1, fontWeight = if (currentScreen == Screen.LEDGER) FontWeight.Bold else FontWeight.Normal) },
@@ -630,7 +724,7 @@ fun MainAppContent(
         )
         NavigationBarItem(
           selected = currentScreen in listOf(Screen.REPORTS, Screen.MORE, Screen.PRODUCTS, Screen.SUPPLIERS, Screen.CUSTOMERS, Screen.EXPENSES, Screen.PAYMENT_REMINDERS, Screen.NOTES_REFUNDS_AUDIT),
-          onClick = { currentScreen = Screen.MORE },
+          onClick = { navigateTo(Screen.MORE) },
           icon = { Icon(Icons.Default.Assessment, contentDescription = "More") },
           label = { Text("More", fontSize = 10.sp, maxLines = 1, fontWeight = if (currentScreen in listOf(Screen.REPORTS, Screen.MORE, Screen.PRODUCTS, Screen.SUPPLIERS, Screen.CUSTOMERS, Screen.EXPENSES, Screen.PAYMENT_REMINDERS, Screen.NOTES_REFUNDS_AUDIT)) FontWeight.Bold else FontWeight.Normal) },
           colors = NavigationBarItemDefaults.colors(
@@ -658,43 +752,35 @@ fun MainAppContent(
             if (it == Screen.PAYMENT_REMINDERS) {
               paymentReminderViewModel.onToggleOverdueOnly(false)
             }
-            currentScreen = it
+            navigateTo(it)
           },
-          onQuickAddProduct = {
-            productViewModel.openAddDialog()
-            currentScreen = Screen.PRODUCTS
-          },
-          onQuickAddCustomer = {
-            customerViewModel.openAddDialog()
-            currentScreen = Screen.CUSTOMERS
-          },
-          onQuickAddSupplier = {
-            supplierViewModel.openAddDialog()
-            currentScreen = Screen.SUPPLIERS
-          },
+          onQuickAddProduct = { launchDashboardQuickAction(QuickActionType.ADD_PRODUCT) },
+          onQuickAddCustomer = { launchDashboardQuickAction(QuickActionType.ADD_SHOP) },
+          onQuickAddSupplier = { launchDashboardQuickAction(QuickActionType.ADD_SUPPLIER) },
+          onQuickAction = { actionType -> launchDashboardQuickAction(actionType) },
           onOpenLowStockAlert = {
             inventoryViewModel.setSelectedTab(0)
             inventoryViewModel.setAlertFilter(StockAlertFilter.LOW_STOCK)
-            currentScreen = Screen.STOCK
+            navigateTo(Screen.STOCK)
           },
           onOpenExpiringSoonAlert = {
             inventoryViewModel.setSelectedTab(0)
             inventoryViewModel.setAlertFilter(StockAlertFilter.EXPIRING_SOON)
-            currentScreen = Screen.STOCK
+            navigateTo(Screen.STOCK)
           },
           onOpenExpiredStockAlert = {
             inventoryViewModel.setSelectedTab(0)
             inventoryViewModel.setAlertFilter(StockAlertFilter.EXPIRED)
-            currentScreen = Screen.STOCK
+            navigateTo(Screen.STOCK)
           },
           onOpenOverdueCustomersAlert = {
             paymentReminderViewModel.onToggleOutstandingOnly(true)
             paymentReminderViewModel.onToggleOverdueOnly(true)
-            currentScreen = Screen.PAYMENT_REMINDERS
+            navigateTo(Screen.PAYMENT_REMINDERS)
           },
           onOpenOverdueSuppliersAlert = {
             purchaseViewModel.setOverdueOnlyFilter(true)
-            currentScreen = Screen.PURCHASE
+            navigateTo(Screen.PURCHASE)
           }
         )
         Screen.PRODUCTS -> ProductListScreen(viewModel = productViewModel)
@@ -705,7 +791,7 @@ fun MainAppContent(
             selectedLedgerCustomerId = customer.id
             selectedLedgerCustomerName = customer.shopName
             ledgerReturnScreen = Screen.CUSTOMERS
-            currentScreen = Screen.LEDGER
+            navigateTo(Screen.LEDGER)
           }
         )
         Screen.SUPPLIERS -> SupplierListScreen(
@@ -715,7 +801,7 @@ fun MainAppContent(
             selectedLedgerSupplierId = supplier.id
             selectedLedgerSupplierName = supplier.name
             ledgerReturnScreen = Screen.SUPPLIERS
-            currentScreen = Screen.LEDGER
+            navigateTo(Screen.LEDGER)
           }
         )
         Screen.PAYMENT_REMINDERS -> PaymentReminderDashboardScreen(
@@ -726,7 +812,7 @@ fun MainAppContent(
             selectedLedgerCustomerId = customer.id
             selectedLedgerCustomerName = customer.shopName
             ledgerReturnScreen = Screen.PAYMENT_REMINDERS
-            currentScreen = Screen.LEDGER
+            navigateTo(Screen.LEDGER)
           }
         )
         Screen.NOTES_REFUNDS_AUDIT -> CreditDebitNotesAuditScreen(viewModel = financeLifecycleViewModel)
@@ -743,7 +829,7 @@ fun MainAppContent(
           salesViewModel = salesViewModel,
           purchaseViewModel = purchaseViewModel,
           financeViewModel = financeLifecycleViewModel,
-          onOpenNotesAndAudit = { currentScreen = Screen.NOTES_REFUNDS_AUDIT }
+          onOpenNotesAndAudit = { navigateTo(Screen.NOTES_REFUNDS_AUDIT) }
         )
         Screen.SETTINGS -> SettingsScreen(
           viewModel = settingsViewModel,
@@ -754,11 +840,11 @@ fun MainAppContent(
           if (it == Screen.LEDGER) {
             clearLedgerSelection()
           }
-          currentScreen = it
+          navigateTo(it)
         })
         Screen.STOCK -> InventoryStockScreen(
           viewModel = inventoryViewModel,
-          onNavigateToPurchase = { currentScreen = Screen.PURCHASE }
+          onNavigateToPurchase = { navigateTo(Screen.PURCHASE) }
         )
         Screen.SALES -> SalesBillingScreen(viewModel = salesViewModel)
         Screen.PURCHASE -> PurchaseManagementScreen(viewModel = purchaseViewModel)
@@ -767,6 +853,24 @@ fun MainAppContent(
       }
     }
   }
+
+  // Direct Quick Actions Form Host (mounts actual forms directly without intermediate list screens)
+  QuickActionFormHost(
+    quickActionViewModel = resolvedQuickActionViewModel,
+    sessionUid = sessionUid,
+    sessionToken = sessionToken,
+    dashboardViewModel = dashboardViewModel,
+    salesViewModel = salesViewModel,
+    purchaseViewModel = purchaseViewModel,
+    productViewModel = productViewModel,
+    customerViewModel = customerViewModel,
+    supplierViewModel = supplierViewModel,
+    expenseViewModel = expenseViewModel,
+    onReturnToOrigin = { origin -> navigateTo(origin) },
+    onFeedbackMessage = { msg ->
+      snackbarScope.launch { snackbarHostState.showSnackbar(msg) }
+    }
+  )
 
   // Global process-death recovery prompt: surfaces even if OS kills app during WhatsApp switch and restarts at Dashboard
   globalPendingConfirmation?.let { pending ->

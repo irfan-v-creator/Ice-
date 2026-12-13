@@ -167,7 +167,12 @@ object PaymentReminderEngine {
 
     val pendingInvoices = customerSalesInvoices
       .asSequence()
-      .filter { it.customerId == customer.id && it.paymentStatus != PaymentStatus.PAID && it.balanceDuePaise > 0L }
+      .filter {
+        it.customerId == customer.id &&
+          it.invoiceStatus == com.example.domain.model.InvoiceStatus.ACTIVE &&
+          it.paymentStatus != PaymentStatus.PAID &&
+          it.balanceDuePaise > 0L
+      }
       .sortedWith(compareBy<SalesInvoice> { it.invoiceDate }.thenBy { it.id })
       .map { invoice ->
         PendingReminderInvoiceLine(

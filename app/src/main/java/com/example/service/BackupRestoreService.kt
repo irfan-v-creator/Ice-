@@ -85,7 +85,8 @@ data class LocalOverwriteConflictStatus(
   val backupExportedAtMillis: Long,
   val localSalesCount: Int,
   val localPurchaseCount: Int,
-  val localAuditLogCount: Int
+  val localAuditLogCount: Int,
+  val localStateFingerprint: String = ""
 )
 
 class NewerLocalDataOverwriteException(
@@ -761,8 +762,13 @@ object BackupRestoreService {
     val localProductCount = queryScalarLong("SELECT COUNT(*) FROM products").toInt()
     val localCustomerCount = queryScalarLong("SELECT COUNT(*) FROM customers").toInt()
     val localSupplierCount = queryScalarLong("SELECT COUNT(*) FROM suppliers").toInt()
+    val localExpenseCount = queryScalarLong("SELECT COUNT(*) FROM expenses").toInt()
+    val localSubledgerCount = queryScalarLong("SELECT COUNT(*) FROM subledger_entries").toInt()
+    val localSalesReturnCount = queryScalarLong("SELECT COUNT(*) FROM sales_returns").toInt()
+    val localPurchaseReturnCount = queryScalarLong("SELECT COUNT(*) FROM purchase_returns").toInt()
     val hasLocalData = localSalesCount > 0 || localPurchaseCount > 0 || localAuditCount > 0 ||
-      localProductCount > 0 || localCustomerCount > 0 || localSupplierCount > 0
+      localProductCount > 0 || localCustomerCount > 0 || localSupplierCount > 0 ||
+      localExpenseCount > 0 || localSubledgerCount > 0
 
     val latestTimestamp = listOf(
       queryScalarLong("SELECT COALESCE(MAX(updatedAt), 0) FROM sales_invoices"),
@@ -782,6 +788,20 @@ object BackupRestoreService {
         (backupExportedAtMillis <= 0L && latestTimestamp > 0L)
       )
 
+    val fingerprint = buildString {
+      append("ts=").append(latestTimestamp)
+      append("|s=").append(localSalesCount)
+      append("|p=").append(localPurchaseCount)
+      append("|a=").append(localAuditCount)
+      append("|pr=").append(localProductCount)
+      append("|c=").append(localCustomerCount)
+      append("|su=").append(localSupplierCount)
+      append("|e=").append(localExpenseCount)
+      append("|sl=").append(localSubledgerCount)
+      append("|sr=").append(localSalesReturnCount)
+      append("|prr=").append(localPurchaseReturnCount)
+    }
+
     return LocalOverwriteConflictStatus(
       hasLocalData = hasLocalData,
       hasNewerLocalDataThanBackup = hasNewerLocalData,
@@ -789,7 +809,8 @@ object BackupRestoreService {
       backupExportedAtMillis = backupExportedAtMillis,
       localSalesCount = localSalesCount,
       localPurchaseCount = localPurchaseCount,
-      localAuditLogCount = localAuditCount
+      localAuditLogCount = localAuditCount,
+      localStateFingerprint = fingerprint
     )
   }
 
@@ -803,20 +824,12 @@ object BackupRestoreService {
     reason: String = "Full database restore from backup",
     mutationGate: SessionMutationGate? = null,
     blockIfLocalDataIsNewerWithoutConfirmation: Boolean = false,
-    confirmedOverwriteNewerLocalData: Boolean = false
+    confirmedOverwriteNewerLocalData: Boolean = false,
+    expectedLocalStateFingerprint: String? = null
   ): BackupValidationResult = guardSessionMutation(mutationGate) {
     val validation = validateBackupJson(jsonString)
     if (!validation.isValid) {
       throw IllegalArgumentException(validation.errorMessage ?: "Invalid backup JSON")
-    }
-    if (blockIfLocalDataIsNewerWithoutConfirmation && !confirmedOverwriteNewerLocalData) {
-      val conflict = checkLocalOverwriteConflict(db, validation.exportedAt)
-      if (conflict.hasNewerLocalDataThanBackup) {
-        throw NewerLocalDataOverwriteException(
-          conflictStatus = conflict,
-          message = "Restore blocked: local database contains newer data (${conflict.localSalesCount} sales, ${conflict.localPurchaseCount} purchases) modified after backup timestamp. Explicit overwrite confirmation is required."
-        )
-      }
     }
 
     val root = StrictJson.parseObject(jsonString)
@@ -859,6 +872,21 @@ object BackupRestoreService {
     }
 
     db.withTransaction {
+      if (blockIfLocalDataIsNewerWithoutConfirmation || expectedLocalStateFingerprint != null) {
+        val liveConflict = checkLocalOverwriteConflict(db, validation.exportedAt)
+        if (blockIfLocalDataIsNewerWithoutConfirmation && !confirmedOverwriteNewerLocalData && liveConflict.hasNewerLocalDataThanBackup) {
+          throw NewerLocalDataOverwriteException(
+            conflictStatus = liveConflict,
+            message = "Restore blocked: local database contains newer data (${liveConflict.localSalesCount} sales, ${liveConflict.localPurchaseCount} purchases) modified after backup timestamp. Explicit overwrite confirmation is required."
+          )
+        }
+        if (expectedLocalStateFingerprint != null && liveConflict.localStateFingerprint != expectedLocalStateFingerprint) {
+          throw NewerLocalDataOverwriteException(
+            conflictStatus = liveConflict,
+            message = "Restore blocked: local business records changed after backup preview was opened. Please re-select and review the backup before restoring."
+          )
+        }
+      }
       val writableDb = db.openHelper.writableDatabase
       val deleteOrder = listOf(
         "financial_operations",

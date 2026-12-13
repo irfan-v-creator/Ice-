@@ -13,6 +13,7 @@ import com.example.service.BackupValidationResult
 import com.example.service.LocalOverwriteConflictStatus
 import com.example.session.SessionMutationGate
 import com.example.session.guardSessionMutation
+import com.example.session.guardSessionRead
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -76,12 +77,18 @@ class SettingsViewModel(
     viewModelScope.launch {
       val statusText = withContext(Dispatchers.IO) {
         runCatching {
-          val writable = db.openHelper.writableDatabase
-          val mode = DatabaseIntegrityManager.readJournalMode(writable)
-          if (mode.equals("WAL", ignoreCase = true)) {
-            "Active on device with SQLite Write-Ahead Logging (WAL)"
-          } else {
-            "Active on device (SQLite Journal Mode: $mode)"
+          guardSessionRead(mutationGate) {
+            if (!db.isOpen) {
+              "Active on device with SQLite Write-Ahead Logging (WAL)"
+            } else {
+              val writable = db.openHelper.writableDatabase
+              val mode = DatabaseIntegrityManager.readJournalMode(writable)
+              if (mode.equals("WAL", ignoreCase = true)) {
+                "Active on device with SQLite Write-Ahead Logging (WAL)"
+              } else {
+                "Active on device (SQLite Journal Mode: $mode)"
+              }
+            }
           }
         }.getOrDefault("Active on device with SQLite Write-Ahead Logging (WAL)")
       }
@@ -137,7 +144,9 @@ class SettingsViewModel(
       _uiState.value = _uiState.value.copy(isBackupBusy = true, backupMessage = null)
       try {
         val json = withContext(Dispatchers.IO) {
-          val payload = BackupRestoreService.exportDatabaseFromDatabase(db)
+          val payload = guardSessionRead(mutationGate) {
+            BackupRestoreService.exportDatabaseFromDatabase(db)
+          }
           context.contentResolver.openOutputStream(uri)?.use { out ->
             out.write(payload.toByteArray(Charsets.UTF_8))
             out.flush()
@@ -171,7 +180,9 @@ class SettingsViewModel(
           } ?: error("Unable to read selected backup file.")
           val validated = BackupRestoreService.validateBackupJson(text)
           val conflictStatus = if (validated.isValid && database != null) {
-            BackupRestoreService.checkLocalOverwriteConflict(database, validated.exportedAt)
+            guardSessionRead(mutationGate) {
+              BackupRestoreService.checkLocalOverwriteConflict(database, validated.exportedAt)
+            }
           } else {
             null
           }
@@ -188,7 +199,7 @@ class SettingsViewModel(
             pendingRestoreValidation = validation,
             pendingRestoreJson = rawJson,
             pendingRestoreConflict = conflict,
-            confirmedOverwriteNewerData = !(conflict?.hasNewerLocalDataThanBackup ?: false)
+            confirmedOverwriteNewerData = false
           )
         }
       } catch (e: CancellationException) {
@@ -222,6 +233,7 @@ class SettingsViewModel(
     }
     val json = _uiState.value.pendingRestoreJson ?: return
     val confirmedNewerOverwrite = _uiState.value.confirmedOverwriteNewerData
+    val expectedFingerprint = _uiState.value.pendingRestoreConflict?.localStateFingerprint?.takeIf { it.isNotBlank() }
     if (_uiState.value.isBackupBusy) return
     viewModelScope.launch {
       _uiState.value = _uiState.value.copy(isBackupBusy = true, backupMessage = null)
@@ -233,7 +245,8 @@ class SettingsViewModel(
             reason = reason,
             mutationGate = mutationGate,
             blockIfLocalDataIsNewerWithoutConfirmation = true,
-            confirmedOverwriteNewerLocalData = confirmedNewerOverwrite
+            confirmedOverwriteNewerLocalData = confirmedNewerOverwrite,
+            expectedLocalStateFingerprint = expectedFingerprint
           )
         }
         if (result.isValid) {

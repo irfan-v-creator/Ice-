@@ -55,9 +55,18 @@ import com.example.ui.screens.EditSalesInvoiceDialog
 import com.example.ui.screens.PurchaseManagementScreen
 import com.example.ui.screens.SalesBillingScreen
 import com.example.ui.theme.IceTrackTheme
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.viewModelScope
+import com.example.data.local.DatabaseIntegrityManager
+import com.example.data.local.TrackingExecutorService
 import com.example.ui.viewmodel.PurchaseViewModel
 import com.example.ui.viewmodel.SalesViewModel
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -83,19 +92,51 @@ class Phase2CSalesPurchaseIntegrationTest {
 
   private lateinit var context: Context
   private lateinit var db: IceTrackDatabase
+  private lateinit var queryExecutor: TrackingExecutorService
+  private lateinit var txExecutor: TrackingExecutorService
+  private lateinit var testViewModelStore: ViewModelStore
+  private val trackedVmJobs = mutableListOf<Job>()
   private val dayMs = 86_400_000L
+
+  private inline fun <reified T : ViewModel> trackVm(key: String, crossinline creator: () -> T): T {
+    val factory = object : ViewModelProvider.Factory {
+      @Suppress("UNCHECKED_CAST")
+      override fun <VM : ViewModel> create(modelClass: Class<VM>): VM = creator() as VM
+    }
+    val vm = ViewModelProvider(testViewModelStore, factory)[key, T::class.java]
+    vm.viewModelScope.coroutineContext[Job]?.let { trackedVmJobs.add(it) }
+    return vm
+  }
 
   @Before
   fun setUp() {
     context = ApplicationProvider.getApplicationContext()
+    testViewModelStore = ViewModelStore()
+    trackedVmJobs.clear()
+    queryExecutor = TrackingExecutorService.createAsyncPool("phase2c-test-q", 2)
+    txExecutor = TrackingExecutorService.createAsyncPool("phase2c-test-tx", 1)
     db = Room.inMemoryDatabaseBuilder(context, IceTrackDatabase::class.java)
       .allowMainThreadQueries()
+      .setQueryExecutor(queryExecutor)
+      .setTransactionExecutor(txExecutor)
       .build()
   }
 
   @After
   fun tearDown() {
+    testViewModelStore.clear()
+    ShadowLooper.idleMainLooper()
+    runBlocking {
+      withTimeoutOrNull(2_000L) {
+        trackedVmJobs.forEach { it.cancelAndJoin() }
+      }
+    }
+    ShadowLooper.idleMainLooper()
+    trackedVmJobs.clear()
+    DatabaseIntegrityManager.awaitExecutorsIdle(queryExecutor, txExecutor, timeoutMs = 2_000L)
     db.close()
+    queryExecutor.shutdown()
+    txExecutor.shutdown()
   }
 
   @Test
@@ -311,7 +352,9 @@ class Phase2CSalesPurchaseIntegrationTest {
       assertEquals(0, summaryToday.overdueCount)
     }
 
-    val salesVm = SalesViewModel(salesRepo, customerRepo, productRepo, inventoryRepo, subledgerRepo)
+    val salesVm = trackVm("sales_due_today") {
+      SalesViewModel(salesRepo, customerRepo, productRepo, inventoryRepo, subledgerRepo)
+    }
     composeTestRule.setContent {
       IceTrackTheme {
         Box(modifier = Modifier.width(411.dp).height(900.dp)) {
@@ -607,7 +650,9 @@ class Phase2CSalesPurchaseIntegrationTest {
       )
     }
 
-    val salesVm = SalesViewModel(salesRepo, customerRepo, productRepo, inventoryRepo, subledgerRepo)
+    val salesVm = trackVm("sales_override") {
+      SalesViewModel(salesRepo, customerRepo, productRepo, inventoryRepo, subledgerRepo)
+    }
     composeTestRule.setContent {
       IceTrackTheme {
         Box(modifier = Modifier.width(411.dp).height(900.dp)) {
@@ -727,7 +772,9 @@ class Phase2CSalesPurchaseIntegrationTest {
       )
     }
 
-    val purchaseVm = PurchaseViewModel(purchaseRepo, supplierRepo, productRepo, subledgerRepo)
+    val purchaseVm = trackVm("purchase_override") {
+      PurchaseViewModel(purchaseRepo, supplierRepo, productRepo, subledgerRepo)
+    }
     composeTestRule.setContent {
       IceTrackTheme {
         Box(modifier = Modifier.width(411.dp).height(900.dp)) {

@@ -1084,7 +1084,7 @@ object ExportDocumentService {
     pendingRefundsPaise: Long = 0L
   ): String {
     val sb = StringBuilder()
-    sb.append("Account Statement for: ${report.partyName} (${report.partyType.name})\n")
+    sb.append("${csvCell("Account Statement for: ${report.partyName} (${report.partyType.name})")}\n")
     if (report.contactDetails.isNotBlank()) {
       sb.append("${csvCell(report.contactDetails)}\n")
     }

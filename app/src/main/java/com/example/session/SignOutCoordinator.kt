@@ -10,6 +10,7 @@ import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
@@ -235,9 +236,10 @@ class SignOutCoordinator(
 
     val currentUser = authGateway.currentUser
     if (currentUser != null) {
-      val bizClose = databaseGateway.closeBusinessDb(currentUser.uid)
+      val (bizClose, syncClose) = withContext(Dispatchers.IO) {
+        databaseGateway.closeBusinessDb(currentUser.uid) to databaseGateway.closeSyncDb(currentUser.uid)
+      }
       if (bizClose.isFailure) return@withContext Result.failure(bizClose.exceptionOrNull()!!)
-      val syncClose = databaseGateway.closeSyncDb(currentUser.uid)
       if (syncClose.isFailure) return@withContext Result.failure(syncClose.exceptionOrNull()!!)
     }
 
@@ -381,7 +383,14 @@ class SignOutCoordinator(
 
     session.cancelJobsAndClearViewModels()
 
-    val bizClose = databaseGateway.closeBusinessDb(session.uid)
+    val (bizClose, syncClose) = withContext(Dispatchers.IO) {
+      val biz = databaseGateway.closeBusinessDb(session.uid)
+      if (biz.isFailure) {
+        biz to Result.success(Unit)
+      } else {
+        biz to databaseGateway.closeSyncDb(session.uid)
+      }
+    }
     if (bizClose.isFailure) {
       return@withContext failShutdown(
         session,
@@ -391,7 +400,6 @@ class SignOutCoordinator(
       )
     }
 
-    val syncClose = databaseGateway.closeSyncDb(session.uid)
     if (syncClose.isFailure) {
       return@withContext failShutdown(
         session,
@@ -505,8 +513,15 @@ class SignOutCoordinator(
     }
     session.cancelJobsAndClearViewModels()
 
-    // 5. Close UID Business DB and Sync DB safely (Room data + local sync queue remain preserved)
-    val bizClose = databaseGateway.closeBusinessDb(session.uid)
+    // 5. Close UID Business DB and Sync DB safely on Dispatchers.IO (Room data + local sync queue remain preserved)
+    val (bizClose, syncClose) = withContext(Dispatchers.IO) {
+      val biz = databaseGateway.closeBusinessDb(session.uid)
+      if (biz.isFailure) {
+        biz to Result.success(Unit)
+      } else {
+        biz to databaseGateway.closeSyncDb(session.uid)
+      }
+    }
     if (bizClose.isFailure) {
       return@withContext failShutdown(
         session,
@@ -515,7 +530,6 @@ class SignOutCoordinator(
         onStateChanged = onStateChanged
       )
     }
-    val syncClose = databaseGateway.closeSyncDb(session.uid)
     if (syncClose.isFailure) {
       return@withContext failShutdown(
         session,

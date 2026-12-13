@@ -110,7 +110,13 @@ abstract class IceTrackSyncDatabase : RoomDatabase() {
   companion object {
     const val LEGACY_GLOBAL_SYNC_DB_NAME = "icetrack_sync.db"
 
-    private val openInstances = mutableMapOf<String, IceTrackSyncDatabase>()
+    private data class ManagedSyncDbHandle(
+      val db: IceTrackSyncDatabase,
+      val queryExecutor: com.example.data.local.TrackingExecutorService,
+      val transactionExecutor: com.example.data.local.TrackingExecutorService
+    )
+
+    private val openInstances = mutableMapOf<String, ManagedSyncDbHandle>()
 
     @Deprecated(
       message = "Global unauthenticated sync database access is prohibited. Use openForUid(context, uid).",
@@ -129,18 +135,26 @@ abstract class IceTrackSyncDatabase : RoomDatabase() {
       val dbName = com.example.data.local.DatabaseIntegrityManager.uidSyncDbName(trimmedUid)
       return synchronized(openInstances) {
         val existing = openInstances[uidHash]
-        if (existing != null && existing.isOpen) {
-          existing
+        if (existing != null && existing.db.isOpen && !existing.queryExecutor.isShutdown && !existing.transactionExecutor.isShutdown) {
+          existing.db
         } else {
-          val built = buildSyncDatabase(context.applicationContext, dbName)
-          val report = com.example.data.local.DatabaseIntegrityManager.verifyIntegrity(built.openHelper.writableDatabase)
-          if (!report.isHealthy) {
+          val queryExecutor = com.example.data.local.TrackingExecutorService.createAsyncPool("icetrack-sync-$uidHash-q", 2)
+          val transactionExecutor = com.example.data.local.TrackingExecutorService.createAsyncPool("icetrack-sync-$uidHash-tx", 1)
+          val built = buildSyncDatabase(context.applicationContext, dbName, queryExecutor, transactionExecutor)
+          try {
+            val report = com.example.data.local.DatabaseIntegrityManager.verifyIntegrity(built.openHelper.writableDatabase)
+            if (!report.isHealthy) {
+              throw IllegalStateException(
+                "Sync database integrity verification failed for account ($uidHash): ${report.integrityMessage}"
+              )
+            }
+          } catch (t: Throwable) {
             runCatching { built.close() }
-            throw IllegalStateException(
-              "Sync database integrity verification failed for account ($uidHash): ${report.integrityMessage}"
-            )
+            runCatching { queryExecutor.shutdown() }
+            runCatching { transactionExecutor.shutdown() }
+            throw t
           }
-          openInstances[uidHash] = built
+          openInstances[uidHash] = ManagedSyncDbHandle(built, queryExecutor, transactionExecutor)
           built
         }
       }
@@ -150,14 +164,29 @@ abstract class IceTrackSyncDatabase : RoomDatabase() {
       val trimmedUid = uid.trim()
       if (trimmedUid.isEmpty()) return Result.success(Unit)
       val uidHash = com.example.data.local.DatabaseIntegrityManager.uidToSafeHash(trimmedUid)
-      val instance = synchronized(openInstances) { openInstances[uidHash] } ?: return Result.success(Unit)
-      val closeResult = com.example.data.local.DatabaseIntegrityManager.closeSafely(instance)
+      val handle = synchronized(openInstances) { openInstances[uidHash] } ?: return Result.success(Unit)
+      val idle = com.example.data.local.DatabaseIntegrityManager.awaitExecutorsIdle(
+        queryExecutor = handle.queryExecutor,
+        transactionExecutor = handle.transactionExecutor,
+        timeoutMs = 3_000L
+      )
+      if (!idle) {
+        return Result.failure(
+          IllegalStateException(
+            "Timed out waiting for in-flight sync DB tasks before close " +
+              "(query=${handle.queryExecutor.activeTaskCount()}, tx=${handle.transactionExecutor.activeTaskCount()})."
+          )
+        )
+      }
+      val closeResult = com.example.data.local.DatabaseIntegrityManager.closeSafely(handle.db)
       if (closeResult.isSuccess) {
         synchronized(openInstances) {
-          if (openInstances[uidHash] === instance) {
+          if (openInstances[uidHash] === handle) {
             openInstances.remove(uidHash)
           }
         }
+        runCatching { handle.queryExecutor.shutdown() }
+        runCatching { handle.transactionExecutor.shutdown() }
       }
       return closeResult
     }
@@ -166,14 +195,25 @@ abstract class IceTrackSyncDatabase : RoomDatabase() {
       return buildSyncDatabase(context.applicationContext, LEGACY_GLOBAL_SYNC_DB_NAME)
     }
 
-    internal fun buildSyncDatabase(context: Context, dbName: String): IceTrackSyncDatabase {
-      return Room.databaseBuilder(
+    internal fun buildSyncDatabase(
+      context: Context,
+      dbName: String,
+      queryExecutor: java.util.concurrent.Executor? = null,
+      transactionExecutor: java.util.concurrent.Executor? = null
+    ): IceTrackSyncDatabase {
+      val builder = Room.databaseBuilder(
         context.applicationContext,
         IceTrackSyncDatabase::class.java,
         dbName
       )
         .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
-        .build()
+      if (queryExecutor != null) {
+        builder.setQueryExecutor(queryExecutor)
+      }
+      if (transactionExecutor != null) {
+        builder.setTransactionExecutor(transactionExecutor)
+      }
+      return builder.build()
     }
   }
 }

@@ -1,8 +1,12 @@
 package com.example.session
 
 import android.content.Context
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.CreationExtras
 import com.example.data.local.IceTrackDatabase
 import com.example.data.repository.AuditRepository
 import com.example.data.repository.CreditDebitNoteRepository
@@ -24,15 +28,17 @@ import com.example.data.sync.CloudSyncSafetyGate
 import com.example.data.sync.CloudSyncSafetyPolicy
 import com.example.data.sync.IceTrackSyncDatabase
 import com.google.firebase.auth.FirebaseAuth
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Isolated runtime container for one authenticated Firebase UID session.
- * Owns dedicated UID-scoped Room DBs, Repositories, ViewModelStoreOwner (covering all 13 ViewModels),
+ * Owns dedicated UID-scoped Room DBs, Repositories, ViewModelStoreOwner (covering all session ViewModels),
  * mutation gate, and CoroutineScope. Disposed cleanly on sign-out or account switch.
  */
 class ActiveUserSession(
@@ -51,6 +57,8 @@ class ActiveUserSession(
   syncSafetyPolicy: CloudSyncSafetyPolicy = CloudSyncSafetyGate,
   val reconciliationRequired: Boolean = false
 ) {
+  private val trackedViewModelJobs = CopyOnWriteArrayList<Job>()
+
   val sessionScope: CoroutineScope = CoroutineScope(sessionJob + Dispatchers.Main.immediate)
 
   val viewModelStoreOwner: ViewModelStoreOwner = object : ViewModelStoreOwner {
@@ -84,9 +92,41 @@ class ActiveUserSession(
     isReconciliationRequired = { reconciliationRequired }
   )
 
+  /**
+   * Registers a ViewModel's [viewModelScope] Job so session teardown deterministically waits for
+   * all active Room Flow collectors and background coroutines to cancel before database closure.
+   */
+  fun <T : ViewModel> registerViewModel(viewModel: T): T {
+    viewModel.viewModelScope.coroutineContext[Job]?.let { job ->
+      trackedViewModelJobs.addIfAbsent(job)
+    }
+    return viewModel
+  }
+
+  /**
+   * Wraps a [ViewModelProvider.Factory] to register every created ViewModel with this session.
+   */
+  fun trackFactory(delegate: ViewModelProvider.Factory): ViewModelProvider.Factory {
+    return object : ViewModelProvider.Factory {
+      override fun <T : ViewModel> create(modelClass: Class<T>): T {
+        return registerViewModel(delegate.create(modelClass))
+      }
+
+      override fun <T : ViewModel> create(modelClass: Class<T>, extras: CreationExtras): T {
+        return registerViewModel(delegate.create(modelClass, extras))
+      }
+    }
+  }
+
   suspend fun cancelJobsAndClearViewModels() {
     runCatching { cloudSyncRepo.detachAllListeners() }
     viewModelStore.clear()
-    sessionJob.cancelAndJoin()
+    withTimeoutOrNull(3_000L) {
+      trackedViewModelJobs.forEach { job ->
+        job.cancelAndJoin()
+      }
+      sessionJob.cancelAndJoin()
+    }
+    trackedViewModelJobs.clear()
   }
 }

@@ -25,6 +25,7 @@ sealed interface DrainResult {
 class SessionMutationGate {
   private val frozen = AtomicBoolean(false)
   private val activeMutations = AtomicInteger(0)
+  private val activeReads = AtomicInteger(0)
   private val stateLock = Any()
   private val localCommitFlow = MutableSharedFlow<Unit>(
     extraBufferCapacity = 1,
@@ -36,9 +37,32 @@ class SessionMutationGate {
 
   fun activeMutationCount(): Int = activeMutations.get()
 
+  fun activeReadCount(): Int = activeReads.get()
+
   fun checkCanMutate() {
     if (frozen.get()) {
       throw MutationsFrozenException()
+    }
+  }
+
+  /**
+   * Acquires an active read lease if not frozen (for finite non-mutating DB operations such as
+   * backup export, backup inspection, and storage diagnostics) so shutdown drains them cleanly
+   * before closing SQLite connections. Never emits a data-mutation event.
+   */
+  suspend fun <T> withGuardedRead(
+    block: suspend () -> T
+  ): T {
+    synchronized(stateLock) {
+      if (frozen.get()) {
+        throw MutationsFrozenException("Session database operations are frozen while sign-out or account switch is in progress.")
+      }
+      activeReads.incrementAndGet()
+    }
+    return try {
+      block()
+    } finally {
+      activeReads.decrementAndGet()
     }
   }
 
@@ -71,8 +95,8 @@ class SessionMutationGate {
   }
 
   /**
-   * Freezes all new mutations immediately and waits up to [timeoutMs] for already-started
-   * mutations and SQLite transactions to drain cleanly. Never closes databases mid-transaction.
+   * Freezes all new mutations and guarded reads immediately and waits up to [timeoutMs] for
+   * already-started operations and SQLite transactions to drain cleanly. Never closes databases mid-transaction.
    */
   suspend fun freezeAndDrain(
     isDbInTransaction: () -> Boolean,
@@ -84,7 +108,7 @@ class SessionMutationGate {
     }
     val deadlineMs = System.currentTimeMillis() + timeoutMs.coerceAtLeast(0L)
     while (true) {
-      val pendingOps = activeMutations.get()
+      val pendingOps = activeMutations.get() + activeReads.get()
       val txRunning = runCatching { isDbInTransaction() }.getOrDefault(true)
       if (pendingOps <= 0 && !txRunning) {
         return DrainResult.Drained
@@ -117,6 +141,17 @@ internal suspend inline fun <T> guardSessionMutation(
 ): T {
   return if (gate != null) {
     gate.withGuardedMutation(notifyCommit = notifyCommit) { block() }
+  } else {
+    block()
+  }
+}
+
+internal suspend inline fun <T> guardSessionRead(
+  gate: SessionMutationGate?,
+  crossinline block: suspend () -> T
+): T {
+  return if (gate != null) {
+    gate.withGuardedRead { block() }
   } else {
     block()
   }

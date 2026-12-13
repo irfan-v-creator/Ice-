@@ -133,7 +133,13 @@ abstract class IceTrackDatabase : RoomDatabase() {
     const val CURRENT_SCHEMA_VERSION = 6
     const val LEGACY_GLOBAL_DB_NAME = "icetrack_database.db"
 
-    private val openInstances = mutableMapOf<String, IceTrackDatabase>()
+    private data class ManagedDbHandle(
+      val db: IceTrackDatabase,
+      val queryExecutor: TrackingExecutorService,
+      val transactionExecutor: TrackingExecutorService
+    )
+
+    private val openInstances = mutableMapOf<String, ManagedDbHandle>()
 
     /**
      * Unauthenticated global database opening is explicitly prohibited by Phase 1 P0 Data Isolation.
@@ -156,8 +162,8 @@ abstract class IceTrackDatabase : RoomDatabase() {
       val appContext = context.applicationContext
       return synchronized(openInstances) {
         val existing = openInstances[uidHash]
-        if (existing != null && existing.isOpen) {
-          existing
+        if (existing != null && existing.db.isOpen && !existing.queryExecutor.isShutdown && !existing.transactionExecutor.isShutdown) {
+          existing.db
         } else {
           val preBackup = PreMigrationRecoveryManager.prepareBackupBeforeOpenIfNeeded(
             context = appContext,
@@ -171,7 +177,9 @@ abstract class IceTrackDatabase : RoomDatabase() {
             )
           }
 
-          val built = buildRoomDatabase(appContext, dbName)
+          val queryExecutor = TrackingExecutorService.createAsyncPool("icetrack-biz-$uidHash-q", 2)
+          val transactionExecutor = TrackingExecutorService.createAsyncPool("icetrack-biz-$uidHash-tx", 1)
+          val built = buildRoomDatabase(appContext, dbName, queryExecutor, transactionExecutor)
           try {
             val report = DatabaseIntegrityManager.verifyIntegrity(built.openHelper.writableDatabase)
             if (!report.isHealthy) {
@@ -181,6 +189,8 @@ abstract class IceTrackDatabase : RoomDatabase() {
             }
           } catch (t: Throwable) {
             runCatching { built.close() }
+            runCatching { queryExecutor.shutdown() }
+            runCatching { transactionExecutor.shutdown() }
             if (preBackup != null) {
               PreMigrationRecoveryManager.restoreSnapshotOnFailure(
                 context = appContext,
@@ -190,7 +200,7 @@ abstract class IceTrackDatabase : RoomDatabase() {
             }
             throw t
           }
-          openInstances[uidHash] = built
+          openInstances[uidHash] = ManagedDbHandle(built, queryExecutor, transactionExecutor)
           built
         }
       }
@@ -200,14 +210,29 @@ abstract class IceTrackDatabase : RoomDatabase() {
       val trimmedUid = uid.trim()
       if (trimmedUid.isEmpty()) return Result.success(Unit)
       val uidHash = DatabaseIntegrityManager.uidToSafeHash(trimmedUid)
-      val instance = synchronized(openInstances) { openInstances[uidHash] } ?: return Result.success(Unit)
-      val closeResult = DatabaseIntegrityManager.closeSafely(instance)
+      val handle = synchronized(openInstances) { openInstances[uidHash] } ?: return Result.success(Unit)
+      val idle = DatabaseIntegrityManager.awaitExecutorsIdle(
+        queryExecutor = handle.queryExecutor,
+        transactionExecutor = handle.transactionExecutor,
+        timeoutMs = 3_000L
+      )
+      if (!idle) {
+        return Result.failure(
+          IllegalStateException(
+            "Timed out waiting for in-flight business DB tasks before close " +
+              "(query=${handle.queryExecutor.activeTaskCount()}, tx=${handle.transactionExecutor.activeTaskCount()})."
+          )
+        )
+      }
+      val closeResult = DatabaseIntegrityManager.closeSafely(handle.db)
       if (closeResult.isSuccess) {
         synchronized(openInstances) {
-          if (openInstances[uidHash] === instance) {
+          if (openInstances[uidHash] === handle) {
             openInstances.remove(uidHash)
           }
         }
+        runCatching { handle.queryExecutor.shutdown() }
+        runCatching { handle.transactionExecutor.shutdown() }
       }
       return closeResult
     }
@@ -225,8 +250,13 @@ abstract class IceTrackDatabase : RoomDatabase() {
       return buildRoomDatabase(appContext, LEGACY_GLOBAL_DB_NAME)
     }
 
-    internal fun buildRoomDatabase(context: Context, dbName: String): IceTrackDatabase {
-      return Room.databaseBuilder(
+    internal fun buildRoomDatabase(
+      context: Context,
+      dbName: String,
+      queryExecutor: java.util.concurrent.Executor? = null,
+      transactionExecutor: java.util.concurrent.Executor? = null
+    ): IceTrackDatabase {
+      val builder = Room.databaseBuilder(
         context.applicationContext,
         IceTrackDatabase::class.java,
         dbName
@@ -239,7 +269,13 @@ abstract class IceTrackDatabase : RoomDatabase() {
           DatabaseMigrations.MIGRATION_4_5,
           DatabaseMigrations.MIGRATION_5_6
         )
-        .build()
+      if (queryExecutor != null) {
+        builder.setQueryExecutor(queryExecutor)
+      }
+      if (transactionExecutor != null) {
+        builder.setTransactionExecutor(transactionExecutor)
+      }
+      return builder.build()
     }
   }
 }

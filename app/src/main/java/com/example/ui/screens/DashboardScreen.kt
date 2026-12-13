@@ -21,6 +21,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ReceiptLong
+import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Business
 import androidx.compose.material.icons.filled.ErrorOutline
@@ -28,7 +30,10 @@ import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Inventory2
+import androidx.compose.material.icons.filled.Payments
+import androidx.compose.material.icons.filled.Receipt
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.ShoppingCart
 import androidx.compose.material.icons.filled.Store
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
@@ -63,8 +68,10 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.compose.ui.graphics.vector.ImageVector
 import com.example.domain.engine.SubledgerCalculationEngine
 import com.example.ui.components.StatCard
+import com.example.ui.navigation.QuickActionType
 import com.example.ui.navigation.Screen
 import com.example.ui.theme.FigmaAmber
 import com.example.ui.theme.FigmaBackground
@@ -89,6 +96,7 @@ fun DashboardScreen(
   onQuickAddProduct: () -> Unit,
   onQuickAddCustomer: () -> Unit,
   onQuickAddSupplier: () -> Unit,
+  onQuickAction: ((QuickActionType) -> Unit)? = null,
   onOpenLowStockAlert: () -> Unit = { onNavigate(Screen.STOCK) },
   onOpenExpiringSoonAlert: () -> Unit = { onNavigate(Screen.STOCK) },
   onOpenExpiredStockAlert: () -> Unit = { onNavigate(Screen.STOCK) },
@@ -117,6 +125,7 @@ fun DashboardScreen(
     onQuickAddProduct = onQuickAddProduct,
     onQuickAddCustomer = onQuickAddCustomer,
     onQuickAddSupplier = onQuickAddSupplier,
+    onQuickAction = onQuickAction,
     onOpenLowStockAlert = onOpenLowStockAlert,
     onOpenExpiringSoonAlert = onOpenExpiringSoonAlert,
     onOpenExpiredStockAlert = onOpenExpiredStockAlert,
@@ -140,6 +149,7 @@ internal fun DashboardContent(
   onOpenExpiredStockAlert: () -> Unit,
   onOpenOverdueCustomersAlert: () -> Unit,
   onOpenOverdueSuppliersAlert: () -> Unit,
+  onQuickAction: ((QuickActionType) -> Unit)? = null,
   modifier: Modifier = Modifier
 ) {
   val scrollState = rememberScrollState()
@@ -313,6 +323,25 @@ internal fun DashboardContent(
             }
           }
         }
+
+        // Direct Quick Actions (4 primary visible + collapsible 4 secondary)
+        val dispatchQuickAction: (QuickActionType) -> Unit = { actionType ->
+          if (onQuickAction != null) {
+            onQuickAction(actionType)
+          } else {
+            when (actionType) {
+              QuickActionType.NEW_SALE -> onNavigate(Screen.SALES)
+              QuickActionType.NEW_PURCHASE -> onNavigate(Screen.PURCHASE)
+              QuickActionType.RECEIVE_PAYMENT -> onNavigate(Screen.SALES)
+              QuickActionType.PAY_SUPPLIER -> onNavigate(Screen.PURCHASE)
+              QuickActionType.ADD_PRODUCT -> onQuickAddProduct()
+              QuickActionType.ADD_EXPENSE -> onNavigate(Screen.EXPENSES)
+              QuickActionType.ADD_SHOP -> onQuickAddCustomer()
+              QuickActionType.ADD_SUPPLIER -> onQuickAddSupplier()
+            }
+          }
+        }
+        DashboardQuickActionsCard(onQuickAction = dispatchQuickAction)
 
         // 6 Primary Metrics (2x3 Compact Grid)
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -759,58 +788,247 @@ internal fun DashboardContent(
           onClick = { onNavigate(Screen.SUPPLIERS) },
           modifier = Modifier.testTag("suppliers_stat_card")
         )
+      }
+    }
+  }
+  }
+}
 
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.spacedBy(8.dp)
+@Composable
+private fun DashboardQuickActionsCard(
+  onQuickAction: (QuickActionType) -> Unit
+) {
+  var moreActionsExpanded by rememberSaveable { mutableStateOf(false) }
+
+  Card(
+    shape = RoundedCornerShape(12.dp),
+    colors = CardDefaults.cardColors(containerColor = FigmaWhite),
+    elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
+    modifier = Modifier
+      .fillMaxWidth()
+      .border(1.dp, FigmaLine, RoundedCornerShape(12.dp))
+      .testTag("dashboard_quick_actions_card")
+  ) {
+    Column(
+      modifier = Modifier.padding(12.dp),
+      verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+      ) {
+        Text(
+          text = "Quick Actions",
+          style = MaterialTheme.typography.titleSmall,
+          fontWeight = FontWeight.Bold,
+          color = FigmaInk
+        )
+        Text(
+          text = "Direct Entry",
+          style = MaterialTheme.typography.labelSmall,
+          color = FigmaMuted
+        )
+      }
+
+      // 4 Primary Quick Actions (2x2 clean grid, >= 48dp touch targets)
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+      ) {
+        QuickActionTile(
+          label = QuickActionType.NEW_SALE.label,
+          icon = Icons.AutoMirrored.Filled.ReceiptLong,
+          containerColor = FigmaTeal,
+          contentColor = FigmaWhite,
+          borderColor = FigmaTeal,
+          testTagValue = QuickActionType.NEW_SALE.testTag,
+          onClick = { onQuickAction(QuickActionType.NEW_SALE) },
+          modifier = Modifier.weight(1f)
+        )
+        QuickActionTile(
+          label = QuickActionType.NEW_PURCHASE.label,
+          icon = Icons.Default.ShoppingCart,
+          containerColor = FigmaNavy,
+          contentColor = FigmaWhite,
+          borderColor = FigmaNavy,
+          testTagValue = QuickActionType.NEW_PURCHASE.testTag,
+          onClick = { onQuickAction(QuickActionType.NEW_PURCHASE) },
+          modifier = Modifier.weight(1f)
+        )
+      }
+
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+      ) {
+        QuickActionTile(
+          label = QuickActionType.RECEIVE_PAYMENT.label,
+          icon = Icons.Default.Payments,
+          containerColor = FigmaSoftTeal,
+          contentColor = FigmaTeal,
+          borderColor = FigmaTeal.copy(alpha = 0.35f),
+          testTagValue = QuickActionType.RECEIVE_PAYMENT.testTag,
+          onClick = { onQuickAction(QuickActionType.RECEIVE_PAYMENT) },
+          modifier = Modifier.weight(1f)
+        )
+        QuickActionTile(
+          label = QuickActionType.PAY_SUPPLIER.label,
+          icon = Icons.Default.AccountBalanceWallet,
+          containerColor = FigmaWhite,
+          contentColor = FigmaNavy,
+          borderColor = FigmaLine,
+          testTagValue = QuickActionType.PAY_SUPPLIER.testTag,
+          onClick = { onQuickAction(QuickActionType.PAY_SUPPLIER) },
+          modifier = Modifier.weight(1f)
+        )
+      }
+
+      HorizontalDivider(color = FigmaLine, thickness = 0.5.dp)
+
+      // Collapsible "More Quick Actions" (collapsed by default)
+      Row(
+        modifier = Modifier
+          .fillMaxWidth()
+          .defaultMinSize(minHeight = 48.dp)
+          .clickable { moreActionsExpanded = !moreActionsExpanded }
+          .padding(horizontal = 4.dp, vertical = 4.dp)
+          .testTag("more_quick_actions_toggle"),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+      ) {
+        Column(modifier = Modifier.weight(1f)) {
+          Text(
+            text = "More Quick Actions",
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.SemiBold,
+            color = FigmaInk
+          )
+          Text(
+            text = if (moreActionsExpanded) "Tap to hide" else "Product, Expense, Shop, Supplier",
+            style = MaterialTheme.typography.labelSmall,
+            color = FigmaMuted,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+          )
+        }
+        Icon(
+          imageVector = if (moreActionsExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+          contentDescription = if (moreActionsExpanded) "Collapse More Quick Actions" else "Expand More Quick Actions",
+          tint = FigmaNavy
+        )
+      }
+
+      if (moreActionsExpanded) {
+        Column(
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("more_quick_actions_grid"),
+          verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-          Button(
-            onClick = onQuickAddProduct,
-            colors = ButtonDefaults.buttonColors(containerColor = FigmaNavy, contentColor = FigmaWhite),
-            shape = RoundedCornerShape(12.dp),
-            modifier = Modifier
-              .weight(1f)
-              .defaultMinSize(minHeight = 48.dp)
-              .testTag("quick_add_product_btn")
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
           ) {
-            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-            Spacer(modifier = Modifier.width(4.dp))
-            Text("Product", fontSize = 12.sp)
+            QuickActionTile(
+              label = QuickActionType.ADD_PRODUCT.label,
+              icon = Icons.Default.Inventory2,
+              containerColor = FigmaBackground,
+              contentColor = FigmaInk,
+              borderColor = FigmaLine,
+              iconTint = FigmaTeal,
+              testTagValue = QuickActionType.ADD_PRODUCT.testTag,
+              onClick = { onQuickAction(QuickActionType.ADD_PRODUCT) },
+              modifier = Modifier.weight(1f)
+            )
+            QuickActionTile(
+              label = QuickActionType.ADD_EXPENSE.label,
+              icon = Icons.Default.Receipt,
+              containerColor = FigmaBackground,
+              contentColor = FigmaInk,
+              borderColor = FigmaLine,
+              iconTint = FigmaTeal,
+              testTagValue = QuickActionType.ADD_EXPENSE.testTag,
+              onClick = { onQuickAction(QuickActionType.ADD_EXPENSE) },
+              modifier = Modifier.weight(1f)
+            )
           }
-
-          OutlinedButton(
-            onClick = onQuickAddCustomer,
-            shape = RoundedCornerShape(12.dp),
-            colors = ButtonDefaults.outlinedButtonColors(contentColor = FigmaInk),
-            modifier = Modifier
-              .weight(1f)
-              .defaultMinSize(minHeight = 48.dp)
-              .border(1.dp, FigmaLine, RoundedCornerShape(12.dp))
-              .testTag("quick_add_customer_btn")
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
           ) {
-            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-            Spacer(modifier = Modifier.width(4.dp))
-            Text("Shop", fontSize = 12.sp)
-          }
-
-          OutlinedButton(
-            onClick = onQuickAddSupplier,
-            shape = RoundedCornerShape(12.dp),
-            colors = ButtonDefaults.outlinedButtonColors(contentColor = FigmaInk),
-            modifier = Modifier
-              .weight(1f)
-              .defaultMinSize(minHeight = 48.dp)
-              .border(1.dp, FigmaLine, RoundedCornerShape(12.dp))
-              .testTag("quick_add_supplier_btn")
-          ) {
-            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-            Spacer(modifier = Modifier.width(4.dp))
-            Text("Supplier", fontSize = 12.sp)
+            QuickActionTile(
+              label = QuickActionType.ADD_SHOP.label,
+              icon = Icons.Default.Store,
+              containerColor = FigmaBackground,
+              contentColor = FigmaInk,
+              borderColor = FigmaLine,
+              iconTint = FigmaNavy,
+              testTagValue = QuickActionType.ADD_SHOP.testTag,
+              onClick = { onQuickAction(QuickActionType.ADD_SHOP) },
+              modifier = Modifier.weight(1f)
+            )
+            QuickActionTile(
+              label = QuickActionType.ADD_SUPPLIER.label,
+              icon = Icons.Default.Business,
+              containerColor = FigmaBackground,
+              contentColor = FigmaInk,
+              borderColor = FigmaLine,
+              iconTint = FigmaNavy,
+              testTagValue = QuickActionType.ADD_SUPPLIER.testTag,
+              onClick = { onQuickAction(QuickActionType.ADD_SUPPLIER) },
+              modifier = Modifier.weight(1f)
+            )
           }
         }
       }
     }
   }
+}
+
+@Composable
+private fun QuickActionTile(
+  label: String,
+  icon: ImageVector,
+  containerColor: Color,
+  contentColor: Color,
+  borderColor: Color,
+  testTagValue: String,
+  onClick: () -> Unit,
+  modifier: Modifier = Modifier,
+  iconTint: Color = contentColor
+) {
+  Surface(
+    onClick = onClick,
+    shape = RoundedCornerShape(10.dp),
+    color = containerColor,
+    modifier = modifier
+      .defaultMinSize(minHeight = 48.dp)
+      .border(1.dp, borderColor, RoundedCornerShape(10.dp))
+      .testTag(testTagValue)
+  ) {
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 10.dp, vertical = 10.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+      Icon(
+        imageVector = icon,
+        contentDescription = label,
+        tint = iconTint,
+        modifier = Modifier.size(18.dp)
+      )
+      Text(
+        text = label,
+        style = MaterialTheme.typography.labelLarge,
+        fontWeight = FontWeight.SemiBold,
+        color = contentColor,
+        maxLines = 2,
+        overflow = TextOverflow.Ellipsis
+      )
+    }
   }
 }
 

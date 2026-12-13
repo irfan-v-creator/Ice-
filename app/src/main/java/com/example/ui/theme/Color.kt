@@ -15,9 +15,9 @@ val FigmaAmber = Color(0xFF93651E)     // 0.1% - Warnings, low-stock, due soon (
 val FigmaRed = Color(0xFFAC4141)       // 0.1% - Overdue debt, expiry alerts (non-decorative)
 
 // Derived Accessibility Token (Phase 4 WCAG AA):
-// FigmaMuted (#667787) has 4.61:1 contrast on #FFFFFF (AA), and 4.35:1 on #F5F8F9.
+// FigmaMuted (#667787) has 4.61:1 contrast on #FFFFFF (AA), 4.32:1 on #F5F8F9, and 4.08:1 on #EAF3F1.
 // FigmaMutedAccessible (#526271) is darkened directly along the FigmaMuted slate hue
-// to guarantee >= 6.1:1 WCAG AA contrast for small labels on #F5F8F9 and #EAF3F1 surfaces.
+// for WCAG AA normal-text compliance: 6.28:1 on #FFFFFF, 5.88:1 on #F5F8F9, and 5.56:1 on #EAF3F1.
 val FigmaMutedAccessible = Color(0xFF526271)
 
 // Backward-compatible alias tokens for seamless integration

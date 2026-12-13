@@ -265,11 +265,11 @@ fun RecordExpenseDialog(
   onSubmit: (ExpenseCategory, Long, Long, PaymentMethod, String, String, (String) -> Unit) -> Unit
 ) {
   var selectedCategory by remember { mutableStateOf(ExpenseCategory.VEHICLE_FUEL) }
-  var amountInput by remember { mutableStateOf("") }
-  var expenseDate by remember { mutableLongStateOf(System.currentTimeMillis()) }
+  var amountInput by rememberSaveable { mutableStateOf("") }
+  var expenseDate by rememberSaveable { mutableLongStateOf(System.currentTimeMillis()) }
   var selectedMethod by remember { mutableStateOf(PaymentMethod.UPI) }
-  var referenceInput by remember { mutableStateOf("") }
-  var notesInput by remember { mutableStateOf("") }
+  var referenceInput by rememberSaveable { mutableStateOf("") }
+  var notesInput by rememberSaveable { mutableStateOf("") }
   var errorMessage by remember { mutableStateOf<String?>(null) }
 
   val hasUnsavedChanges = amountInput.isNotBlank() || referenceInput.isNotBlank() || notesInput.isNotBlank()

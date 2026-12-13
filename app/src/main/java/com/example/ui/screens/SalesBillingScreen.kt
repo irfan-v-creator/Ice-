@@ -759,12 +759,12 @@ fun CreateSalesInvoiceDialog(
     onError: (String) -> Unit
   ) -> Unit
 ) {
-  val initialNow = remember { System.currentTimeMillis() }
-  var selectedCustomerId by remember { mutableStateOf(customers.firstOrNull()?.id ?: 0L) }
-  var invoiceNumber by remember { mutableStateOf("") }
-  var invoiceDate by remember { mutableStateOf(initialNow) }
-  var dueDateManuallyEdited by remember { mutableStateOf(false) }
-  var dueDate by remember {
+  val initialNow = rememberSaveable { System.currentTimeMillis() }
+  var selectedCustomerId by rememberSaveable { mutableStateOf(customers.firstOrNull()?.id ?: 0L) }
+  var invoiceNumber by rememberSaveable { mutableStateOf("") }
+  var invoiceDate by rememberSaveable { mutableStateOf(initialNow) }
+  var dueDateManuallyEdited by rememberSaveable { mutableStateOf(false) }
+  var dueDate by rememberSaveable {
     mutableStateOf(
       PaymentAllocationEngine.calculateDueDate(
         initialNow,
@@ -772,13 +772,13 @@ fun CreateSalesInvoiceDialog(
       )
     )
   }
-  var notes by remember { mutableStateOf("") }
-  var paidAmountRupees by remember { mutableStateOf("0") }
+  var notes by rememberSaveable { mutableStateOf("") }
+  var paidAmountRupees by rememberSaveable { mutableStateOf("0") }
   var paymentMethod by remember { mutableStateOf(PaymentMethod.CASH) }
-  var applyAvailableAdvance by remember { mutableStateOf(true) }
+  var applyAvailableAdvance by rememberSaveable { mutableStateOf(true) }
   var discountType by remember { mutableStateOf(DiscountType.NONE) }
-  var discountValueText by remember { mutableStateOf("0") }
-  var additionalChargesText by remember { mutableStateOf("0") }
+  var discountValueText by rememberSaveable { mutableStateOf("0") }
+  var additionalChargesText by rememberSaveable { mutableStateOf("0") }
   var errorMessage by remember { mutableStateOf<String?>(null) }
 
   var showCustomerPicker by remember { mutableStateOf(false) }
@@ -794,12 +794,12 @@ fun CreateSalesInvoiceDialog(
   val items = remember { mutableStateListOf<SalesItemDraft>() }
   val unitCache = remember { mutableStateMapOf<Long, ProductUnit?>() }
 
-  var selectedProductId by remember { mutableStateOf(products.firstOrNull()?.id ?: 0L) }
+  var selectedProductId by rememberSaveable { mutableStateOf(products.firstOrNull()?.id ?: 0L) }
   var selectedUnitType by remember { mutableStateOf(UnitType.PIECE) }
-  var quantityInput by remember { mutableStateOf("") }
-  var priceInput by remember { mutableStateOf("") }
-  var itemDiscountInput by remember { mutableStateOf("0") }
-  var isManualRateOverride by remember { mutableStateOf(false) }
+  var quantityInput by rememberSaveable { mutableStateOf("") }
+  var priceInput by rememberSaveable { mutableStateOf("") }
+  var itemDiscountInput by rememberSaveable { mutableStateOf("0") }
+  var isManualRateOverride by rememberSaveable { mutableStateOf(false) }
   var activePricingSourceKind by remember { mutableStateOf<PricingSourceKind?>(null) }
   var overrideResetBanner by remember { mutableStateOf<String?>(null) }
   var lastResolutionContext by remember { mutableStateOf<Triple<Long, Long, UnitType>?>(null) }
@@ -1034,6 +1034,13 @@ fun CreateSalesInvoiceDialog(
     errorMessage = null
   }
 
+  val hasUnsavedChanges = items.isNotEmpty() ||
+    quantityInput.isNotBlank() ||
+    notes.isNotBlank() ||
+    (paidAmountRupees.isNotBlank() && paidAmountRupees != "0") ||
+    (discountValueText.isNotBlank() && discountValueText != "0") ||
+    (additionalChargesText.isNotBlank() && additionalChargesText != "0")
+
   FullScreenFormModal(
     title = "New Sales Invoice",
     subtitle = "FEFO batch dispatch, shop rates & billing",
@@ -1041,6 +1048,7 @@ fun CreateSalesInvoiceDialog(
     primaryEnabled = !isSubmitting,
     primaryTestTag = "sales_submit_btn",
     modalTestTag = "sales_form_modal",
+    hasUnsavedChanges = hasUnsavedChanges,
     onDismiss = onDismiss,
     onPrimaryClick = {
       if (selectedCustomerId == 0L) {
@@ -1908,6 +1916,7 @@ fun ReceiveCustomerPaymentDialog(
   customerUnpaidOpeningBalances: Map<Long, Long> = emptyMap(),
   allSalesInvoices: List<SalesInvoice> = emptyList(),
   isSubmitting: Boolean = false,
+  externalOperationRef: String? = null,
   onDismiss: () -> Unit,
   onApplyAdvance: (
     customerId: Long,
@@ -1929,34 +1938,53 @@ fun ReceiveCustomerPaymentDialog(
     onError: (String) -> Unit
   ) -> Unit
 ) {
-  var selectedCustId by remember { mutableStateOf(customer.id) }
+  val activeCustomers = remember(allCustomers, customer) {
+    val source = if (allCustomers.isNotEmpty()) allCustomers else listOf(customer)
+    source.filter { it.isActive }
+  }
+  val dialogSessionKey = externalOperationRef?.takeIf { it.isNotBlank() } ?: "cust_${customer.id}"
+  var selectedCustId by rememberSaveable(dialogSessionKey) { mutableStateOf(customer.id) }
   var showCustomerPicker by remember { mutableStateOf(false) }
-  var amountInput by remember { mutableStateOf("") }
-  var paymentDate by remember { mutableStateOf(System.currentTimeMillis()) }
+  var amountInput by rememberSaveable(dialogSessionKey) { mutableStateOf("") }
+  var paymentDate by rememberSaveable(dialogSessionKey) { mutableStateOf(System.currentTimeMillis()) }
   var selectedMethod by remember { mutableStateOf(PaymentMethod.UPI) }
-  var notes by remember { mutableStateOf("") }
-  var useManualAllocation by remember { mutableStateOf(false) }
-  var manualObInput by remember(selectedCustId) { mutableStateOf("") }
-  var manualInvInputs by remember(selectedCustId) { mutableStateOf<Map<Long, String>>(emptyMap()) }
-  val operationRef = rememberSaveable(customer.id) { UUID.randomUUID().toString() }
+  var notes by rememberSaveable(dialogSessionKey) { mutableStateOf("") }
+  var useManualAllocation by rememberSaveable(dialogSessionKey) { mutableStateOf(false) }
+  val generatedOperationRef = rememberSaveable(dialogSessionKey) { UUID.randomUUID().toString() }
+  val operationRef = externalOperationRef?.takeIf { it.isNotBlank() } ?: generatedOperationRef
   var submitInFlight by remember { mutableStateOf(false) }
   var errorText by remember { mutableStateOf<String?>(null) }
 
-  val currentCust = allCustomers.find { it.id == selectedCustId } ?: customer
-  val currentDue = customerBalances[selectedCustId] ?: 0L
-  val currentAdvance = customerAdvances[selectedCustId] ?: 0L
-  val currentOpeningDue = customerUnpaidOpeningBalances[selectedCustId] ?: 0L
-  val unpaidInvoices = remember(allSalesInvoices, selectedCustId) {
-    allSalesInvoices
-      .filter {
-        it.customerId == selectedCustId &&
-          it.invoiceStatus == InvoiceStatus.ACTIVE &&
-          it.paymentStatus != PaymentStatus.PAID &&
-          it.balanceDuePaise > 0L
-      }
-      .sortedWith(compareBy<SalesInvoice> { it.invoiceDate }.thenBy { it.id })
+  val currentCust = activeCustomers.find { it.id == selectedCustId }
+    ?: activeCustomers.find { it.id == customer.id }
+    ?: activeCustomers.firstOrNull()
+  val effectiveCustId = currentCust?.id
+  var manualObInput by remember(effectiveCustId) { mutableStateOf("") }
+  var manualInvInputs by remember(effectiveCustId) { mutableStateOf<Map<Long, String>>(emptyMap()) }
+  val currentDue = effectiveCustId?.let { customerBalances[it] } ?: 0L
+  val currentAdvance = effectiveCustId?.let { customerAdvances[it] } ?: 0L
+  val currentOpeningDue = effectiveCustId?.let { customerUnpaidOpeningBalances[it] } ?: 0L
+  val unpaidInvoices = remember(allSalesInvoices, effectiveCustId) {
+    if (effectiveCustId == null) {
+      emptyList()
+    } else {
+      allSalesInvoices
+        .filter {
+          it.customerId == effectiveCustId &&
+            it.invoiceStatus == InvoiceStatus.ACTIVE &&
+            it.paymentStatus != PaymentStatus.PAID &&
+            it.balanceDuePaise > 0L
+        }
+        .sortedWith(compareBy<SalesInvoice> { it.invoiceDate }.thenBy { it.id })
+    }
   }
   val hasOpenDuesForAdvance = unpaidInvoices.isNotEmpty() || currentOpeningDue > 0L
+
+  fun customerDisambiguation(cust: Customer): String = listOfNotNull(
+    cust.ownerName.trim().takeIf { it.isNotEmpty() },
+    cust.phoneNumber.trim().takeIf { it.isNotEmpty() },
+    "ID #${cust.id}"
+  ).joinToString(" • ")
 
   fun parseManualAllocationsOrError(): Triple<Long, Map<Long, Long>, String?> {
     if (!useManualAllocation) return Triple(0L, emptyMap(), null)
@@ -1985,16 +2013,27 @@ fun ReceiveCustomerPaymentDialog(
     return Triple(obPaise, map, null)
   }
 
+  val hasUnsavedChanges = amountInput.isNotBlank() ||
+    notes.isNotBlank() ||
+    manualObInput.isNotBlank() ||
+    manualInvInputs.values.any { it.isNotBlank() }
+
   FullScreenFormModal(
     title = "Receive Customer Payment",
-    subtitle = currentCust.shopName,
+    subtitle = currentCust?.shopName ?: "No active retail shop available",
     primaryButtonText = if (isSubmitting || submitInFlight) "Saving..." else "Record Payment",
-    primaryEnabled = !isSubmitting && !submitInFlight,
+    primaryEnabled = !isSubmitting && !submitInFlight && effectiveCustId != null,
     primaryTestTag = "confirm_customer_payment_btn",
     modalTestTag = "receive_customer_payment_modal",
+    hasUnsavedChanges = hasUnsavedChanges,
     onDismiss = onDismiss,
     onPrimaryClick = {
       if (isSubmitting || submitInFlight) return@FullScreenFormModal
+      val targetCustId = effectiveCustId
+      if (targetCustId == null) {
+        errorText = "Selected retail shop is archived or unavailable."
+        return@FullScreenFormModal
+      }
       val paise = SubledgerCalculationEngine.parseRupeesToPaiseOrNull(amountInput)
       if (paise == null || paise <= 0L) {
         errorText = "Please enter a valid positive received amount"
@@ -2012,7 +2051,7 @@ fun ReceiveCustomerPaymentDialog(
       errorText = null
       submitInFlight = true
       onSubmit(
-        selectedCustId,
+        targetCustId,
         paise,
         paymentDate,
         selectedMethod,
@@ -2034,8 +2073,12 @@ fun ReceiveCustomerPaymentDialog(
     ) {
       EntitySearchSelectorField(
         label = "Retail Shop",
-        selectedTitle = currentCust.shopName,
+        selectedTitle = currentCust?.shopName ?: "No active retail shop",
         selectedSubtitle = buildString {
+          if (currentCust != null) {
+            append(customerDisambiguation(currentCust))
+            append(" • ")
+          }
           append("Net Balance: ")
           append(if (currentDue < 0L) "Adv ${SubledgerCalculationEngine.formatPaise(kotlin.math.abs(currentDue))}" else SubledgerCalculationEngine.formatPaise(currentDue))
           if (currentAdvance > 0L) {
@@ -2043,10 +2086,10 @@ fun ReceiveCustomerPaymentDialog(
           }
         },
         buttonTestTag = "customer_payment_party_selector",
-        onClick = { showCustomerPicker = true }
+        onClick = { if (activeCustomers.isNotEmpty()) showCustomerPicker = true }
       )
 
-      if (currentAdvance > 0L && hasOpenDuesForAdvance) {
+      if (currentAdvance > 0L && hasOpenDuesForAdvance && effectiveCustId != null) {
         OutlinedButton(
           onClick = {
             if (submitInFlight || isSubmitting) return@OutlinedButton
@@ -2056,7 +2099,7 @@ fun ReceiveCustomerPaymentDialog(
               return@OutlinedButton
             }
             submitInFlight = true
-            onApplyAdvance(selectedCustId, useManualAllocation, mapP, obP) { err ->
+            onApplyAdvance(effectiveCustId, useManualAllocation, mapP, obP) { err ->
               submitInFlight = false
               errorText = err
             }
@@ -2298,17 +2341,17 @@ fun ReceiveCustomerPaymentDialog(
   if (showCustomerPicker) {
     EntitySearchSelectorDialog(
       title = "Select Retail Shop",
-      options = allCustomers.map { cust ->
+      options = activeCustomers.map { cust ->
         val bal = customerBalances[cust.id] ?: 0L
         SearchPickerOption(
           item = cust,
           id = cust.id,
           title = cust.shopName,
-          subtitle = cust.phoneNumber,
+          subtitle = customerDisambiguation(cust),
           badge = if (bal < 0L) "Adv ${SubledgerCalculationEngine.formatPaise(kotlin.math.abs(bal))}" else SubledgerCalculationEngine.formatPaise(bal)
         )
       },
-      selectedId = selectedCustId,
+      selectedId = effectiveCustId ?: -1L,
       searchTag = "customer_payment_party_search",
       itemTagPrefix = "customer_payment_party_option",
       onDismiss = { showCustomerPicker = false },
