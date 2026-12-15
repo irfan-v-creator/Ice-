@@ -2,32 +2,40 @@
   "entities": {
     "UserWorkspace": {
       "title": "UserWorkspace",
-      "description": "Authenticated IceTrack business workspace metadata scoped to Google UID.",
+      "description": "Authenticated IceTrack V6 business workspace metadata scoped to Google UID.",
       "type": "object",
       "properties": {
         "userId": { "type": "string", "description": "Firebase Auth UID of workspace owner." },
         "email": { "type": "string", "description": "Verified owner email address." },
         "displayName": { "type": "string", "description": "Owner display name." },
         "businessName": { "type": "string", "description": "Distributor trading name." },
-        "schemaVersion": { "type": "integer", "description": "Room financial schema version (5)." },
+        "schemaVersion": { "type": "integer", "description": "Room financial schema version (6)." },
         "lastSyncAtEpochMs": { "type": "integer", "description": "Last completed cloud sync epoch millis." },
-        "createdAt": { "type": "string", "format": "date-time", "description": "ServerTimestamp set via FieldValue.serverTimestamp()." },
-        "updatedAt": { "type": "string", "format": "date-time", "description": "ServerTimestamp set via FieldValue.serverTimestamp()." }
+        "deviceId": { "type": "string", "description": "Last syncing device identifier." },
+        "lastSyncBatchId": { "type": "string", "description": "Last committed atomic sync batch ID." },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["userId", "schemaVersion", "createdAt", "updatedAt"]
     },
     "ProductRecord": {
       "title": "ProductRecord",
-      "description": "Ice cream SKU master record with unit conversion ratios synced from Room V5.",
+      "description": "Ice cream SKU master record with V6 box pricing and unit conversion ratios.",
       "type": "object",
       "properties": {
         "userId": { "type": "string" },
         "localId": { "type": "integer" },
+        "globalSyncId": { "type": "string" },
+        "originDeviceId": { "type": "string" },
+        "txGroupId": { "type": "string" },
+        "unitLocalId": { "type": "integer" },
         "name": { "type": "string" },
         "sku": { "type": "string" },
         "category": { "type": "string" },
         "defaultPurchasePricePaise": { "type": "integer" },
         "defaultSellingPricePaise": { "type": "integer" },
+        "defaultPurchasePricePerBoxPaise": { "type": "integer" },
+        "defaultSellingPricePerBoxPaise": { "type": "integer" },
         "minStockLevelPieces": { "type": "integer" },
         "piecesPerBox": { "type": "integer" },
         "boxesPerCarton": { "type": "integer" },
@@ -43,11 +51,14 @@
     },
     "SupplierRecord": {
       "title": "SupplierRecord",
-      "description": "Distributor supplier/manufacturer master record with opening balance and terms.",
+      "description": "Distributor supplier master record.",
       "type": "object",
       "properties": {
         "userId": { "type": "string" },
         "localId": { "type": "integer" },
+        "globalSyncId": { "type": "string" },
+        "originDeviceId": { "type": "string" },
+        "txGroupId": { "type": "string" },
         "name": { "type": "string" },
         "contactPerson": { "type": "string" },
         "phoneNumber": { "type": "string" },
@@ -68,11 +79,14 @@
     },
     "CustomerRecord": {
       "title": "CustomerRecord",
-      "description": "Retail shop customer master record with credit limit and opening balance.",
+      "description": "Retail shop customer master record.",
       "type": "object",
       "properties": {
         "userId": { "type": "string" },
         "localId": { "type": "integer" },
+        "globalSyncId": { "type": "string" },
+        "originDeviceId": { "type": "string" },
+        "txGroupId": { "type": "string" },
         "shopName": { "type": "string" },
         "ownerName": { "type": "string" },
         "phoneNumber": { "type": "string" },
@@ -93,28 +107,62 @@
     },
     "CustomerProductPriceRecord": {
       "title": "CustomerProductPriceRecord",
-      "description": "Shop-specific custom SKU pricing override.",
+      "description": "Shop-specific custom piece and/or box selling price override.",
       "type": "object",
       "properties": {
         "userId": { "type": "string" },
         "localId": { "type": "integer" },
+        "globalSyncId": { "type": "string" },
+        "originDeviceId": { "type": "string" },
+        "txGroupId": { "type": "string" },
         "customerLocalId": { "type": "integer" },
         "productLocalId": { "type": "integer" },
         "customSellingPricePaise": { "type": "integer" },
+        "customSellingPricePerBoxPaise": { "type": "integer" },
+        "deleted": { "type": "boolean" },
+        "deletedAtEpochMs": { "type": "integer" },
         "localUpdatedAtMs": { "type": "integer" },
         "contentHash": { "type": "string" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["userId", "localId", "customerLocalId", "productLocalId", "customSellingPricePaise", "localUpdatedAtMs", "contentHash", "createdAt", "updatedAt"]
+      "required": ["userId", "localId", "customerLocalId", "productLocalId", "localUpdatedAtMs", "contentHash", "createdAt", "updatedAt"]
     },
-    "ProductBatchRecord": {
-      "title": "ProductBatchRecord",
-      "description": "FEFO inventory batch with initial and remaining pieces.",
+    "ProductSupplierRecord": {
+      "title": "ProductSupplierRecord",
+      "description": "Product-to-Supplier piece and/or box cost link.",
       "type": "object",
       "properties": {
         "userId": { "type": "string" },
         "localId": { "type": "integer" },
+        "globalSyncId": { "type": "string" },
+        "originDeviceId": { "type": "string" },
+        "txGroupId": { "type": "string" },
+        "productLocalId": { "type": "integer" },
+        "supplierLocalId": { "type": "integer" },
+        "supplierProductCode": { "type": "string" },
+        "purchaseCostPaise": { "type": "integer" },
+        "purchaseCostPerBoxPaise": { "type": "integer" },
+        "preferredSupplier": { "type": "boolean" },
+        "deleted": { "type": "boolean" },
+        "deletedAtEpochMs": { "type": "integer" },
+        "localUpdatedAtMs": { "type": "integer" },
+        "contentHash": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "localId", "productLocalId", "supplierLocalId", "supplierProductCode", "preferredSupplier", "localUpdatedAtMs", "contentHash", "createdAt", "updatedAt"]
+    },
+    "ProductBatchRecord": {
+      "title": "ProductBatchRecord",
+      "description": "FEFO inventory batch with V6 exact landed cost conservation pools.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "localId": { "type": "integer" },
+        "globalSyncId": { "type": "string" },
+        "originDeviceId": { "type": "string" },
+        "txGroupId": { "type": "string" },
         "productLocalId": { "type": "integer" },
         "batchNumber": { "type": "string" },
         "purchaseInvoiceLocalId": { "type": "integer" },
@@ -123,6 +171,9 @@
         "initialQuantityPieces": { "type": "integer" },
         "currentQuantityPieces": { "type": "integer" },
         "purchaseCostPerPiecePaise": { "type": "integer" },
+        "initialTotalPurchaseCostPaise": { "type": "integer" },
+        "remainingTotalCostPaise": { "type": "integer" },
+        "costProvenance": { "type": "string", "enum": ["EXACT_V6", "LEGACY_V5_PIECE_COST", "ZERO_VALUE_FREE_STOCK"] },
         "active": { "type": "boolean" },
         "localCreatedAtMs": { "type": "integer" },
         "localUpdatedAtMs": { "type": "integer" },
@@ -139,6 +190,9 @@
       "properties": {
         "userId": { "type": "string" },
         "localId": { "type": "integer" },
+        "globalSyncId": { "type": "string" },
+        "originDeviceId": { "type": "string" },
+        "txGroupId": { "type": "string" },
         "productLocalId": { "type": "integer" },
         "batchLocalId": { "type": "integer" },
         "movementType": { "type": "string" },
@@ -150,17 +204,21 @@
         "notes": { "type": "string" },
         "localCreatedAtMs": { "type": "integer" },
         "contentHash": { "type": "string" },
-        "createdAt": { "type": "string", "format": "date-time" }
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["userId", "localId", "productLocalId", "movementType", "quantityPieces", "unitCostPaise", "referenceType", "referenceId", "movementDateEpochMs", "notes", "localCreatedAtMs", "contentHash", "createdAt"]
     },
     "PurchaseInvoiceRecord": {
       "title": "PurchaseInvoiceRecord",
-      "description": "Supplier purchase bill header with revision tracking and soft cancellation.",
+      "description": "Supplier purchase bill header with V6 charge classification, baseline dates, and idempotency key.",
       "type": "object",
       "properties": {
         "userId": { "type": "string" },
         "localId": { "type": "integer" },
+        "globalSyncId": { "type": "string" },
+        "originDeviceId": { "type": "string" },
+        "txGroupId": { "type": "string" },
         "invoiceNumber": { "type": "string" },
         "supplierLocalId": { "type": "integer" },
         "invoiceDateEpochMs": { "type": "integer" },
@@ -170,7 +228,12 @@
         "discountValueRaw": { "type": "integer" },
         "discountAmountPaise": { "type": "integer" },
         "additionalChargesPaise": { "type": "integer" },
+        "capitalizedAcquisitionChargesPaise": { "type": "integer" },
+        "nonInventoryChargesPaise": { "type": "integer" },
+        "chargeClassificationProvenance": { "type": "string" },
         "totalAmountPaise": { "type": "integer" },
+        "originalTotalAmountPaise": { "type": "integer" },
+        "originalInvoiceDateEpochMs": { "type": "integer" },
         "paidAmountPaise": { "type": "integer" },
         "paymentStatus": { "type": "string" },
         "paymentMethod": { "type": "string" },
@@ -183,6 +246,7 @@
         "partyAddressSnapshot": { "type": "string" },
         "cancelledAtEpochMs": { "type": "integer" },
         "cancellationReason": { "type": "string" },
+        "idempotencyKey": { "type": "string" },
         "localCreatedAtMs": { "type": "integer" },
         "localUpdatedAtMs": { "type": "integer" },
         "contentHash": { "type": "string" },
@@ -193,11 +257,14 @@
     },
     "PurchaseInvoiceItemRecord": {
       "title": "PurchaseInvoiceItemRecord",
-      "description": "Line item linked to a purchase invoice.",
+      "description": "V6 purchase invoice line item with landed cost allocation, pack snapshot, and return tracking.",
       "type": "object",
       "properties": {
         "userId": { "type": "string" },
         "localId": { "type": "integer" },
+        "globalSyncId": { "type": "string" },
+        "originDeviceId": { "type": "string" },
+        "txGroupId": { "type": "string" },
         "purchaseInvoiceLocalId": { "type": "integer" },
         "productLocalId": { "type": "integer" },
         "batchNumber": { "type": "string" },
@@ -210,6 +277,17 @@
         "unitQuantity": { "type": "integer" },
         "unitRatePaise": { "type": "integer" },
         "itemDiscountPaise": { "type": "integer" },
+        "allocatedInvoiceDiscountPaise": { "type": "integer" },
+        "allocatedAcquisitionChargePaise": { "type": "integer" },
+        "effectiveLandedTotalCostPaise": { "type": "integer" },
+        "nonInventoryExpenseReclassifiedPaise": { "type": "integer" },
+        "piecesPerBoxSnapshot": { "type": "integer" },
+        "boxesPerCartonSnapshot": { "type": "integer" },
+        "packSizeProvenance": { "type": "string" },
+        "returnedQuantityPieces": { "type": "integer" },
+        "returnedCreditAmountPaise": { "type": "integer" },
+        "deleted": { "type": "boolean" },
+        "deletedAtEpochMs": { "type": "integer" },
         "localUpdatedAtMs": { "type": "integer" },
         "contentHash": { "type": "string" },
         "createdAt": { "type": "string", "format": "date-time" },
@@ -219,11 +297,14 @@
     },
     "SalesInvoiceRecord": {
       "title": "SalesInvoiceRecord",
-      "description": "Retail shop sales bill header (No GST) with revision tracking and soft cancellation.",
+      "description": "Retail shop sales bill header (No GST) with V6 baseline totals and idempotency key.",
       "type": "object",
       "properties": {
         "userId": { "type": "string" },
         "localId": { "type": "integer" },
+        "globalSyncId": { "type": "string" },
+        "originDeviceId": { "type": "string" },
+        "txGroupId": { "type": "string" },
         "invoiceNumber": { "type": "string" },
         "customerLocalId": { "type": "integer" },
         "invoiceDateEpochMs": { "type": "integer" },
@@ -234,6 +315,8 @@
         "discountAmountPaise": { "type": "integer" },
         "additionalChargesPaise": { "type": "integer" },
         "totalAmountPaise": { "type": "integer" },
+        "originalTotalAmountPaise": { "type": "integer" },
+        "originalInvoiceDateEpochMs": { "type": "integer" },
         "paidAmountPaise": { "type": "integer" },
         "paymentStatus": { "type": "string" },
         "paymentMethod": { "type": "string" },
@@ -246,6 +329,7 @@
         "partyAddressSnapshot": { "type": "string" },
         "cancelledAtEpochMs": { "type": "integer" },
         "cancellationReason": { "type": "string" },
+        "idempotencyKey": { "type": "string" },
         "localCreatedAtMs": { "type": "integer" },
         "localUpdatedAtMs": { "type": "integer" },
         "contentHash": { "type": "string" },
@@ -256,11 +340,14 @@
     },
     "SalesInvoiceItemRecord": {
       "title": "SalesInvoiceItemRecord",
-      "description": "Line item linked to a sales invoice.",
+      "description": "V6 sales invoice line item with exact COGS, logical unit group, pack snapshot, and return tracking.",
       "type": "object",
       "properties": {
         "userId": { "type": "string" },
         "localId": { "type": "integer" },
+        "globalSyncId": { "type": "string" },
+        "originDeviceId": { "type": "string" },
+        "txGroupId": { "type": "string" },
         "salesInvoiceLocalId": { "type": "integer" },
         "productLocalId": { "type": "integer" },
         "batchLocalId": { "type": "integer" },
@@ -272,6 +359,24 @@
         "unitQuantity": { "type": "integer" },
         "unitRatePaise": { "type": "integer" },
         "itemDiscountPaise": { "type": "integer" },
+        "lineGroupId": { "type": "string" },
+        "logicalUnitType": { "type": "string" },
+        "logicalUnitQuantity": { "type": "integer" },
+        "logicalUnitRatePaise": { "type": "integer" },
+        "allocatedInvoiceDiscountPaise": { "type": "integer" },
+        "netRefundableLineTotalPaise": { "type": "integer" },
+        "allocatedCogsPaise": { "type": "integer" },
+        "cogsProvenance": { "type": "string" },
+        "piecesPerBoxSnapshot": { "type": "integer" },
+        "boxesPerCartonSnapshot": { "type": "integer" },
+        "packSizeProvenance": { "type": "string" },
+        "returnedQuantityPieces": { "type": "integer" },
+        "returnedCreditAmountPaise": { "type": "integer" },
+        "returnedTotalCogsConsumedPaise": { "type": "integer" },
+        "returnedSaleableCogsRestoredPaise": { "type": "integer" },
+        "returnedNonSaleableCogsPaise": { "type": "integer" },
+        "deleted": { "type": "boolean" },
+        "deletedAtEpochMs": { "type": "integer" },
         "localUpdatedAtMs": { "type": "integer" },
         "contentHash": { "type": "string" },
         "createdAt": { "type": "string", "format": "date-time" },
@@ -286,6 +391,9 @@
       "properties": {
         "userId": { "type": "string" },
         "localId": { "type": "integer" },
+        "globalSyncId": { "type": "string" },
+        "originDeviceId": { "type": "string" },
+        "txGroupId": { "type": "string" },
         "partyType": { "type": "string" },
         "partyLocalId": { "type": "integer" },
         "entryType": { "type": "string" },
@@ -313,6 +421,9 @@
       "properties": {
         "userId": { "type": "string" },
         "localId": { "type": "integer" },
+        "globalSyncId": { "type": "string" },
+        "originDeviceId": { "type": "string" },
+        "txGroupId": { "type": "string" },
         "paymentLocalId": { "type": "integer" },
         "partyType": { "type": "string" },
         "partyLocalId": { "type": "integer" },
@@ -333,11 +444,14 @@
     },
     "SalesReturnRecord": {
       "title": "SalesReturnRecord",
-      "description": "Customer sales return header with idempotency key and settlement metadata.",
+      "description": "Immutable customer sales return header.",
       "type": "object",
       "properties": {
         "userId": { "type": "string" },
         "localId": { "type": "integer" },
+        "globalSyncId": { "type": "string" },
+        "originDeviceId": { "type": "string" },
+        "txGroupId": { "type": "string" },
         "returnNumber": { "type": "string" },
         "salesInvoiceLocalId": { "type": "integer" },
         "customerLocalId": { "type": "integer" },
@@ -352,17 +466,21 @@
         "idempotencyKey": { "type": "string" },
         "localCreatedAtMs": { "type": "integer" },
         "contentHash": { "type": "string" },
-        "createdAt": { "type": "string", "format": "date-time" }
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["userId", "localId", "returnNumber", "salesInvoiceLocalId", "customerLocalId", "returnDateEpochMs", "totalReturnAmountPaise", "settlementType", "reason", "notes", "localCreatedAtMs", "contentHash", "createdAt"]
     },
     "SalesReturnItemRecord": {
       "title": "SalesReturnItemRecord",
-      "description": "Returned sales item condition and batch restoration status.",
+      "description": "Immutable V6 sales return item with exact COGS restoration breakdown.",
       "type": "object",
       "properties": {
         "userId": { "type": "string" },
         "localId": { "type": "integer" },
+        "globalSyncId": { "type": "string" },
+        "originDeviceId": { "type": "string" },
+        "txGroupId": { "type": "string" },
         "salesReturnLocalId": { "type": "integer" },
         "originalSalesInvoiceItemLocalId": { "type": "integer" },
         "productLocalId": { "type": "integer" },
@@ -373,18 +491,25 @@
         "lineTotalPaise": { "type": "integer" },
         "condition": { "type": "string" },
         "restoredToSaleableStock": { "type": "boolean" },
+        "costConsumedPaise": { "type": "integer" },
+        "costRestoredToSaleablePaise": { "type": "integer" },
+        "costNonSaleablePaise": { "type": "integer" },
         "contentHash": { "type": "string" },
-        "createdAt": { "type": "string", "format": "date-time" }
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["userId", "localId", "salesReturnLocalId", "productLocalId", "batchLocalId", "productNameSnapshot", "quantityPieces", "unitPricePaise", "lineTotalPaise", "condition", "restoredToSaleableStock", "contentHash", "createdAt"]
     },
     "PurchaseReturnRecord": {
       "title": "PurchaseReturnRecord",
-      "description": "Supplier purchase return header.",
+      "description": "Immutable supplier purchase return header.",
       "type": "object",
       "properties": {
         "userId": { "type": "string" },
         "localId": { "type": "integer" },
+        "globalSyncId": { "type": "string" },
+        "originDeviceId": { "type": "string" },
+        "txGroupId": { "type": "string" },
         "returnNumber": { "type": "string" },
         "purchaseInvoiceLocalId": { "type": "integer" },
         "supplierLocalId": { "type": "integer" },
@@ -399,17 +524,21 @@
         "idempotencyKey": { "type": "string" },
         "localCreatedAtMs": { "type": "integer" },
         "contentHash": { "type": "string" },
-        "createdAt": { "type": "string", "format": "date-time" }
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["userId", "localId", "returnNumber", "purchaseInvoiceLocalId", "supplierLocalId", "returnDateEpochMs", "totalReturnAmountPaise", "settlementType", "reason", "notes", "localCreatedAtMs", "contentHash", "createdAt"]
     },
     "PurchaseReturnItemRecord": {
       "title": "PurchaseReturnItemRecord",
-      "description": "Returned purchase item and batch deduction record.",
+      "description": "Immutable supplier purchase return item.",
       "type": "object",
       "properties": {
         "userId": { "type": "string" },
         "localId": { "type": "integer" },
+        "globalSyncId": { "type": "string" },
+        "originDeviceId": { "type": "string" },
+        "txGroupId": { "type": "string" },
         "purchaseReturnLocalId": { "type": "integer" },
         "originalPurchaseInvoiceItemLocalId": { "type": "integer" },
         "productLocalId": { "type": "integer" },
@@ -421,7 +550,8 @@
         "lineTotalPaise": { "type": "integer" },
         "condition": { "type": "string" },
         "contentHash": { "type": "string" },
-        "createdAt": { "type": "string", "format": "date-time" }
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["userId", "localId", "purchaseReturnLocalId", "productLocalId", "batchLocalId", "productNameSnapshot", "batchNumberSnapshot", "quantityPieces", "costPerPiecePaise", "lineTotalPaise", "condition", "contentHash", "createdAt"]
     },
@@ -432,6 +562,9 @@
       "properties": {
         "userId": { "type": "string" },
         "localId": { "type": "integer" },
+        "globalSyncId": { "type": "string" },
+        "originDeviceId": { "type": "string" },
+        "txGroupId": { "type": "string" },
         "noteNumber": { "type": "string" },
         "noteType": { "type": "string" },
         "partyType": { "type": "string" },
@@ -456,11 +589,14 @@
     },
     "RefundRecordDto": {
       "title": "RefundRecordDto",
-      "description": "Manual refund tracking record (no automatic gateway execution).",
+      "description": "Manual refund tracking record.",
       "type": "object",
       "properties": {
         "userId": { "type": "string" },
         "localId": { "type": "integer" },
+        "globalSyncId": { "type": "string" },
+        "originDeviceId": { "type": "string" },
+        "txGroupId": { "type": "string" },
         "partyType": { "type": "string" },
         "partyLocalId": { "type": "integer" },
         "sourceType": { "type": "string" },
@@ -483,11 +619,14 @@
     },
     "FinancialAuditLogRecord": {
       "title": "FinancialAuditLogRecord",
-      "description": "Permanent immutable financial audit log (create & read only).",
+      "description": "Permanent immutable financial audit log (append-only).",
       "type": "object",
       "properties": {
         "userId": { "type": "string" },
         "localId": { "type": "integer" },
+        "globalSyncId": { "type": "string" },
+        "originDeviceId": { "type": "string" },
+        "txGroupId": { "type": "string" },
         "operationType": { "type": "string" },
         "entityType": { "type": "string" },
         "entityId": { "type": "integer" },
@@ -500,23 +639,28 @@
         "operationReference": { "type": "string" },
         "localCreatedAtMs": { "type": "integer" },
         "contentHash": { "type": "string" },
-        "createdAt": { "type": "string", "format": "date-time" }
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["userId", "localId", "operationType", "entityType", "entityId", "actorLabel", "reason", "beforeJson", "afterJson", "operationReference", "localCreatedAtMs", "contentHash", "createdAt"]
     },
     "ExpenseRecord": {
       "title": "ExpenseRecord",
-      "description": "Operating expense record with soft-delete support.",
+      "description": "Operating expense record with immutable financial fields and soft-delete-only update.",
       "type": "object",
       "properties": {
         "userId": { "type": "string" },
         "localId": { "type": "integer" },
+        "globalSyncId": { "type": "string" },
+        "originDeviceId": { "type": "string" },
+        "txGroupId": { "type": "string" },
         "category": { "type": "string" },
         "amountPaise": { "type": "integer" },
         "expenseDateEpochMs": { "type": "integer" },
         "paymentMethod": { "type": "string" },
         "referenceNumber": { "type": "string" },
         "notes": { "type": "string" },
+        "idempotencyKey": { "type": "string" },
         "localCreatedAtMs": { "type": "integer" },
         "deletedAtEpochMs": { "type": "integer" },
         "contentHash": { "type": "string" },
@@ -532,6 +676,9 @@
       "properties": {
         "userId": { "type": "string" },
         "localId": { "type": "integer" },
+        "globalSyncId": { "type": "string" },
+        "originDeviceId": { "type": "string" },
+        "txGroupId": { "type": "string" },
         "customerLocalId": { "type": "integer" },
         "targetPhoneE164": { "type": "string" },
         "dueKind": { "type": "string" },
@@ -554,12 +701,36 @@
       },
       "required": ["userId", "localId", "customerLocalId", "targetPhoneE164", "dueKind", "status", "snapshotPendingInvoiceCount", "snapshotTotalInvoicePaise", "snapshotTotalInvoicePendingPaise", "snapshotNetOutstandingPaise", "renderedMessage", "awaitingUserConfirmation", "localCreatedAtMs", "localUpdatedAtMs", "contentHash", "createdAt", "updatedAt"]
     },
+    "PaymentReminderInvoiceRecord": {
+      "title": "PaymentReminderInvoiceRecord",
+      "description": "Immutable invoice snapshot attached to a customer payment reminder.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "localId": { "type": "integer" },
+        "globalSyncId": { "type": "string" },
+        "originDeviceId": { "type": "string" },
+        "txGroupId": { "type": "string" },
+        "reminderLocalId": { "type": "integer" },
+        "salesInvoiceLocalId": { "type": "integer" },
+        "invoiceDateSnapshotMs": { "type": "integer" },
+        "totalAmountPaiseSnapshot": { "type": "integer" },
+        "pendingAmountPaiseSnapshot": { "type": "integer" },
+        "contentHash": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "localId", "reminderLocalId", "salesInvoiceLocalId", "invoiceDateSnapshotMs", "totalAmountPaiseSnapshot", "pendingAmountPaiseSnapshot", "contentHash", "createdAt"]
+    },
     "AppSettingRecord": {
       "title": "AppSettingRecord",
       "description": "Business settings key-value pair.",
       "type": "object",
       "properties": {
         "userId": { "type": "string" },
+        "globalSyncId": { "type": "string" },
+        "originDeviceId": { "type": "string" },
+        "txGroupId": { "type": "string" },
         "settingKey": { "type": "string" },
         "settingValue": { "type": "string" },
         "localUpdatedAtMs": { "type": "integer" },
@@ -569,67 +740,140 @@
       },
       "required": ["userId", "settingKey", "settingValue", "localUpdatedAtMs", "contentHash", "createdAt", "updatedAt"]
     },
-    "ProductSupplierRecord": {
-      "title": "ProductSupplierRecord",
-      "description": "Product-to-Supplier cost link.",
+    "FinancialInvoiceBaselineRecord": {
+      "title": "FinancialInvoiceBaselineRecord",
+      "description": "Immutable V6 invoice baseline snapshot created on initial invoice confirmation (append-only).",
       "type": "object",
       "properties": {
         "userId": { "type": "string" },
         "localId": { "type": "integer" },
-        "productLocalId": { "type": "integer" },
-        "supplierLocalId": { "type": "integer" },
-        "supplierProductCode": { "type": "string" },
-        "purchaseCostPaise": { "type": "integer" },
-        "preferredSupplier": { "type": "boolean" },
-        "localUpdatedAtMs": { "type": "integer" },
+        "globalSyncId": { "type": "string" },
+        "originDeviceId": { "type": "string" },
+        "txGroupId": { "type": "string" },
+        "invoiceType": { "type": "string", "enum": ["SALES", "PURCHASE"] },
+        "invoiceLocalId": { "type": "integer" },
+        "invoiceNumberSnapshot": { "type": "string" },
+        "partyType": { "type": "string", "enum": ["CUSTOMER", "SUPPLIER"] },
+        "partyLocalId": { "type": "integer" },
+        "partyNameSnapshot": { "type": "string" },
+        "originalInvoiceDateEpochMs": { "type": "integer" },
+        "originalSubtotalPaise": { "type": "integer" },
+        "originalDiscountAmountPaise": { "type": "integer" },
+        "originalAdditionalChargesPaise": { "type": "integer" },
+        "originalCapitalizedChargesPaise": { "type": "integer" },
+        "originalNonInventoryChargesPaise": { "type": "integer" },
+        "originalTotalAmountPaise": { "type": "integer" },
+        "originalCogsOrLandedCostPaise": { "type": "integer" },
+        "provenance": { "type": "string" },
+        "lineSummaryJson": { "type": "string" },
+        "localCreatedAtMs": { "type": "integer" },
         "contentHash": { "type": "string" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["userId", "localId", "productLocalId", "supplierLocalId", "supplierProductCode", "purchaseCostPaise", "preferredSupplier", "localUpdatedAtMs", "contentHash", "createdAt", "updatedAt"]
+      "required": ["userId", "localId", "invoiceType", "invoiceLocalId", "invoiceNumberSnapshot", "partyType", "partyLocalId", "partyNameSnapshot", "originalInvoiceDateEpochMs", "originalSubtotalPaise", "originalDiscountAmountPaise", "originalAdditionalChargesPaise", "originalCapitalizedChargesPaise", "originalNonInventoryChargesPaise", "originalTotalAmountPaise", "originalCogsOrLandedCostPaise", "provenance", "lineSummaryJson", "localCreatedAtMs", "contentHash", "createdAt"]
     },
-    "PaymentReminderInvoiceRecord": {
-      "title": "PaymentReminderInvoiceRecord",
-      "description": "Invoice snapshot attached to a customer payment reminder.",
+    "FinancialAdjustmentEventRecord": {
+      "title": "FinancialAdjustmentEventRecord",
+      "description": "Immutable V6 effective-date adjustment delta event (append-only).",
       "type": "object",
       "properties": {
         "userId": { "type": "string" },
         "localId": { "type": "integer" },
-        "reminderLocalId": { "type": "integer" },
-        "salesInvoiceLocalId": { "type": "integer" },
-        "invoiceDateSnapshotMs": { "type": "integer" },
-        "totalAmountPaiseSnapshot": { "type": "integer" },
-        "pendingAmountPaiseSnapshot": { "type": "integer" },
+        "globalSyncId": { "type": "string" },
+        "originDeviceId": { "type": "string" },
+        "txGroupId": { "type": "string" },
+        "eventType": { "type": "string" },
+        "sourceEntityType": { "type": "string" },
+        "sourceEntityId": { "type": "integer" },
+        "relatedPartyType": { "type": "string" },
+        "relatedPartyLocalId": { "type": "integer" },
+        "effectiveDateEpochMs": { "type": "integer" },
+        "originalTransactionDateEpochMs": { "type": "integer" },
+        "revenueDeltaPaise": { "type": "integer" },
+        "purchaseDeltaPaise": { "type": "integer" },
+        "cogsDeltaPaise": { "type": "integer" },
+        "nonInventoryExpenseDeltaPaise": { "type": "integer" },
+        "reason": { "type": "string" },
+        "operationReference": { "type": "string" },
+        "idempotencyKey": { "type": "string" },
+        "localCreatedAtMs": { "type": "integer" },
         "contentHash": { "type": "string" },
-        "createdAt": { "type": "string", "format": "date-time" }
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["userId", "localId", "reminderLocalId", "salesInvoiceLocalId", "invoiceDateSnapshotMs", "totalAmountPaiseSnapshot", "pendingAmountPaiseSnapshot", "contentHash", "createdAt"]
+      "required": ["userId", "localId", "eventType", "sourceEntityType", "sourceEntityId", "effectiveDateEpochMs", "originalTransactionDateEpochMs", "revenueDeltaPaise", "purchaseDeltaPaise", "cogsDeltaPaise", "nonInventoryExpenseDeltaPaise", "reason", "operationReference", "localCreatedAtMs", "contentHash", "createdAt"]
+    },
+    "FinancialOperationRecord": {
+      "title": "FinancialOperationRecord",
+      "description": "Immutable V6 financial idempotency operation commit record (append-only).",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "localId": { "type": "integer" },
+        "globalSyncId": { "type": "string" },
+        "originDeviceId": { "type": "string" },
+        "txGroupId": { "type": "string" },
+        "operationScope": { "type": "string" },
+        "idempotencyKey": { "type": "string" },
+        "payloadHash": { "type": "string" },
+        "status": { "type": "string" },
+        "resultEntityType": { "type": "string" },
+        "resultEntityId": { "type": "integer" },
+        "localCreatedAtMs": { "type": "integer" },
+        "contentHash": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "localId", "operationScope", "idempotencyKey", "payloadHash", "status", "resultEntityType", "resultEntityId", "localCreatedAtMs", "contentHash", "createdAt"]
+    },
+    "SyncBatchReceiptRecord": {
+      "title": "SyncBatchReceiptRecord",
+      "description": "Immutable atomic WriteBatch commit receipt for duplicate prevention and interrupted sync recovery.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "batchId": { "type": "string" },
+        "originDeviceId": { "type": "string" },
+        "txGroupId": { "type": "string" },
+        "operationCount": { "type": "integer" },
+        "batchHash": { "type": "string" },
+        "committedAtEpochMs": { "type": "integer" },
+        "entityTypesSummary": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "batchId", "originDeviceId", "operationCount", "batchHash", "committedAtEpochMs", "createdAt"]
     }
   },
   "firestore": {
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserWorkspace" },
-      "description": "Authenticated business workspace root document."
+      "description": "Authenticated V6 business workspace root document."
     },
     "/users/{userId}/products/{docId}": {
       "schema": { "$ref": "#/entities/ProductRecord" },
-      "description": "User-scoped product catalog and unit conversion ratios."
+      "description": "User-scoped product catalog, box pricing, and unit conversion ratios."
     },
     "/users/{userId}/suppliers/{docId}": {
       "schema": { "$ref": "#/entities/SupplierRecord" },
-      "description": "User-scoped supplier master records (PII protected)."
+      "description": "User-scoped supplier master records."
     },
     "/users/{userId}/customers/{docId}": {
       "schema": { "$ref": "#/entities/CustomerRecord" },
-      "description": "User-scoped retail shop customer records (PII protected)."
+      "description": "User-scoped retail shop customer records."
     },
     "/users/{userId}/customer_product_prices/{docId}": {
       "schema": { "$ref": "#/entities/CustomerProductPriceRecord" },
-      "description": "User-scoped shop custom SKU rates."
+      "description": "User-scoped shop custom piece/box SKU rates."
+    },
+    "/users/{userId}/product_suppliers/{docId}": {
+      "schema": { "$ref": "#/entities/ProductSupplierRecord" },
+      "description": "User-scoped product-supplier preferred links and piece/box costs."
     },
     "/users/{userId}/product_batches/{docId}": {
       "schema": { "$ref": "#/entities/ProductBatchRecord" },
-      "description": "User-scoped FEFO inventory batches."
+      "description": "User-scoped FEFO inventory batches with V6 cost conservation."
     },
     "/users/{userId}/stock_movements/{docId}": {
       "schema": { "$ref": "#/entities/StockMovementRecord" },
@@ -637,19 +881,19 @@
     },
     "/users/{userId}/purchase_invoices/{docId}": {
       "schema": { "$ref": "#/entities/PurchaseInvoiceRecord" },
-      "description": "User-scoped supplier purchase bills."
+      "description": "User-scoped V6 supplier purchase bills."
     },
     "/users/{userId}/purchase_invoice_items/{docId}": {
       "schema": { "$ref": "#/entities/PurchaseInvoiceItemRecord" },
-      "description": "User-scoped purchase invoice line items."
+      "description": "User-scoped V6 purchase invoice line items."
     },
     "/users/{userId}/sales_invoices/{docId}": {
       "schema": { "$ref": "#/entities/SalesInvoiceRecord" },
-      "description": "User-scoped sales invoices (No GST)."
+      "description": "User-scoped V6 sales invoices (No GST)."
     },
     "/users/{userId}/sales_invoice_items/{docId}": {
       "schema": { "$ref": "#/entities/SalesInvoiceItemRecord" },
-      "description": "User-scoped sales invoice line items."
+      "description": "User-scoped V6 sales invoice line items."
     },
     "/users/{userId}/subledger_entries/{docId}": {
       "schema": { "$ref": "#/entities/SubledgerEntryRecord" },
@@ -665,7 +909,7 @@
     },
     "/users/{userId}/sales_return_items/{docId}": {
       "schema": { "$ref": "#/entities/SalesReturnItemRecord" },
-      "description": "Customer sales return line items."
+      "description": "Customer sales return line items with V6 COGS breakdown."
     },
     "/users/{userId}/purchase_returns/{docId}": {
       "schema": { "$ref": "#/entities/PurchaseReturnRecord" },
@@ -689,7 +933,7 @@
     },
     "/users/{userId}/expenses/{docId}": {
       "schema": { "$ref": "#/entities/ExpenseRecord" },
-      "description": "Operating expenses."
+      "description": "Operating expenses (immutable financial fields, soft-delete only)."
     },
     "/users/{userId}/payment_reminders/{docId}": {
       "schema": { "$ref": "#/entities/PaymentReminderRecord" },
@@ -699,13 +943,25 @@
       "schema": { "$ref": "#/entities/PaymentReminderInvoiceRecord" },
       "description": "Invoice snapshots attached to payment reminders."
     },
-    "/users/{userId}/product_suppliers/{docId}": {
-      "schema": { "$ref": "#/entities/ProductSupplierRecord" },
-      "description": "Product-supplier preferred links and costs."
-    },
     "/users/{userId}/app_settings/{docId}": {
       "schema": { "$ref": "#/entities/AppSettingRecord" },
       "description": "User workspace settings."
+    },
+    "/users/{userId}/financial_invoice_baselines/{docId}": {
+      "schema": { "$ref": "#/entities/FinancialInvoiceBaselineRecord" },
+      "description": "Immutable V6 invoice baseline snapshots."
+    },
+    "/users/{userId}/financial_adjustment_events/{docId}": {
+      "schema": { "$ref": "#/entities/FinancialAdjustmentEventRecord" },
+      "description": "Immutable V6 effective-date adjustment events."
+    },
+    "/users/{userId}/financial_operations/{docId}": {
+      "schema": { "$ref": "#/entities/FinancialOperationRecord" },
+      "description": "Immutable V6 financial idempotency operation records."
+    },
+    "/users/{userId}/sync_batches/{docId}": {
+      "schema": { "$ref": "#/entities/SyncBatchReceiptRecord" },
+      "description": "Immutable atomic sync batch commit receipts."
     }
   }
 }

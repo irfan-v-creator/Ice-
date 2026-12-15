@@ -12,8 +12,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
@@ -132,7 +132,14 @@ fun CloudSyncSection(
               horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
               Icon(Icons.Default.Warning, contentDescription = null, tint = FigmaAmber, modifier = Modifier.size(18.dp))
-              Text(pauseMsg, fontSize = 12.sp, color = FigmaInk, modifier = Modifier.weight(1f))
+              Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(pauseMsg, fontSize = 12.sp, color = FigmaInk)
+                Text(
+                  text = "Pre-Activation Gate: Encrypted Backup=${if (syncState.preFlightBackupVerified) "Verified" else "Required"} | Comparison=${if (syncState.preFlightComparisonDone) "Done" else "Required"} | Approval=${if (syncState.preFlightOwnerApproved) "Recorded" else "Required"}",
+                  fontSize = 11.sp,
+                  color = FigmaMuted
+                )
+              }
             }
           }
         }
@@ -184,13 +191,14 @@ fun CloudSyncSection(
           }
         }
 
-        if (syncState.conflicts.isNotEmpty()) {
+        if (syncState.conflictGroups.isNotEmpty()) {
           Surface(
             color = FigmaAmber.copy(alpha = 0.08f),
             shape = RoundedCornerShape(10.dp),
             modifier = Modifier
               .fillMaxWidth()
               .border(1.dp, FigmaAmber.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+              .testTag("cloud_sync_conflicts_panel")
           ) {
             Column(
               modifier = Modifier.padding(12.dp),
@@ -200,54 +208,98 @@ fun CloudSyncSection(
                 Icon(Icons.Default.Warning, contentDescription = null, tint = FigmaAmber)
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
-                  text = "${syncState.conflicts.size} Sync Conflicts Require Review",
+                  text = "${syncState.conflicts.size} Sync Conflicts (${syncState.conflictGroups.size} Groups) Require Owner Review",
                   fontWeight = FontWeight.Bold,
                   style = MaterialTheme.typography.bodyMedium,
                   color = FigmaInk
                 )
               }
-              syncState.conflicts.take(5).forEach { conflict ->
+
+              // Render ALL conflict groups without truncation so financial conflicts are never hidden
+              syncState.conflictGroups.forEach { group ->
                 Column(
                   modifier = Modifier
                     .fillMaxWidth()
-                    .border(0.5.dp, FigmaLine, RoundedCornerShape(8.dp))
+                    .border(0.75.dp, if (group.isFinancialAggregate) FigmaRed.copy(alpha = 0.45f) else FigmaLine, RoundedCornerShape(8.dp))
                     .padding(10.dp),
-                  verticalArrangement = Arrangement.spacedBy(8.dp)
+                  verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                  Text(conflict.displayLabel, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodySmall, color = FigmaInk)
                   Text(
-                    "Local Rev ${conflict.localRevision} vs Cloud Rev ${conflict.cloudRevision}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = FigmaMuted
+                    text = group.title,
+                    fontWeight = FontWeight.SemiBold,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = FigmaInk
                   )
+                  if (group.isFinancialAggregate) {
+                    Text(
+                      text = "Financial Transaction Group — Reconcile together to preserve ledger, stock & invoice balance.",
+                      style = MaterialTheme.typography.labelSmall,
+                      fontWeight = FontWeight.Medium,
+                      color = FigmaRed
+                    )
+                  }
+                  group.candidates.forEach { conflict ->
+                    Column(
+                      modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 2.dp),
+                      verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                      Text(
+                        text = "${conflict.displayLabel} (Local Rev ${conflict.localRevision} vs Cloud Rev ${conflict.cloudRevision})",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Medium,
+                        color = FigmaNavy
+                      )
+                      conflict.fieldDiffs.forEach { diff ->
+                        Text(
+                          text = "• ${diff.fieldName}: Local=${diff.localValue} | Cloud=${diff.cloudValue}",
+                          style = MaterialTheme.typography.labelSmall,
+                          color = FigmaMuted
+                        )
+                      }
+                    }
+                  }
                   Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
                       onClick = {
-                        cloudSyncViewModel.resolveConflict(
-                          conflict,
+                        cloudSyncViewModel.resolveConflictGroup(
+                          group,
                           ConflictResolutionStrategy.KEEP_LOCAL_OVERWRITE_CLOUD
                         )
                       },
-                      enabled = !syncState.isSyncing,
+                      enabled = !syncState.isSyncing && !syncState.isCloudSyncPaused,
                       modifier = Modifier
                         .weight(1f)
                         .defaultMinSize(minHeight = 48.dp)
+                        .testTag("conflict_keep_local_${group.groupId}")
                     ) {
-                      Text("Keep Local", style = MaterialTheme.typography.labelMedium, color = FigmaNavy, fontWeight = FontWeight.SemiBold)
+                      Text(
+                        text = if (group.candidates.size > 1) "Keep Local Group" else "Keep Local",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = FigmaNavy,
+                        fontWeight = FontWeight.SemiBold
+                      )
                     }
                     OutlinedButton(
                       onClick = {
-                        cloudSyncViewModel.resolveConflict(
-                          conflict,
+                        cloudSyncViewModel.resolveConflictGroup(
+                          group,
                           ConflictResolutionStrategy.APPLY_CLOUD_TO_LOCAL
                         )
                       },
-                      enabled = !syncState.isSyncing,
+                      enabled = !syncState.isSyncing && !syncState.isCloudSyncPaused,
                       modifier = Modifier
                         .weight(1f)
                         .defaultMinSize(minHeight = 48.dp)
+                        .testTag("conflict_use_cloud_${group.groupId}")
                     ) {
-                      Text("Use Cloud", style = MaterialTheme.typography.labelMedium, color = FigmaTeal, fontWeight = FontWeight.SemiBold)
+                      Text(
+                        text = if (group.candidates.size > 1) "Use Cloud Group" else "Use Cloud",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = FigmaTeal,
+                        fontWeight = FontWeight.SemiBold
+                      )
                     }
                   }
                 }

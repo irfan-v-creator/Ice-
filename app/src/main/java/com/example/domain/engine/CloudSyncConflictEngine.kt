@@ -21,6 +21,12 @@ enum class SyncComparisonDecision {
   CONFLICT_NEEDS_REVIEW
 }
 
+data class ConflictFieldDiff(
+  val fieldName: String,
+  val localValue: String,
+  val cloudValue: String
+)
+
 data class ConflictCandidate(
   val entityType: String,
   val localId: Long,
@@ -33,7 +39,17 @@ data class ConflictCandidate(
   val cloudUpdatedAtMs: Long,
   val localRevision: Int = 1,
   val cloudRevision: Int = 1,
-  val cloudPayloadJson: String = ""
+  val cloudPayloadJson: String = "",
+  val txGroupId: String = "",
+  val isFinancialAggregate: Boolean = false,
+  val fieldDiffs: List<ConflictFieldDiff> = emptyList()
+)
+
+data class ConflictGroup(
+  val groupId: String,
+  val isFinancialAggregate: Boolean,
+  val title: String,
+  val candidates: List<ConflictCandidate>
 )
 
 object CloudSyncConflictEngine {
@@ -45,6 +61,44 @@ object CloudSyncConflictEngine {
     1_800_000L
   )
 
+  private val IGNORED_HASH_KEYS = setOf(
+    "createdAt",
+    "updatedAt",
+    "userId",
+    "contentHash",
+    "globalSyncId",
+    "originDeviceId",
+    "txGroupId",
+    "localUpdatedAtMs",
+    "localId",
+    "unitLocalId"
+  )
+
+  private val FINANCIAL_AGGREGATE_ENTITIES = setOf(
+    "purchase_invoices",
+    "purchase_invoice_items",
+    "sales_invoices",
+    "sales_invoice_items",
+    "product_batches",
+    "stock_movements",
+    "subledger_entries",
+    "payment_allocations",
+    "sales_returns",
+    "sales_return_items",
+    "purchase_returns",
+    "purchase_return_items",
+    "credit_debit_notes",
+    "refund_records",
+    "expenses",
+    "financial_audit_logs",
+    "financial_invoice_baselines",
+    "financial_adjustment_events",
+    "financial_operations"
+  )
+
+  fun isFinancialAggregateEntity(entityType: String): Boolean =
+    entityType in FINANCIAL_AGGREGATE_ENTITIES
+
   fun computeSha256(canonicalPayload: String): String {
     val digest = MessageDigest.getInstance("SHA-256").digest(canonicalPayload.toByteArray(Charsets.UTF_8))
     return digest.joinToString("") { "%02x".format(it) }
@@ -52,8 +106,9 @@ object CloudSyncConflictEngine {
 
   /**
    * Canonical deterministic hash helper that orders keys alphabetically and strips transient
-   * sync metadata (`createdAt`, `updatedAt`, `userId`, `contentHash`) so local and cloud payloads
-   * yield the exact same digest whenever business fields match.
+   * sync metadata (`createdAt`, `updatedAt`, `userId`, `contentHash`, `globalSyncId`,
+   * `originDeviceId`, `txGroupId`) so local and cloud payloads yield the exact same digest
+   * whenever business fields match.
    */
   fun computeBusinessHash(fields: Map<String, Any?>): String {
     val canonical = fields.entries
@@ -63,7 +118,65 @@ object CloudSyncConflictEngine {
     return computeSha256(canonical.ifEmpty { "empty" })
   }
 
-  private val IGNORED_HASH_KEYS = setOf("createdAt", "updatedAt", "userId", "contentHash")
+  /**
+   * Produces a structured field-by-field diff between local and cloud payloads for
+   * explicit owner reconciliation (never hiding changed amounts, quantities, or statuses).
+   */
+  fun computeFieldDiffs(
+    localFields: Map<String, Any?>,
+    cloudFields: Map<String, Any?>
+  ): List<ConflictFieldDiff> {
+    val allKeys = (localFields.keys + cloudFields.keys)
+      .filter { it !in IGNORED_HASH_KEYS && it != "localUpdatedAtMs" && it != "localCreatedAtMs" }
+      .sorted()
+    val diffs = mutableListOf<ConflictFieldDiff>()
+    for (key in allKeys) {
+      val localVal = formatDiffValue(localFields[key])
+      val cloudVal = formatDiffValue(cloudFields[key])
+      if (localVal != cloudVal) {
+        diffs.add(ConflictFieldDiff(fieldName = key, localValue = localVal, cloudValue = cloudVal))
+      }
+    }
+    return diffs
+  }
+
+  private fun formatDiffValue(value: Any?): String = when (value) {
+    null -> "(absent)"
+    is Number -> {
+      val l = value.toLong()
+      val d = value.toDouble()
+      if (l.toDouble() == d) l.toString() else d.toString()
+    }
+    else -> value.toString()
+  }
+
+  /**
+   * Groups conflict candidates by financial transaction group (`txGroupId`) so related financial
+   * documents (e.g., invoice + line items + subledger + baseline) are reconciled together cleanly.
+   */
+  fun groupConflicts(candidates: List<ConflictCandidate>): List<ConflictGroup> {
+    if (candidates.isEmpty()) return emptyList()
+    return candidates
+      .groupBy { c -> c.txGroupId.ifBlank { "${c.entityType}:${c.cloudDocId}" } }
+      .map { (groupId, items) ->
+        val isFin = items.any { it.isFinancialAggregate || isFinancialAggregateEntity(it.entityType) }
+        val primary = items.firstOrNull {
+          it.entityType in setOf("sales_invoices", "purchase_invoices", "sales_returns", "purchase_returns", "expenses")
+        } ?: items.first()
+        val title = if (items.size > 1) {
+          "${primary.displayLabel} (+${items.size - 1} linked records)"
+        } else {
+          primary.displayLabel
+        }
+        ConflictGroup(
+          groupId = groupId,
+          isFinancialAggregate = isFin,
+          title = title,
+          candidates = items
+        )
+      }
+      .sortedByDescending { group -> group.candidates.maxOfOrNull { it.localUpdatedAtMs } ?: 0L }
+  }
 
   /**
    * Determines three-way merge action without ever silently overwriting newer revisions or
@@ -90,22 +203,15 @@ object CloudSyncConflictEngine {
       return when {
         localChanged && !cloudChanged -> SyncComparisonDecision.PUSH_TO_CLOUD
         !localChanged && cloudChanged -> SyncComparisonDecision.PULL_TO_LOCAL
-        else -> {
-          // Both diverged since last sync -> flag explicit review, never auto-overwrite newer revision
-          SyncComparisonDecision.CONFLICT_NEEDS_REVIEW
-        }
+        else -> SyncComparisonDecision.CONFLICT_NEEDS_REVIEW
       }
     }
-    // Never silently drop a newer cloud revision when no baseline exists
-    val effectiveCloudRev = cloudRevision ?: 1
+    // No prior sync baseline exists: only pull automatically when local has zero timestamp (empty/seed)
     if (localUpdatedAtMs == 0L && (cloudUpdatedAtMs ?: 0L) > 0L) {
       return SyncComparisonDecision.PULL_TO_LOCAL
     }
-    return if (effectiveCloudRev == localRevision && (cloudUpdatedAtMs ?: 0L) == localUpdatedAtMs) {
-      SyncComparisonDecision.CONFLICT_NEEDS_REVIEW
-    } else {
-      SyncComparisonDecision.CONFLICT_NEEDS_REVIEW
-    }
+    // Any non-matching local & cloud records without a common baseline MUST require explicit owner review
+    return SyncComparisonDecision.CONFLICT_NEEDS_REVIEW
   }
 
   fun computeNextRetryAtMs(retryCount: Int, nowMs: Long = System.currentTimeMillis()): Long {

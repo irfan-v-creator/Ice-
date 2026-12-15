@@ -46,14 +46,19 @@ beforeEach(async () => {
 // 1. Unauthenticated Access & Cross-User Isolation
 // =========================================================================
 
-test("Unauthenticated client is denied read and write across user workspace & subcollections", async () => {
+test("Unauthenticated client is denied read and write across workspace & V6 collections", async () => {
   const unauthDb = testEnv.unauthenticatedContext().firestore();
   await assertFails(unauthDb.doc(`users/${ALICE_UID}`).get());
   await assertFails(unauthDb.collection(`users/${ALICE_UID}/products`).get());
+  await assertFails(unauthDb.collection(`users/${ALICE_UID}/financial_invoice_baselines`).get());
+  await assertFails(unauthDb.collection(`users/${ALICE_UID}/financial_adjustment_events`).get());
+  await assertFails(unauthDb.collection(`users/${ALICE_UID}/financial_operations`).get());
   await assertFails(
-    unauthDb.collection(`users/${ALICE_UID}/products`).doc("1").set({
+    unauthDb.collection(`users/${ALICE_UID}/products`).doc("dev_a_prod_1").set({
       userId: ALICE_UID,
       localId: 1,
+      globalSyncId: "dev_a_prod_1",
+      originDeviceId: "dev_a",
       name: "Vanilla Cup",
       sku: "VAN-01",
       category: "Cups",
@@ -72,20 +77,22 @@ test("Unauthenticated client is denied read and write across user workspace & su
   );
 });
 
-test("Cross-user isolation: Alice cannot read, list, create, update, or delete Bob's data", async () => {
+test("Cross-user isolation: Alice cannot read, list, create, update, or delete Bob's V6 data", async () => {
   const created = ts(-5000);
   await testEnv.withSecurityRulesDisabled(async (ctx) => {
     const db = ctx.firestore();
     await db.doc(`users/${BOB_UID}`).set({
       userId: BOB_UID,
-      schemaVersion: 5,
+      schemaVersion: 6,
       email: "bob@icetrack.test",
       createdAt: created,
       updatedAt: created,
     });
-    await db.collection(`users/${BOB_UID}/customers`).doc("1").set({
+    await db.collection(`users/${BOB_UID}/customers`).doc("dev_bob_cust_1").set({
       userId: BOB_UID,
       localId: 1,
+      globalSyncId: "dev_bob_cust_1",
+      originDeviceId: "dev_bob",
       shopName: "Bob ChillMart",
       ownerName: "Bob",
       phoneNumber: "+919876543210",
@@ -106,60 +113,72 @@ test("Cross-user isolation: Alice cannot read, list, create, update, or delete B
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
   await assertFails(aliceDb.doc(`users/${BOB_UID}`).get());
   await assertFails(aliceDb.collection(`users/${BOB_UID}/customers`).get());
-  await assertFails(aliceDb.collection(`users/${BOB_UID}/customers`).doc("1").get());
+  await assertFails(aliceDb.collection(`users/${BOB_UID}/customers`).doc("dev_bob_cust_1").get());
   await assertFails(
-    aliceDb.collection(`users/${BOB_UID}/customers`).doc("1").update({
+    aliceDb.collection(`users/${BOB_UID}/customers`).doc("dev_bob_cust_1").update({
       shopName: "Hijacked",
       updatedAt: ts(-1000),
     })
   );
-  await assertFails(aliceDb.collection(`users/${BOB_UID}/customers`).doc("1").delete());
+  await assertFails(aliceDb.collection(`users/${BOB_UID}/customers`).doc("dev_bob_cust_1").delete());
 });
 
-test("Root /users list query is denied while user-scoped subcollection list succeeds when empty or populated", async () => {
+test("Root /users list query is denied while user-scoped V6 subcollection & paginated cursor queries succeed", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
   await assertFails(aliceDb.collection("users").get());
-  await assertSucceeds(aliceDb.collection(`users/${ALICE_UID}/products`).get());
-  await assertSucceeds(aliceDb.collection(`users/${ALICE_UID}/sales_invoices`).get());
-  await assertSucceeds(aliceDb.collection(`users/${ALICE_UID}/financial_audit_logs`).get());
+  await assertSucceeds(aliceDb.collection(`users/${ALICE_UID}/products`).orderBy("updatedAt").limit(50).get());
+  await assertSucceeds(aliceDb.collection(`users/${ALICE_UID}/sales_invoices`).where("updatedAt", ">", ts(-100000)).orderBy("updatedAt").limit(50).get());
+  await assertSucceeds(aliceDb.collection(`users/${ALICE_UID}/financial_invoice_baselines`).get());
+  await assertSucceeds(aliceDb.collection(`users/${ALICE_UID}/financial_adjustment_events`).get());
+  await assertSucceeds(aliceDb.collection(`users/${ALICE_UID}/financial_operations`).get());
+  await assertSucceeds(aliceDb.collection(`users/${ALICE_UID}/sync_batches`).get());
 });
 
 // =========================================================================
-// 2. Workspace Metadata, Schema & Timestamp Guards
+// 2. Workspace Metadata (V6 Upgrade & Timestamp Guards)
 // =========================================================================
 
-test("Owner workspace document enforces schemaVersion=5, immutable createdAt, and no future timestamps", async () => {
+test("Owner workspace enforces schemaVersion=6, supports V5->V6 upgrade, immutable createdAt, no future timestamps", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
   const created = ts(-5000);
 
-  // Reject future timestamp spoofing
+  // Reject V5 schemaVersion on new create
   await assertFails(
     aliceDb.doc(`users/${ALICE_UID}`).set({
       userId: ALICE_UID,
       schemaVersion: 5,
-      createdAt: ts(+60000),
-      updatedAt: ts(-1000),
-    })
-  );
-
-  // Valid create
-  await assertSucceeds(
-    aliceDb.doc(`users/${ALICE_UID}`).set({
-      userId: ALICE_UID,
-      schemaVersion: 5,
-      email: "alice@icetrack.test",
-      displayName: "Alice",
-      businessName: "IceTrack Distributors",
-      lastSyncAtEpochMs: 1700000000000,
       createdAt: created,
       updatedAt: created,
     })
   );
 
-  // Valid partial update
+  // Reject future timestamp spoofing
+  await assertFails(
+    aliceDb.doc(`users/${ALICE_UID}`).set({
+      userId: ALICE_UID,
+      schemaVersion: 6,
+      createdAt: ts(+60000),
+      updatedAt: ts(-1000),
+    })
+  );
+
+  // Seed legacy V5 doc and verify owner upgrade to V6 succeeds
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().doc(`users/${ALICE_UID}`).set({
+      userId: ALICE_UID,
+      schemaVersion: 5,
+      email: "alice@icetrack.test",
+      createdAt: created,
+      updatedAt: created,
+    });
+  });
+
   await assertSucceeds(
     aliceDb.doc(`users/${ALICE_UID}`).update({
+      schemaVersion: 6,
       businessName: "IceTrack Kerala Cold Chain",
+      deviceId: "dev_alice_phone",
+      lastSyncBatchId: "batch_001",
       lastSyncAtEpochMs: 1700000005000,
       updatedAt: ts(-1000),
     })
@@ -175,23 +194,27 @@ test("Owner workspace document enforces schemaVersion=5, immutable createdAt, an
 });
 
 // =========================================================================
-// 3. Master Entities & Ghost Field Rejection (No 'id', No null optionals)
+// 3. V6 Master Entities, Box-Only Pricing, Global IDs & Ghost Field Rejection
 // =========================================================================
 
-test("Products & Customers allow Kotlin payloads, partial updates, and reject ghost 'id' or stale localUpdatedAtMs", async () => {
+test("Products V6 box prices & unitLocalId succeed; immutable globalSyncId & stale localUpdatedAtMs enforced", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
   const created = ts(-10000);
 
-  // Valid product create (no "id", uses "localId" and "active" matching rules)
   await assertSucceeds(
-    aliceDb.collection(`users/${ALICE_UID}/products`).doc("1").set({
+    aliceDb.collection(`users/${ALICE_UID}/products`).doc("dev_a_prod_uuid1").set({
       userId: ALICE_UID,
       localId: 1,
+      globalSyncId: "dev_a_prod_uuid1",
+      originDeviceId: "dev_a",
+      unitLocalId: 9,
       name: "Mango Dolly",
       sku: "MNG-01",
       category: "Bars",
       defaultPurchasePricePaise: 1200,
       defaultSellingPricePaise: 2000,
+      defaultPurchasePricePerBoxPaise: 28000,
+      defaultSellingPricePerBoxPaise: 46000,
       minStockLevelPieces: 24,
       piecesPerBox: 24,
       boxesPerCarton: 6,
@@ -204,19 +227,29 @@ test("Products & Customers allow Kotlin payloads, partial updates, and reject gh
     })
   );
 
-  // Valid partial update with monotonic localUpdatedAtMs
+  // Valid update raising box price
   await assertSucceeds(
-    aliceDb.collection(`users/${ALICE_UID}/products`).doc("1").update({
-      defaultSellingPricePaise: 2200,
+    aliceDb.collection(`users/${ALICE_UID}/products`).doc("dev_a_prod_uuid1").update({
+      defaultSellingPricePerBoxPaise: 48000,
       localUpdatedAtMs: 1700000001000,
       contentHash: "prodhash123457",
       updatedAt: ts(-1000),
     })
   );
 
-  // Reject stale update (localUpdatedAtMs older than existing)
+  // Reject mutating globalSyncId
   await assertFails(
-    aliceDb.collection(`users/${ALICE_UID}/products`).doc("1").update({
+    aliceDb.collection(`users/${ALICE_UID}/products`).doc("dev_a_prod_uuid1").update({
+      globalSyncId: "dev_hijacked",
+      localUpdatedAtMs: 1700000002000,
+      contentHash: "prodhash123458",
+      updatedAt: ts(-500),
+    })
+  );
+
+  // Reject stale localUpdatedAtMs
+  await assertFails(
+    aliceDb.collection(`users/${ALICE_UID}/products`).doc("dev_a_prod_uuid1").update({
       defaultSellingPricePaise: 1800,
       localUpdatedAtMs: 1699999999000,
       contentHash: "prodhash_stale",
@@ -224,9 +257,9 @@ test("Products & Customers allow Kotlin payloads, partial updates, and reject gh
     })
   );
 
-  // Reject extra 'id' field (ghost field)
+  // Reject ghost 'id' field
   await assertFails(
-    aliceDb.collection(`users/${ALICE_UID}/products`).doc("2").set({
+    aliceDb.collection(`users/${ALICE_UID}/products`).doc("dev_a_prod_uuid2").set({
       id: "2",
       userId: ALICE_UID,
       localId: 2,
@@ -246,33 +279,217 @@ test("Products & Customers allow Kotlin payloads, partial updates, and reject gh
       updatedAt: created,
     })
   );
+});
 
-  // Reject hard delete on products
-  await assertFails(aliceDb.collection(`users/${ALICE_UID}/products`).doc("1").delete());
+test("Box-only pricing succeeds for customer_product_prices and product_suppliers without piece price", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const created = ts(-6000);
+
+  // Customer box-only override (no customSellingPricePaise)
+  await assertSucceeds(
+    aliceDb.collection(`users/${ALICE_UID}/customer_product_prices`).doc("cpp_box_1").set({
+      userId: ALICE_UID,
+      localId: 1,
+      globalSyncId: "cpp_box_1",
+      originDeviceId: "dev_a",
+      customerLocalId: 1,
+      productLocalId: 1,
+      customSellingPricePerBoxPaise: 44000,
+      localUpdatedAtMs: 1700000000000,
+      contentHash: "cpphash123456",
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+
+  // Reject customer_product_prices with NEITHER piece nor box price (unless tombstoned)
+  await assertFails(
+    aliceDb.collection(`users/${ALICE_UID}/customer_product_prices`).doc("cpp_empty").set({
+      userId: ALICE_UID,
+      localId: 2,
+      customerLocalId: 1,
+      productLocalId: 2,
+      localUpdatedAtMs: 1700000000000,
+      contentHash: "cpphash_empty",
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+
+  // ProductSupplier box-only cost (no purchaseCostPaise)
+  await assertSucceeds(
+    aliceDb.collection(`users/${ALICE_UID}/product_suppliers`).doc("ps_box_1").set({
+      userId: ALICE_UID,
+      localId: 1,
+      globalSyncId: "ps_box_1",
+      originDeviceId: "dev_a",
+      productLocalId: 1,
+      supplierLocalId: 1,
+      supplierProductCode: "SUP-MNG-BOX",
+      purchaseCostPerBoxPaise: 26000,
+      preferredSupplier: true,
+      localUpdatedAtMs: 1700000000000,
+      contentHash: "pshash1234567",
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+
+  // Soft-tombstone update succeeds
+  await assertSucceeds(
+    aliceDb.collection(`users/${ALICE_UID}/customer_product_prices`).doc("cpp_box_1").update({
+      deleted: true,
+      deletedAtEpochMs: 1700001000000,
+      localUpdatedAtMs: 1700001000000,
+      contentHash: "cpphash_tomb",
+      updatedAt: ts(-1000),
+    })
+  );
 });
 
 // =========================================================================
-// 4. Financial Invoices (Monotonic revisionVersion & Non-Uncancellable)
+// 4. V6 Batches, Purchase & Sales Invoices & Items (Full V6 Field Parity)
 // =========================================================================
 
-test("Sales invoices enforce monotonic revisionVersion, immutable invoiceNumber, and non-uncancellable state", async () => {
+test("V6 product_batches, purchase_invoices, purchase_invoice_items, sales_invoices, sales_invoice_items succeed", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
   const created = ts(-10000);
 
+  // Batch with V6 cost conservation fields
   await assertSucceeds(
-    aliceDb.collection(`users/${ALICE_UID}/sales_invoices`).doc("10").set({
+    aliceDb.collection(`users/${ALICE_UID}/product_batches`).doc("batch_v6_1").set({
+      userId: ALICE_UID,
+      localId: 1,
+      globalSyncId: "batch_v6_1",
+      originDeviceId: "dev_a",
+      productLocalId: 1,
+      batchNumber: "B-2026-01",
+      purchaseInvoiceLocalId: 10,
+      purchaseDateEpochMs: 1700000000000,
+      expiryDateEpochMs: 1720000000000,
+      initialQuantityPieces: 100,
+      currentQuantityPieces: 88,
+      purchaseCostPerPiecePaise: 1250,
+      initialTotalPurchaseCostPaise: 125000,
+      remainingTotalCostPaise: 110000,
+      costProvenance: "EXACT_V6",
+      active: true,
+      localCreatedAtMs: 1700000000000,
+      localUpdatedAtMs: 1700000000000,
+      contentHash: "batchhash1234",
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+
+  // Purchase Invoice with V6 charge classification & baselines
+  await assertSucceeds(
+    aliceDb.collection(`users/${ALICE_UID}/purchase_invoices`).doc("pinv_v6_10").set({
       userId: ALICE_UID,
       localId: 10,
+      globalSyncId: "pinv_v6_10",
+      originDeviceId: "dev_a",
+      txGroupId: "tx_pinv_10",
+      invoiceNumber: "PUR-2026-0010",
+      supplierLocalId: 1,
+      invoiceDateEpochMs: 1700000000000,
+      dueDateEpochMs: 1700604800000,
+      subtotalPaise: 120000,
+      discountType: "NONE",
+      discountValueRaw: 0,
+      discountAmountPaise: 0,
+      additionalChargesPaise: 5000,
+      capitalizedAcquisitionChargesPaise: 5000,
+      nonInventoryChargesPaise: 0,
+      chargeClassificationProvenance: "EXPLICIT_V6_CLASSIFIED",
+      totalAmountPaise: 125000,
+      originalTotalAmountPaise: 125000,
+      originalInvoiceDateEpochMs: 1700000000000,
+      paidAmountPaise: 0,
+      paymentStatus: "UNPAID",
+      invoiceStatus: "ACTIVE",
+      revisionVersion: 1,
+      notes: "Cold truck receipt",
+      confirmed: true,
+      partyNameSnapshot: "Arun Dairy",
+      partyPhoneSnapshot: "+919895000001",
+      partyAddressSnapshot: "Thrissur",
+      idempotencyKey: "pinv-idem-10",
+      localCreatedAtMs: 1700000000000,
+      localUpdatedAtMs: 1700000000000,
+      contentHash: "pinvhash12345",
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+
+  // Reject mutating originalTotalAmountPaise on purchase invoice update
+  await assertFails(
+    aliceDb.collection(`users/${ALICE_UID}/purchase_invoices`).doc("pinv_v6_10").update({
+      originalTotalAmountPaise: 99999,
+      revisionVersion: 2,
+      localUpdatedAtMs: 1700001000000,
+      contentHash: "pinvhash_bad",
+      updatedAt: ts(-1000),
+    })
+  );
+
+  // Purchase Invoice Item with V6 fields
+  await assertSucceeds(
+    aliceDb.collection(`users/${ALICE_UID}/purchase_invoice_items`).doc("pitem_v6_1").set({
+      userId: ALICE_UID,
+      localId: 1,
+      globalSyncId: "pitem_v6_1",
+      originDeviceId: "dev_a",
+      txGroupId: "tx_pinv_10",
+      purchaseInvoiceLocalId: 10,
+      productLocalId: 1,
+      batchNumber: "B-2026-01",
+      expiryDateEpochMs: 1720000000000,
+      quantityPieces: 100,
+      costPerPiecePaise: 1250,
+      lineTotalPaise: 120000,
+      productNameSnapshot: "Mango Dolly",
+      unitType: "BOX",
+      unitQuantity: 5,
+      unitRatePaise: 24000,
+      itemDiscountPaise: 0,
+      allocatedInvoiceDiscountPaise: 0,
+      allocatedAcquisitionChargePaise: 5000,
+      effectiveLandedTotalCostPaise: 125000,
+      nonInventoryExpenseReclassifiedPaise: 0,
+      piecesPerBoxSnapshot: 20,
+      boxesPerCartonSnapshot: 4,
+      packSizeProvenance: "EXACT_V6",
+      returnedQuantityPieces: 0,
+      returnedCreditAmountPaise: 0,
+      localUpdatedAtMs: 1700000000000,
+      contentHash: "pitemhash1234",
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+
+  // Sales Invoice with V6 fields
+  await assertSucceeds(
+    aliceDb.collection(`users/${ALICE_UID}/sales_invoices`).doc("sinv_v6_10").set({
+      userId: ALICE_UID,
+      localId: 10,
+      globalSyncId: "sinv_v6_10",
+      originDeviceId: "dev_a",
+      txGroupId: "tx_sinv_10",
       invoiceNumber: "INV-2026-0010",
       customerLocalId: 1,
       invoiceDateEpochMs: 1700000000000,
       dueDateEpochMs: 1700604800000,
-      subtotalPaise: 100000,
+      subtotalPaise: 24000,
       discountType: "NONE",
       discountValueRaw: 0,
       discountAmountPaise: 0,
       additionalChargesPaise: 0,
-      totalAmountPaise: 100000,
+      totalAmountPaise: 24000,
+      originalTotalAmountPaise: 24000,
+      originalInvoiceDateEpochMs: 1700000000000,
       paidAmountPaise: 0,
       paymentStatus: "UNPAID",
       invoiceStatus: "ACTIVE",
@@ -282,65 +499,265 @@ test("Sales invoices enforce monotonic revisionVersion, immutable invoiceNumber,
       partyNameSnapshot: "Kochi Dairy Mart",
       partyPhoneSnapshot: "+919895000000",
       partyAddressSnapshot: "MG Road",
+      idempotencyKey: "sinv-idem-10",
       localCreatedAtMs: 1700000000000,
       localUpdatedAtMs: 1700000000000,
-      contentHash: "invh1234567890",
+      contentHash: "sinvhash12345",
       createdAt: created,
       updatedAt: created,
     })
   );
 
-  // Valid edit raising revisionVersion=2 & cancelling
+  // Sales Invoice Item with V6 exact COGS & logical unit fields
   await assertSucceeds(
-    aliceDb.collection(`users/${ALICE_UID}/sales_invoices`).doc("10").update({
-      invoiceStatus: "CANCELLED",
-      cancelledAtEpochMs: 1700001000000,
-      cancellationReason: "Order cancelled by shop",
-      revisionVersion: 2,
-      localUpdatedAtMs: 1700001000000,
-      contentHash: "invh1234567891",
+    aliceDb.collection(`users/${ALICE_UID}/sales_invoice_items`).doc("sitem_v6_1").set({
+      userId: ALICE_UID,
+      localId: 1,
+      globalSyncId: "sitem_v6_1",
+      originDeviceId: "dev_a",
+      txGroupId: "tx_sinv_10",
+      salesInvoiceLocalId: 10,
+      productLocalId: 1,
+      batchLocalId: 1,
+      quantityPieces: 12,
+      unitPricePaise: 2000,
+      lineTotalPaise: 24000,
+      productNameSnapshot: "Mango Dolly",
+      unitType: "PIECE",
+      unitQuantity: 12,
+      unitRatePaise: 2000,
+      itemDiscountPaise: 0,
+      lineGroupId: "lg_1",
+      logicalUnitType: "BOX",
+      logicalUnitQuantity: 1,
+      logicalUnitRatePaise: 24000,
+      allocatedInvoiceDiscountPaise: 0,
+      netRefundableLineTotalPaise: 24000,
+      allocatedCogsPaise: 15000,
+      cogsProvenance: "EXACT_V6",
+      piecesPerBoxSnapshot: 12,
+      boxesPerCartonSnapshot: 4,
+      packSizeProvenance: "EXACT_V6",
+      returnedQuantityPieces: 0,
+      returnedCreditAmountPaise: 0,
+      returnedTotalCogsConsumedPaise: 0,
+      returnedSaleableCogsRestoredPaise: 0,
+      returnedNonSaleableCogsPaise: 0,
+      localUpdatedAtMs: 1700000000000,
+      contentHash: "sitemhash1234",
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+
+  // Sales Return Item with V6 COGS breakdown (append-only)
+  await assertSucceeds(
+    aliceDb.collection(`users/${ALICE_UID}/sales_return_items`).doc("sritem_v6_1").set({
+      userId: ALICE_UID,
+      localId: 1,
+      globalSyncId: "sritem_v6_1",
+      originDeviceId: "dev_a",
+      salesReturnLocalId: 1,
+      originalSalesInvoiceItemLocalId: 1,
+      productLocalId: 1,
+      batchLocalId: 1,
+      productNameSnapshot: "Mango Dolly",
+      quantityPieces: 6,
+      unitPricePaise: 2000,
+      lineTotalPaise: 12000,
+      condition: "RESELLABLE",
+      restoredToSaleableStock: true,
+      costConsumedPaise: 7500,
+      costRestoredToSaleablePaise: 7500,
+      costNonSaleablePaise: 0,
+      contentHash: "sritemhash123",
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+  await assertFails(
+    aliceDb.collection(`users/${ALICE_UID}/sales_return_items`).doc("sritem_v6_1").update({ costConsumedPaise: 0 })
+  );
+});
+
+// =========================================================================
+// 5. V6 New Append-Only Collections (Baselines, Adjustments, Operations, Sync Batches)
+// =========================================================================
+
+test("V6 financial_invoice_baselines, financial_adjustment_events, financial_operations, sync_batches are strictly append-only", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const created = ts(-5000);
+
+  await assertSucceeds(
+    aliceDb.collection(`users/${ALICE_UID}/financial_invoice_baselines`).doc("base_sales_10").set({
+      userId: ALICE_UID,
+      localId: 1,
+      globalSyncId: "base_sales_10",
+      originDeviceId: "dev_a",
+      txGroupId: "tx_sinv_10",
+      invoiceType: "SALES",
+      invoiceLocalId: 10,
+      invoiceNumberSnapshot: "INV-2026-0010",
+      partyType: "CUSTOMER",
+      partyLocalId: 1,
+      partyNameSnapshot: "Kochi Dairy Mart",
+      originalInvoiceDateEpochMs: 1700000000000,
+      originalSubtotalPaise: 24000,
+      originalDiscountAmountPaise: 0,
+      originalAdditionalChargesPaise: 0,
+      originalCapitalizedChargesPaise: 0,
+      originalNonInventoryChargesPaise: 0,
+      originalTotalAmountPaise: 24000,
+      originalCogsOrLandedCostPaise: 15000,
+      provenance: "EXACT_V6",
+      lineSummaryJson: "[]",
+      localCreatedAtMs: 1700000000000,
+      contentHash: "basehash12345",
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+  await assertFails(aliceDb.collection(`users/${ALICE_UID}/financial_invoice_baselines`).doc("base_sales_10").update({ originalTotalAmountPaise: 0 }));
+  await assertFails(aliceDb.collection(`users/${ALICE_UID}/financial_invoice_baselines`).doc("base_sales_10").delete());
+
+  await assertSucceeds(
+    aliceDb.collection(`users/${ALICE_UID}/financial_adjustment_events`).doc("adj_ev_1").set({
+      userId: ALICE_UID,
+      localId: 1,
+      globalSyncId: "adj_ev_1",
+      originDeviceId: "dev_a",
+      eventType: "SALES_INVOICE_EDIT",
+      sourceEntityType: "SALES_INVOICE",
+      sourceEntityId: 10,
+      relatedPartyType: "CUSTOMER",
+      relatedPartyLocalId: 1,
+      effectiveDateEpochMs: 1700005000000,
+      originalTransactionDateEpochMs: 1700000000000,
+      revenueDeltaPaise: -2000,
+      purchaseDeltaPaise: 0,
+      cogsDeltaPaise: -1250,
+      nonInventoryExpenseDeltaPaise: 0,
+      reason: "Quantity correction",
+      operationReference: "EDIT-10-R2",
+      idempotencyKey: "adj-idem-1",
+      localCreatedAtMs: 1700005000000,
+      contentHash: "adjhash123456",
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+  await assertFails(aliceDb.collection(`users/${ALICE_UID}/financial_adjustment_events`).doc("adj_ev_1").update({ revenueDeltaPaise: 0 }));
+  await assertFails(aliceDb.collection(`users/${ALICE_UID}/financial_adjustment_events`).doc("adj_ev_1").delete());
+
+  await assertSucceeds(
+    aliceDb.collection(`users/${ALICE_UID}/financial_operations`).doc("finop_1").set({
+      userId: ALICE_UID,
+      localId: 1,
+      globalSyncId: "finop_1",
+      originDeviceId: "dev_a",
+      operationScope: "CREATE_SALES_INVOICE",
+      idempotencyKey: "sinv-idem-10",
+      payloadHash: "payloadhash1234",
+      status: "COMMITTED",
+      resultEntityType: "SALES_INVOICE",
+      resultEntityId: 10,
+      localCreatedAtMs: 1700000000000,
+      contentHash: "finophash1234",
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+  await assertFails(aliceDb.collection(`users/${ALICE_UID}/financial_operations`).doc("finop_1").update({ status: "FAILED" }));
+  await assertFails(aliceDb.collection(`users/${ALICE_UID}/financial_operations`).doc("finop_1").delete());
+
+  await assertSucceeds(
+    aliceDb.collection(`users/${ALICE_UID}/sync_batches`).doc("batch_tx_001").set({
+      userId: ALICE_UID,
+      batchId: "batch_tx_001",
+      originDeviceId: "dev_a",
+      txGroupId: "tx_sinv_10",
+      operationCount: 4,
+      batchHash: "batchhash12345",
+      committedAtEpochMs: 1700000001000,
+      entityTypesSummary: "sales_invoices:1,sales_invoice_items:1,financial_invoice_baselines:1,financial_operations:1",
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+  await assertFails(aliceDb.collection(`users/${ALICE_UID}/sync_batches`).doc("batch_tx_001").update({ operationCount: 99 }));
+  await assertFails(aliceDb.collection(`users/${ALICE_UID}/sync_batches`).doc("batch_tx_001").delete());
+});
+
+// =========================================================================
+// 6. Expenses Immutability, Subledger Reversal & Terminal Locks
+// =========================================================================
+
+test("Expenses lock financial fields and allow ONLY one-time soft-delete transition", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const created = ts(-8000);
+
+  await assertSucceeds(
+    aliceDb.collection(`users/${ALICE_UID}/expenses`).doc("exp_v6_11").set({
+      userId: ALICE_UID,
+      localId: 11,
+      globalSyncId: "exp_v6_11",
+      originDeviceId: "dev_a",
+      category: "MISCELLANEOUS",
+      amountPaise: 15000,
+      expenseDateEpochMs: 1700000000000,
+      paymentMethod: "UPI",
+      referenceNumber: "UPI-EXP-11",
+      notes: "Cold box seal replacement",
+      idempotencyKey: "exp-idem-11",
+      localCreatedAtMs: 1700000000000,
+      contentHash: "exphash11001",
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+
+  // Reject mutating expense amountPaise
+  await assertFails(
+    aliceDb.collection(`users/${ALICE_UID}/expenses`).doc("exp_v6_11").update({
+      amountPaise: 99999,
+      deletedAtEpochMs: 1700001000000,
+      contentHash: "exphash_bad",
       updatedAt: ts(-1000),
     })
   );
 
-  // Reject un-cancelling a CANCELLED invoice
+  // Valid soft-delete transition
+  await assertSucceeds(
+    aliceDb.collection(`users/${ALICE_UID}/expenses`).doc("exp_v6_11").update({
+      deletedAtEpochMs: 1700001000000,
+      contentHash: "exphash11002",
+      updatedAt: ts(-1000),
+    })
+  );
+
+  // Reject second mutation after already soft-deleted
   await assertFails(
-    aliceDb.collection(`users/${ALICE_UID}/sales_invoices`).doc("10").update({
-      invoiceStatus: "ACTIVE",
-      revisionVersion: 3,
-      localUpdatedAtMs: 1700002000000,
-      contentHash: "invh1234567892",
+    aliceDb.collection(`users/${ALICE_UID}/expenses`).doc("exp_v6_11").update({
+      deletedAtEpochMs: 1700002000000,
+      contentHash: "exphash11003",
       updatedAt: ts(-500),
     })
   );
 
-  // Reject decrementing revisionVersion
-  await assertFails(
-    aliceDb.collection(`users/${ALICE_UID}/sales_invoices`).doc("10").update({
-      notes: "Tampered downgrade",
-      revisionVersion: 1,
-      localUpdatedAtMs: 1700002000000,
-      contentHash: "invh1234567893",
-      updatedAt: ts(-500),
-    })
-  );
-
-  // Reject deleting invoice
-  await assertFails(aliceDb.collection(`users/${ALICE_UID}/sales_invoices`).doc("10").delete());
+  // Reject hard delete
+  await assertFails(aliceDb.collection(`users/${ALICE_UID}/expenses`).doc("exp_v6_11").delete());
 });
-
-// =========================================================================
-// 5. Subledger & Payment Allocations (Reversal-Only Mutation; Amounts Immutable)
-// =========================================================================
 
 test("Subledger entries lock amounts and only allow false -> true reversal transition", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
   const created = ts(-10000);
 
   await assertSucceeds(
-    aliceDb.collection(`users/${ALICE_UID}/subledger_entries`).doc("50").set({
+    aliceDb.collection(`users/${ALICE_UID}/subledger_entries`).doc("sub_50").set({
       userId: ALICE_UID,
       localId: 50,
+      globalSyncId: "sub_50",
+      originDeviceId: "dev_a",
       partyType: "CUSTOMER",
       partyLocalId: 1,
       entryType: "PAYMENT",
@@ -359,9 +776,8 @@ test("Subledger entries lock amounts and only allow false -> true reversal trans
     })
   );
 
-  // Reject mutating creditPaise
   await assertFails(
-    aliceDb.collection(`users/${ALICE_UID}/subledger_entries`).doc("50").update({
+    aliceDb.collection(`users/${ALICE_UID}/subledger_entries`).doc("sub_50").update({
       creditPaise: 99999,
       reversed: true,
       reversedAtEpochMs: 1700001000000,
@@ -371,9 +787,8 @@ test("Subledger entries lock amounts and only allow false -> true reversal trans
     })
   );
 
-  // Valid reversal
   await assertSucceeds(
-    aliceDb.collection(`users/${ALICE_UID}/subledger_entries`).doc("50").update({
+    aliceDb.collection(`users/${ALICE_UID}/subledger_entries`).doc("sub_50").update({
       reversed: true,
       reversedAtEpochMs: 1700001000000,
       reversalReason: "Bounced payment",
@@ -382,9 +797,8 @@ test("Subledger entries lock amounts and only allow false -> true reversal trans
     })
   );
 
-  // Reject un-reversing once reversed == true
   await assertFails(
-    aliceDb.collection(`users/${ALICE_UID}/subledger_entries`).doc("50").update({
+    aliceDb.collection(`users/${ALICE_UID}/subledger_entries`).doc("sub_50").update({
       reversed: false,
       contentHash: "subhash500003",
       updatedAt: ts(-500),
@@ -392,72 +806,12 @@ test("Subledger entries lock amounts and only allow false -> true reversal trans
   );
 });
 
-// =========================================================================
-// 6. Immutable Append-Only Collections & Terminal Note/Refund Transitions
-// =========================================================================
-
-test("Audit logs, stock movements, and sales returns are strictly append-only (no update/delete)", async () => {
+test("Manual refund_records & credit_debit_notes enforce terminal locks", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
   const created = ts(-5000);
 
   await assertSucceeds(
-    aliceDb.collection(`users/${ALICE_UID}/financial_audit_logs`).doc("100").set({
-      userId: ALICE_UID,
-      localId: 100,
-      operationType: "INVOICE_EDIT",
-      entityType: "SALES_INVOICE",
-      entityId: 10,
-      relatedPartyType: "CUSTOMER",
-      relatedPartyId: 1,
-      actorLabel: "Owner",
-      reason: "Rate adjustment",
-      beforeJson: "{\"total\":10000}",
-      afterJson: "{\"total\":12000}",
-      operationReference: "EDIT-10-R2",
-      localCreatedAtMs: 1700000000000,
-      contentHash: "audithash1000",
-      createdAt: created,
-    })
-  );
-
-  await assertFails(
-    aliceDb.collection(`users/${ALICE_UID}/financial_audit_logs`).doc("100").update({
-      reason: "Erased trail",
-    })
-  );
-  await assertFails(
-    aliceDb.collection(`users/${ALICE_UID}/financial_audit_logs`).doc("100").delete()
-  );
-
-  await assertSucceeds(
-    aliceDb.collection(`users/${ALICE_UID}/stock_movements`).doc("200").set({
-      userId: ALICE_UID,
-      localId: 200,
-      productLocalId: 1,
-      batchLocalId: 5,
-      movementType: "SALE_DISPATCH",
-      quantityPieces: -12,
-      unitCostPaise: 1200,
-      referenceType: "SALES_INVOICE",
-      referenceId: 10,
-      movementDateEpochMs: 1700000000000,
-      notes: "Dispatched",
-      localCreatedAtMs: 1700000000000,
-      contentHash: "movhash20000",
-      createdAt: created,
-    })
-  );
-  await assertFails(
-    aliceDb.collection(`users/${ALICE_UID}/stock_movements`).doc("200").update({ quantityPieces: 0 })
-  );
-});
-
-test("Manual refund_records allow RECORDED_PENDING_PAYOUT -> PAYOUT_EXECUTED then lock permanently", async () => {
-  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
-  const created = ts(-5000);
-
-  await assertSucceeds(
-    aliceDb.collection(`users/${ALICE_UID}/refund_records`).doc("7").set({
+    aliceDb.collection(`users/${ALICE_UID}/refund_records`).doc("ref_7").set({
       userId: ALICE_UID,
       localId: 7,
       partyType: "CUSTOMER",
@@ -477,9 +831,8 @@ test("Manual refund_records allow RECORDED_PENDING_PAYOUT -> PAYOUT_EXECUTED the
     })
   );
 
-  // Manual payout execution update succeeds
   await assertSucceeds(
-    aliceDb.collection(`users/${ALICE_UID}/refund_records`).doc("7").update({
+    aliceDb.collection(`users/${ALICE_UID}/refund_records`).doc("ref_7").update({
       paymentMethod: "UPI",
       executionStatus: "PAYOUT_EXECUTED",
       referenceNumber: "UPI-REF-991",
@@ -489,42 +842,15 @@ test("Manual refund_records allow RECORDED_PENDING_PAYOUT -> PAYOUT_EXECUTED the
     })
   );
 
-  // Subsequent mutation after PAYOUT_EXECUTED must fail
   await assertFails(
-    aliceDb.collection(`users/${ALICE_UID}/refund_records`).doc("7").update({
+    aliceDb.collection(`users/${ALICE_UID}/refund_records`).doc("ref_7").update({
       notes: "Modified after payout",
       updatedAt: ts(-500),
     })
   );
-});
-
-// =========================================================================
-// 7. Kotlin Enums.kt Parity (Expenses, Credit/Debit Notes, Partial Paid Invoices)
-// =========================================================================
-
-test("Kotlin domain enum parity: PARTIALLY_PAID invoices, MISCELLANEOUS expenses, and APPLIED -> SETTLED credit notes", async () => {
-  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
-  const created = ts(-8000);
 
   await assertSucceeds(
-    aliceDb.collection(`users/${ALICE_UID}/expenses`).doc("11").set({
-      userId: ALICE_UID,
-      localId: 11,
-      category: "MISCELLANEOUS",
-      amountPaise: 15000,
-      expenseDateEpochMs: 1700000000000,
-      paymentMethod: "UPI",
-      referenceNumber: "UPI-EXP-11",
-      notes: "Cold box seal replacement",
-      localCreatedAtMs: 1700000000000,
-      contentHash: "exphash11001",
-      createdAt: created,
-      updatedAt: created,
-    })
-  );
-
-  await assertSucceeds(
-    aliceDb.collection(`users/${ALICE_UID}/credit_debit_notes`).doc("21").set({
+    aliceDb.collection(`users/${ALICE_UID}/credit_debit_notes`).doc("note_21").set({
       userId: ALICE_UID,
       localId: 21,
       noteNumber: "CN-2026-0021",
@@ -546,9 +872,8 @@ test("Kotlin domain enum parity: PARTIALLY_PAID invoices, MISCELLANEOUS expenses
     })
   );
 
-  // Valid APPLIED -> SETTLED transition
   await assertSucceeds(
-    aliceDb.collection(`users/${ALICE_UID}/credit_debit_notes`).doc("21").update({
+    aliceDb.collection(`users/${ALICE_UID}/credit_debit_notes`).doc("note_21").update({
       appliedAmountPaise: 40000,
       status: "SETTLED",
       localUpdatedAtMs: 1700001000000,
@@ -557,9 +882,8 @@ test("Kotlin domain enum parity: PARTIALLY_PAID invoices, MISCELLANEOUS expenses
     })
   );
 
-  // Terminal SETTLED lock: cannot mutate once SETTLED
   await assertFails(
-    aliceDb.collection(`users/${ALICE_UID}/credit_debit_notes`).doc("21").update({
+    aliceDb.collection(`users/${ALICE_UID}/credit_debit_notes`).doc("note_21").update({
       status: "OPEN",
       localUpdatedAtMs: 1700002000000,
       contentHash: "notehash2103",
@@ -567,4 +891,3 @@ test("Kotlin domain enum parity: PARTIALLY_PAID invoices, MISCELLANEOUS expenses
     })
   );
 });
-

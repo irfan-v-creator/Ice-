@@ -303,12 +303,16 @@ class SignOutCoordinator(
       )
     )
 
+    // Cooperatively abort any active cloud sync network IO before freezing & draining DB mutations
+    session.cloudSyncRepo.abortInFlightSyncForSignOut()
+
     val drainResult = session.mutationGate.freezeAndDrain(
       isDbInTransaction = { session.database.inTransaction() || session.syncDatabase.inTransaction() },
       timeoutMs = drainTimeoutMs
     )
     if (drainResult is DrainResult.TimedOut) {
       session.mutationGate.unfreezeIfSafe()
+      session.cloudSyncRepo.resetSignOutAbortFlag()
       val failPrompt = SignOutUiPrompt(
         uid = session.uid,
         uidHash = session.uidHash,
@@ -350,6 +354,7 @@ class SignOutCoordinator(
 
   suspend fun cancelPendingSignOut(session: ActiveUserSession) {
     session.mutationGate.unfreezeIfSafe()
+    session.cloudSyncRepo.resetSignOutAbortFlag()
   }
 
   suspend fun performSafeNormalShutdown(
@@ -483,7 +488,8 @@ class SignOutCoordinator(
       )
     )
 
-    // 2. Ensure mutations frozen & drained safely
+    // 2. Cooperatively abort in-flight sync and ensure mutations frozen & drained safely
+    session.cloudSyncRepo.abortInFlightSyncForSignOut()
     val drainRes = session.mutationGate.freezeAndDrain(
       isDbInTransaction = { session.database.inTransaction() || session.syncDatabase.inTransaction() },
       timeoutMs = drainTimeoutMs

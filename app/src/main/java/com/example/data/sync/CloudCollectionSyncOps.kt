@@ -13,12 +13,16 @@ internal data class LocalSyncRow(
   val fields: Map<String, Any>,
   val contentHash: String,
   val localUpdatedAtMs: Long,
-  val revisionVersion: Int
+  val revisionVersion: Int,
+  val txGroupId: String = "",
+  val naturalUniqueKey: String? = null
 )
 
 internal class SyncCollectionSpec(
   val collectionName: String,
   val appendOnly: Boolean,
+  val supportsDeletion: Boolean = false,
+  val isFinancialAggregate: Boolean = false,
   val immutableUpdateKeys: Set<String>,
   val loadLocalRows: suspend (uid: String, db: IceTrackDatabase, nowMs: Long) -> List<LocalSyncRow>,
   val canUpdateRemote: (localFields: Map<String, Any>, remoteData: Map<String, Any?>) -> Boolean = { _, _ -> true },
@@ -27,17 +31,42 @@ internal class SyncCollectionSpec(
     (it["localUpdatedAtMs"] as? Number)?.toLong()
       ?: (it["localCreatedAtMs"] as? Number)?.toLong()
       ?: 0L
-  }
+  },
+  val extractNaturalUniqueKey: (Map<String, Any?>) -> String? = { null }
 ) {
   companion object {
+    private val IMMUTABLE_IDENTITY_KEYS = setOf("globalSyncId", "originDeviceId")
+
     private fun sanitizedKey(raw: String): String =
-      raw.trim().replace(Regex("[^a-zA-Z0-9_\\-]"), "_").ifBlank { "default" }.take(128)
+      SyncIdentityGenerator.sanitizeDocId(raw)
+
+    fun isFinancialCollection(collectionName: String): Boolean = collectionName in setOf(
+      "purchase_invoices",
+      "purchase_invoice_items",
+      "sales_invoices",
+      "sales_invoice_items",
+      "product_batches",
+      "stock_movements",
+      "subledger_entries",
+      "payment_allocations",
+      "sales_returns",
+      "sales_return_items",
+      "purchase_returns",
+      "purchase_return_items",
+      "credit_debit_notes",
+      "refund_records",
+      "expenses",
+      "financial_audit_logs",
+      "financial_invoice_baselines",
+      "financial_adjustment_events",
+      "financial_operations"
+    )
 
     fun buildAllSpecs(): List<SyncCollectionSpec> = listOf(
       SyncCollectionSpec(
         collectionName = "products",
         appendOnly = false,
-        immutableUpdateKeys = setOf("userId", "localId", "localCreatedAtMs"),
+        immutableUpdateKeys = setOf("userId", "localId", "localCreatedAtMs") + IMMUTABLE_IDENTITY_KEYS,
         loadLocalRows = { uid, db, now ->
           val unitsByProduct = db.productUnitDao().getAllSync().associateBy { it.productId }
           db.productDao().getAllIncludingArchivedSync().map { p ->
@@ -50,7 +79,9 @@ internal class SyncCollectionSpec(
               fields = fields,
               contentHash = hash,
               localUpdatedAtMs = (fields["localUpdatedAtMs"] as Number).toLong(),
-              revisionVersion = 1
+              revisionVersion = 1,
+              txGroupId = "master_product_${p.id}",
+              naturalUniqueKey = p.sku.trim().lowercase().takeIf { it.isNotBlank() }?.let { "sku:$it" }
             )
           }
         },
@@ -58,12 +89,13 @@ internal class SyncCollectionSpec(
           val localUpd = (local["localUpdatedAtMs"] as? Number)?.toLong() ?: 0L
           val remoteUpd = (remote["localUpdatedAtMs"] as? Number)?.toLong() ?: 0L
           localUpd >= remoteUpd
-        }
+        },
+        extractNaturalUniqueKey = { (it["sku"] as? String)?.trim()?.lowercase()?.takeIf { s -> s.isNotBlank() }?.let { s -> "sku:$s" } }
       ),
       SyncCollectionSpec(
         collectionName = "suppliers",
         appendOnly = false,
-        immutableUpdateKeys = setOf("userId", "localId", "localCreatedAtMs"),
+        immutableUpdateKeys = setOf("userId", "localId", "localCreatedAtMs") + IMMUTABLE_IDENTITY_KEYS,
         loadLocalRows = { uid, db, now ->
           db.supplierDao().getAllIncludingArchivedSync().map { s ->
             val (fields, hash) = FirestoreSyncMappers.toSupplierFields(uid, s, now)
@@ -75,7 +107,8 @@ internal class SyncCollectionSpec(
               fields = fields,
               contentHash = hash,
               localUpdatedAtMs = (fields["localUpdatedAtMs"] as Number).toLong(),
-              revisionVersion = 1
+              revisionVersion = 1,
+              txGroupId = "master_supplier_${s.id}"
             )
           }
         },
@@ -88,7 +121,7 @@ internal class SyncCollectionSpec(
       SyncCollectionSpec(
         collectionName = "customers",
         appendOnly = false,
-        immutableUpdateKeys = setOf("userId", "localId", "localCreatedAtMs"),
+        immutableUpdateKeys = setOf("userId", "localId", "localCreatedAtMs") + IMMUTABLE_IDENTITY_KEYS,
         loadLocalRows = { uid, db, now ->
           db.customerDao().getAllIncludingArchivedSync().map { c ->
             val (fields, hash) = FirestoreSyncMappers.toCustomerFields(uid, c, now)
@@ -100,7 +133,8 @@ internal class SyncCollectionSpec(
               fields = fields,
               contentHash = hash,
               localUpdatedAtMs = (fields["localUpdatedAtMs"] as Number).toLong(),
-              revisionVersion = 1
+              revisionVersion = 1,
+              txGroupId = "master_customer_${c.id}"
             )
           }
         },
@@ -113,7 +147,8 @@ internal class SyncCollectionSpec(
       SyncCollectionSpec(
         collectionName = "customer_product_prices",
         appendOnly = false,
-        immutableUpdateKeys = setOf("userId", "localId"),
+        supportsDeletion = true,
+        immutableUpdateKeys = setOf("userId", "localId", "customerLocalId", "productLocalId") + IMMUTABLE_IDENTITY_KEYS,
         loadLocalRows = { uid, db, now ->
           db.customerProductPriceDao().getAllSync().map { cp ->
             val (fields, hash) = FirestoreSyncMappers.toCustomerPriceFields(uid, cp, now)
@@ -125,7 +160,8 @@ internal class SyncCollectionSpec(
               fields = fields,
               contentHash = hash,
               localUpdatedAtMs = now,
-              revisionVersion = 1
+              revisionVersion = 1,
+              txGroupId = "master_customer_${cp.customerId}"
             )
           }
         }
@@ -133,7 +169,8 @@ internal class SyncCollectionSpec(
       SyncCollectionSpec(
         collectionName = "product_suppliers",
         appendOnly = false,
-        immutableUpdateKeys = setOf("userId", "localId"),
+        supportsDeletion = true,
+        immutableUpdateKeys = setOf("userId", "localId", "productLocalId", "supplierLocalId") + IMMUTABLE_IDENTITY_KEYS,
         loadLocalRows = { uid, db, now ->
           db.productSupplierDao().getAllSync().map { ps ->
             val (fields, hash) = FirestoreSyncMappers.toProductSupplierFields(uid, ps, now)
@@ -145,7 +182,8 @@ internal class SyncCollectionSpec(
               fields = fields,
               contentHash = hash,
               localUpdatedAtMs = now,
-              revisionVersion = 1
+              revisionVersion = 1,
+              txGroupId = "master_product_${ps.productId}"
             )
           }
         }
@@ -153,10 +191,12 @@ internal class SyncCollectionSpec(
       SyncCollectionSpec(
         collectionName = "product_batches",
         appendOnly = false,
-        immutableUpdateKeys = setOf("userId", "localId", "productLocalId", "purchaseInvoiceLocalId", "purchaseDateEpochMs", "localCreatedAtMs"),
+        isFinancialAggregate = true,
+        immutableUpdateKeys = setOf("userId", "localId", "productLocalId", "purchaseInvoiceLocalId", "purchaseDateEpochMs", "localCreatedAtMs") + IMMUTABLE_IDENTITY_KEYS,
         loadLocalRows = { uid, db, now ->
           db.productBatchDao().getAllBatchesSync().map { b ->
             val (fields, hash) = FirestoreSyncMappers.toBatchFields(uid, b, now)
+            val txGroup = if (b.purchaseInvoiceId != null) "tx_pinv_${b.purchaseInvoiceId}" else "tx_batch_${b.id}"
             LocalSyncRow(
               localKey = b.id.toString(),
               localId = b.id,
@@ -165,7 +205,8 @@ internal class SyncCollectionSpec(
               fields = fields,
               contentHash = hash,
               localUpdatedAtMs = (fields["localUpdatedAtMs"] as Number).toLong(),
-              revisionVersion = 1
+              revisionVersion = 1,
+              txGroupId = txGroup
             )
           }
         },
@@ -179,10 +220,18 @@ internal class SyncCollectionSpec(
       SyncCollectionSpec(
         collectionName = "stock_movements",
         appendOnly = true,
+        isFinancialAggregate = true,
         immutableUpdateKeys = emptySet(),
         loadLocalRows = { uid, db, _ ->
           db.stockMovementDao().getAllSync().map { m ->
             val (fields, hash) = FirestoreSyncMappers.toStockMovementFields(uid, m)
+            val txGroup = when (m.referenceType) {
+              "SALES_INVOICE" -> "tx_sinv_${m.referenceId}"
+              "PURCHASE_INVOICE" -> "tx_pinv_${m.referenceId}"
+              "SALES_RETURN" -> "tx_sret_${m.referenceId}"
+              "PURCHASE_RETURN" -> "tx_pret_${m.referenceId}"
+              else -> "tx_stock_${m.id}"
+            }
             LocalSyncRow(
               localKey = m.id.toString(),
               localId = m.id,
@@ -191,7 +240,8 @@ internal class SyncCollectionSpec(
               fields = fields,
               contentHash = hash,
               localUpdatedAtMs = m.createdAt,
-              revisionVersion = 1
+              revisionVersion = 1,
+              txGroupId = txGroup
             )
           }
         }
@@ -199,7 +249,11 @@ internal class SyncCollectionSpec(
       SyncCollectionSpec(
         collectionName = "purchase_invoices",
         appendOnly = false,
-        immutableUpdateKeys = setOf("userId", "localId", "invoiceNumber", "localCreatedAtMs"),
+        isFinancialAggregate = true,
+        immutableUpdateKeys = setOf(
+          "userId", "localId", "invoiceNumber", "originalTotalAmountPaise",
+          "originalInvoiceDateEpochMs", "localCreatedAtMs"
+        ) + IMMUTABLE_IDENTITY_KEYS,
         loadLocalRows = { uid, db, _ ->
           db.purchaseInvoiceDao().getAllSync().map { inv ->
             val (fields, hash) = FirestoreSyncMappers.toPurchaseInvoiceFields(uid, inv)
@@ -211,7 +265,10 @@ internal class SyncCollectionSpec(
               fields = fields,
               contentHash = hash,
               localUpdatedAtMs = (fields["localUpdatedAtMs"] as Number).toLong(),
-              revisionVersion = inv.revisionVersion
+              revisionVersion = inv.revisionVersion,
+              txGroupId = "tx_pinv_${inv.id}",
+              naturalUniqueKey = inv.idempotencyKey?.takeIf { it.isNotBlank() }?.let { "idem:$it" }
+                ?: "pinv:${inv.invoiceNumber.trim().lowercase()}"
             )
           }
         },
@@ -223,12 +280,18 @@ internal class SyncCollectionSpec(
           val remoteStatus = remote["invoiceStatus"] as? String
           val localStatus = local["invoiceStatus"] as? String
           localRev >= remoteRev && localUpd >= remoteUpd && (remoteStatus != "CANCELLED" || localStatus == "CANCELLED")
+        },
+        extractNaturalUniqueKey = { data ->
+          (data["idempotencyKey"] as? String)?.takeIf { it.isNotBlank() }?.let { "idem:$it" }
+            ?: (data["invoiceNumber"] as? String)?.trim()?.lowercase()?.takeIf { it.isNotBlank() }?.let { "pinv:$it" }
         }
       ),
       SyncCollectionSpec(
         collectionName = "purchase_invoice_items",
         appendOnly = false,
-        immutableUpdateKeys = setOf("userId", "localId"),
+        supportsDeletion = true,
+        isFinancialAggregate = true,
+        immutableUpdateKeys = setOf("userId", "localId", "purchaseInvoiceLocalId") + IMMUTABLE_IDENTITY_KEYS,
         loadLocalRows = { uid, db, now ->
           db.purchaseInvoiceItemDao().getAllItemsSync().map { item ->
             val (fields, hash) = FirestoreSyncMappers.toPurchaseInvoiceItemFields(uid, item, now)
@@ -240,7 +303,8 @@ internal class SyncCollectionSpec(
               fields = fields,
               contentHash = hash,
               localUpdatedAtMs = now,
-              revisionVersion = 1
+              revisionVersion = 1,
+              txGroupId = "tx_pinv_${item.purchaseInvoiceId}"
             )
           }
         }
@@ -248,7 +312,11 @@ internal class SyncCollectionSpec(
       SyncCollectionSpec(
         collectionName = "sales_invoices",
         appendOnly = false,
-        immutableUpdateKeys = setOf("userId", "localId", "invoiceNumber", "localCreatedAtMs"),
+        isFinancialAggregate = true,
+        immutableUpdateKeys = setOf(
+          "userId", "localId", "invoiceNumber", "originalTotalAmountPaise",
+          "originalInvoiceDateEpochMs", "localCreatedAtMs"
+        ) + IMMUTABLE_IDENTITY_KEYS,
         loadLocalRows = { uid, db, _ ->
           db.salesInvoiceDao().getAllSync().map { inv ->
             val (fields, hash) = FirestoreSyncMappers.toSalesInvoiceFields(uid, inv)
@@ -260,7 +328,10 @@ internal class SyncCollectionSpec(
               fields = fields,
               contentHash = hash,
               localUpdatedAtMs = (fields["localUpdatedAtMs"] as Number).toLong(),
-              revisionVersion = inv.revisionVersion
+              revisionVersion = inv.revisionVersion,
+              txGroupId = "tx_sinv_${inv.id}",
+              naturalUniqueKey = inv.idempotencyKey?.takeIf { it.isNotBlank() }?.let { "idem:$it" }
+                ?: "sinv:${inv.invoiceNumber.trim().lowercase()}"
             )
           }
         },
@@ -272,12 +343,18 @@ internal class SyncCollectionSpec(
           val remoteStatus = remote["invoiceStatus"] as? String
           val localStatus = local["invoiceStatus"] as? String
           localRev >= remoteRev && localUpd >= remoteUpd && (remoteStatus != "CANCELLED" || localStatus == "CANCELLED")
+        },
+        extractNaturalUniqueKey = { data ->
+          (data["idempotencyKey"] as? String)?.takeIf { it.isNotBlank() }?.let { "idem:$it" }
+            ?: (data["invoiceNumber"] as? String)?.trim()?.lowercase()?.takeIf { it.isNotBlank() }?.let { "sinv:$it" }
         }
       ),
       SyncCollectionSpec(
         collectionName = "sales_invoice_items",
         appendOnly = false,
-        immutableUpdateKeys = setOf("userId", "localId"),
+        supportsDeletion = true,
+        isFinancialAggregate = true,
+        immutableUpdateKeys = setOf("userId", "localId", "salesInvoiceLocalId") + IMMUTABLE_IDENTITY_KEYS,
         loadLocalRows = { uid, db, now ->
           db.salesInvoiceItemDao().getAllItemsSync().map { item ->
             val (fields, hash) = FirestoreSyncMappers.toSalesInvoiceItemFields(uid, item, now)
@@ -289,7 +366,8 @@ internal class SyncCollectionSpec(
               fields = fields,
               contentHash = hash,
               localUpdatedAtMs = now,
-              revisionVersion = 1
+              revisionVersion = 1,
+              txGroupId = "tx_sinv_${item.salesInvoiceId}"
             )
           }
         }
@@ -297,14 +375,22 @@ internal class SyncCollectionSpec(
       SyncCollectionSpec(
         collectionName = "subledger_entries",
         appendOnly = false,
+        isFinancialAggregate = true,
         immutableUpdateKeys = setOf(
           "userId", "localId", "partyType", "partyLocalId", "entryType",
           "referenceType", "referenceId", "debitPaise", "creditPaise",
           "entryDateEpochMs", "notes", "operationRef", "localCreatedAtMs"
-        ),
+        ) + IMMUTABLE_IDENTITY_KEYS,
         loadLocalRows = { uid, db, _ ->
           db.subledgerDao().getAllEntriesSync().map { s ->
             val (fields, hash) = FirestoreFinanceMappers.toSubledgerFields(uid, s)
+            val txGroup = when (s.referenceType) {
+              "SALES_INVOICE" -> "tx_sinv_${s.referenceId}"
+              "PURCHASE_INVOICE" -> "tx_pinv_${s.referenceId}"
+              "SALES_RETURN" -> "tx_sret_${s.referenceId}"
+              "PURCHASE_RETURN" -> "tx_pret_${s.referenceId}"
+              else -> "tx_ledger_${s.id}"
+            }
             LocalSyncRow(
               localKey = s.id.toString(),
               localId = s.id,
@@ -313,7 +399,8 @@ internal class SyncCollectionSpec(
               fields = fields,
               contentHash = hash,
               localUpdatedAtMs = s.reversedAt ?: s.createdAt,
-              revisionVersion = if (s.isReversed) 2 else 1
+              revisionVersion = if (s.isReversed) 2 else 1,
+              txGroupId = txGroup
             )
           }
         },
@@ -327,11 +414,12 @@ internal class SyncCollectionSpec(
       SyncCollectionSpec(
         collectionName = "payment_allocations",
         appendOnly = false,
+        isFinancialAggregate = true,
         immutableUpdateKeys = setOf(
           "userId", "localId", "paymentLocalId", "partyType", "partyLocalId",
           "allocationType", "invoiceLocalId", "allocatedAmountPaise",
           "allocatedAtEpochMs", "notes", "fromAdvanceConsumption"
-        ),
+        ) + IMMUTABLE_IDENTITY_KEYS,
         loadLocalRows = { uid, db, _ ->
           db.paymentAllocationDao().getAllSync().map { a ->
             val (fields, hash) = FirestoreFinanceMappers.toPaymentAllocationFields(uid, a)
@@ -343,7 +431,8 @@ internal class SyncCollectionSpec(
               fields = fields,
               contentHash = hash,
               localUpdatedAtMs = a.reversedAt ?: a.allocatedAt,
-              revisionVersion = if (a.isReversed) 2 else 1
+              revisionVersion = if (a.isReversed) 2 else 1,
+              txGroupId = "tx_ledger_${a.paymentId}"
             )
           }
         },
@@ -357,55 +446,92 @@ internal class SyncCollectionSpec(
       SyncCollectionSpec(
         collectionName = "sales_returns",
         appendOnly = true,
+        isFinancialAggregate = true,
         immutableUpdateKeys = emptySet(),
         loadLocalRows = { uid, db, _ ->
           db.salesReturnDao().getAllSync().map { r ->
             val (fields, hash) = FirestoreFinanceMappers.toSalesReturnFields(uid, r)
-            LocalSyncRow(r.id.toString(), r.id, r.id.toString(), "Sales Return ${r.returnNumber}", fields, hash, r.createdAt, 1)
+            LocalSyncRow(
+              localKey = r.id.toString(),
+              localId = r.id,
+              cloudDocId = r.id.toString(),
+              displayLabel = "Sales Return ${r.returnNumber}",
+              fields = fields,
+              contentHash = hash,
+              localUpdatedAtMs = r.createdAt,
+              revisionVersion = 1,
+              txGroupId = "tx_sret_${r.id}",
+              naturalUniqueKey = r.idempotencyKey?.takeIf { it.isNotBlank() }?.let { "idem:$it" }
+                ?: "sret:${r.returnNumber.trim().lowercase()}"
+            )
           }
+        },
+        extractNaturalUniqueKey = { data ->
+          (data["idempotencyKey"] as? String)?.takeIf { it.isNotBlank() }?.let { "idem:$it" }
+            ?: (data["returnNumber"] as? String)?.trim()?.lowercase()?.takeIf { it.isNotBlank() }?.let { "sret:$it" }
         }
       ),
       SyncCollectionSpec(
         collectionName = "sales_return_items",
         appendOnly = true,
+        isFinancialAggregate = true,
         immutableUpdateKeys = emptySet(),
         loadLocalRows = { uid, db, _ ->
           db.salesReturnDao().getAllItemsSync().map { item ->
             val (fields, hash) = FirestoreFinanceMappers.toSalesReturnItemFields(uid, item)
-            LocalSyncRow(item.id.toString(), item.id, item.id.toString(), "Sales Return Item #${item.id}", fields, hash, 0L, 1)
+            LocalSyncRow(item.id.toString(), item.id, item.id.toString(), "Sales Return Item #${item.id}", fields, hash, 0L, 1, "tx_sret_${item.salesReturnId}")
           }
         }
       ),
       SyncCollectionSpec(
         collectionName = "purchase_returns",
         appendOnly = true,
+        isFinancialAggregate = true,
         immutableUpdateKeys = emptySet(),
         loadLocalRows = { uid, db, _ ->
           db.purchaseReturnDao().getAllSync().map { r ->
             val (fields, hash) = FirestoreFinanceMappers.toPurchaseReturnFields(uid, r)
-            LocalSyncRow(r.id.toString(), r.id, r.id.toString(), "Purchase Return ${r.returnNumber}", fields, hash, r.createdAt, 1)
+            LocalSyncRow(
+              localKey = r.id.toString(),
+              localId = r.id,
+              cloudDocId = r.id.toString(),
+              displayLabel = "Purchase Return ${r.returnNumber}",
+              fields = fields,
+              contentHash = hash,
+              localUpdatedAtMs = r.createdAt,
+              revisionVersion = 1,
+              txGroupId = "tx_pret_${r.id}",
+              naturalUniqueKey = r.idempotencyKey?.takeIf { it.isNotBlank() }?.let { "idem:$it" }
+                ?: "pret:${r.returnNumber.trim().lowercase()}"
+            )
           }
+        },
+        extractNaturalUniqueKey = { data ->
+          (data["idempotencyKey"] as? String)?.takeIf { it.isNotBlank() }?.let { "idem:$it" }
+            ?: (data["returnNumber"] as? String)?.trim()?.lowercase()?.takeIf { it.isNotBlank() }?.let { "pret:$it" }
         }
       ),
       SyncCollectionSpec(
         collectionName = "purchase_return_items",
         appendOnly = true,
+        isFinancialAggregate = true,
         immutableUpdateKeys = emptySet(),
         loadLocalRows = { uid, db, _ ->
           db.purchaseReturnDao().getAllItemsSync().map { item ->
             val (fields, hash) = FirestoreFinanceMappers.toPurchaseReturnItemFields(uid, item)
-            LocalSyncRow(item.id.toString(), item.id, item.id.toString(), "Purchase Return Item #${item.id}", fields, hash, 0L, 1)
+            LocalSyncRow(item.id.toString(), item.id, item.id.toString(), "Purchase Return Item #${item.id}", fields, hash, 0L, 1, "tx_pret_${item.purchaseReturnId}")
           }
         }
       ),
       SyncCollectionSpec(
         collectionName = "credit_debit_notes",
         appendOnly = false,
+        isFinancialAggregate = true,
         immutableUpdateKeys = setOf(
           "userId", "localId", "noteNumber", "noteType", "partyType", "partyLocalId",
           "linkedInvoiceLocalId", "linkedReturnLocalId", "amountPaise", "issueDateEpochMs",
           "reason", "idempotencyKey", "localCreatedAtMs"
-        ),
+        ) + IMMUTABLE_IDENTITY_KEYS,
         loadLocalRows = { uid, db, _ ->
           db.creditDebitNoteDao().getAllSync().map { n ->
             val (fields, hash) = FirestoreFinanceMappers.toCreditDebitNoteFields(uid, n)
@@ -417,22 +543,30 @@ internal class SyncCollectionSpec(
               fields = fields,
               contentHash = hash,
               localUpdatedAtMs = n.updatedAt,
-              revisionVersion = 1
+              revisionVersion = 1,
+              txGroupId = "tx_note_${n.id}",
+              naturalUniqueKey = n.idempotencyKey?.takeIf { it.isNotBlank() }?.let { "idem:$it" }
+                ?: "note:${n.noteNumber.trim().lowercase()}"
             )
           }
         },
         canUpdateRemote = { _, remote ->
           val st = remote["status"] as? String
           st == "OPEN" || st == "APPLIED"
+        },
+        extractNaturalUniqueKey = { data ->
+          (data["idempotencyKey"] as? String)?.takeIf { it.isNotBlank() }?.let { "idem:$it" }
+            ?: (data["noteNumber"] as? String)?.trim()?.lowercase()?.takeIf { it.isNotBlank() }?.let { "note:$it" }
         }
       ),
       SyncCollectionSpec(
         collectionName = "refund_records",
         appendOnly = false,
+        isFinancialAggregate = true,
         immutableUpdateKeys = setOf(
           "userId", "localId", "partyType", "partyLocalId", "sourceType", "sourceId",
           "amountPaise", "reason", "recordedAtEpochMs", "idempotencyKey"
-        ),
+        ) + IMMUTABLE_IDENTITY_KEYS,
         loadLocalRows = { uid, db, _ ->
           db.refundRecordDao().getAllSync().map { r ->
             val (fields, hash) = FirestoreFinanceMappers.toRefundRecordFields(uid, r)
@@ -444,7 +578,9 @@ internal class SyncCollectionSpec(
               fields = fields,
               contentHash = hash,
               localUpdatedAtMs = r.executedAt ?: r.recordedAt,
-              revisionVersion = if (r.executionStatus.name == "PAYOUT_EXECUTED") 2 else 1
+              revisionVersion = if (r.executionStatus.name == "PAYOUT_EXECUTED") 2 else 1,
+              txGroupId = "tx_refund_${r.id}",
+              naturalUniqueKey = r.idempotencyKey?.takeIf { it.isNotBlank() }?.let { "idem:$it" }
             )
           }
         },
@@ -453,23 +589,34 @@ internal class SyncCollectionSpec(
           val lStatus = local["executionStatus"] as? String
           rStatus == "RECORDED_PENDING_PAYOUT" && lStatus == "PAYOUT_EXECUTED"
         },
-        extractRemoteRevision = { if ((it["executionStatus"] as? String) == "PAYOUT_EXECUTED") 2 else 1 }
+        extractRemoteRevision = { if ((it["executionStatus"] as? String) == "PAYOUT_EXECUTED") 2 else 1 },
+        extractNaturalUniqueKey = { (it["idempotencyKey"] as? String)?.takeIf { k -> k.isNotBlank() }?.let { k -> "idem:$k" } }
       ),
       SyncCollectionSpec(
         collectionName = "financial_audit_logs",
         appendOnly = true,
+        isFinancialAggregate = true,
         immutableUpdateKeys = emptySet(),
         loadLocalRows = { uid, db, _ ->
           db.financialAuditLogDao().getAllSync().map { a ->
             val (fields, hash) = FirestoreFinanceMappers.toAuditLogFields(uid, a)
-            LocalSyncRow(a.id.toString(), a.id, a.id.toString(), "Audit #${a.id} (${a.operationType.name})", fields, hash, a.createdAt, 1)
+            val txGroup = when (a.entityType) {
+              "SALES_INVOICE" -> "tx_sinv_${a.entityId}"
+              "PURCHASE_INVOICE" -> "tx_pinv_${a.entityId}"
+              else -> "tx_audit_${a.id}"
+            }
+            LocalSyncRow(a.id.toString(), a.id, a.id.toString(), "Audit #${a.id} (${a.operationType.name})", fields, hash, a.createdAt, 1, txGroup)
           }
         }
       ),
       SyncCollectionSpec(
         collectionName = "expenses",
         appendOnly = false,
-        immutableUpdateKeys = setOf("userId", "localId", "localCreatedAtMs"),
+        isFinancialAggregate = true,
+        immutableUpdateKeys = setOf(
+          "userId", "localId", "category", "amountPaise", "expenseDateEpochMs",
+          "paymentMethod", "referenceNumber", "notes", "idempotencyKey", "localCreatedAtMs"
+        ) + IMMUTABLE_IDENTITY_KEYS,
         loadLocalRows = { uid, db, _ ->
           db.expenseDao().getAllIncludingDeletedSync().map { e ->
             val (fields, hash) = FirestoreFinanceMappers.toExpenseFields(uid, e)
@@ -481,15 +628,22 @@ internal class SyncCollectionSpec(
               fields = fields,
               contentHash = hash,
               localUpdatedAtMs = e.deletedAt ?: e.createdAt,
-              revisionVersion = 1
+              revisionVersion = if (e.deletedAt != null) 2 else 1,
+              txGroupId = "tx_expense_${e.id}",
+              naturalUniqueKey = e.idempotencyKey?.takeIf { it.isNotBlank() }?.let { "idem:$it" }
             )
           }
-        }
+        },
+        canUpdateRemote = { local, remote ->
+          remote["deletedAtEpochMs"] == null && local["deletedAtEpochMs"] != null
+        },
+        extractRemoteRevision = { if (it["deletedAtEpochMs"] != null) 2 else 1 },
+        extractNaturalUniqueKey = { (it["idempotencyKey"] as? String)?.takeIf { k -> k.isNotBlank() }?.let { k -> "idem:$k" } }
       ),
       SyncCollectionSpec(
         collectionName = "payment_reminders",
         appendOnly = false,
-        immutableUpdateKeys = setOf("userId", "localId", "localCreatedAtMs"),
+        immutableUpdateKeys = setOf("userId", "localId", "localCreatedAtMs") + IMMUTABLE_IDENTITY_KEYS,
         loadLocalRows = { uid, db, _ ->
           db.customerPaymentReminderDao().getAllRemindersSync().map { r ->
             val (fields, hash) = FirestoreFinanceMappers.toPaymentReminderFields(uid, r)
@@ -501,7 +655,8 @@ internal class SyncCollectionSpec(
               fields = fields,
               contentHash = hash,
               localUpdatedAtMs = r.updatedAt,
-              revisionVersion = 1
+              revisionVersion = 1,
+              txGroupId = "tx_rem_${r.id}"
             )
           }
         }
@@ -513,14 +668,14 @@ internal class SyncCollectionSpec(
         loadLocalRows = { uid, db, _ ->
           db.customerPaymentReminderDao().getAllReminderInvoicesSync().map { item ->
             val (fields, hash) = FirestoreFinanceMappers.toPaymentReminderInvoiceFields(uid, item)
-            LocalSyncRow(item.id.toString(), item.id, item.id.toString(), "Reminder Invoice #${item.id}", fields, hash, 0L, 1)
+            LocalSyncRow(item.id.toString(), item.id, item.id.toString(), "Reminder Invoice #${item.id}", fields, hash, 0L, 1, "tx_rem_${item.reminderId}")
           }
         }
       ),
       SyncCollectionSpec(
         collectionName = "app_settings",
         appendOnly = false,
-        immutableUpdateKeys = setOf("userId", "settingKey"),
+        immutableUpdateKeys = setOf("userId", "settingKey") + IMMUTABLE_IDENTITY_KEYS,
         loadLocalRows = { uid, db, now ->
           db.appSettingDao().getAllSync().map { s ->
             val (fields, hash) = FirestoreFinanceMappers.toAppSettingFields(uid, s, now)
@@ -532,42 +687,103 @@ internal class SyncCollectionSpec(
               fields = fields,
               contentHash = hash,
               localUpdatedAtMs = now,
-              revisionVersion = 1
+              revisionVersion = 1,
+              txGroupId = "settings_${sanitizedKey(s.key)}",
+              naturalUniqueKey = "setting:${s.key}"
             )
           }
-        }
+        },
+        extractNaturalUniqueKey = { (it["settingKey"] as? String)?.let { k -> "setting:$k" } }
       ),
       SyncCollectionSpec(
         collectionName = "financial_invoice_baselines",
         appendOnly = true,
+        isFinancialAggregate = true,
         immutableUpdateKeys = emptySet(),
         loadLocalRows = { uid, db, _ ->
           db.financialInvoiceBaselineDao().getAllSync().map { b ->
             val (fields, hash) = FirestoreFinanceMappers.toFinancialBaselineFields(uid, b)
-            LocalSyncRow(b.id.toString(), b.id, b.id.toString(), "Baseline ${b.invoiceNumberSnapshot}", fields, hash, b.createdAt, 1)
+            val txGroup = if (b.invoiceType == "SALES") "tx_sinv_${b.invoiceId}" else "tx_pinv_${b.invoiceId}"
+            LocalSyncRow(
+              localKey = b.id.toString(),
+              localId = b.id,
+              cloudDocId = b.id.toString(),
+              displayLabel = "Baseline ${b.invoiceNumberSnapshot}",
+              fields = fields,
+              contentHash = hash,
+              localUpdatedAtMs = b.createdAt,
+              revisionVersion = 1,
+              txGroupId = txGroup,
+              naturalUniqueKey = "baseline:${b.invoiceType}:${b.invoiceNumberSnapshot.trim().lowercase()}"
+            )
           }
+        },
+        extractNaturalUniqueKey = { data ->
+          val t = data["invoiceType"] as? String
+          val num = (data["invoiceNumberSnapshot"] as? String)?.trim()?.lowercase()
+          if (!t.isNullOrBlank() && !num.isNullOrBlank()) "baseline:$t:$num" else null
         }
       ),
       SyncCollectionSpec(
         collectionName = "financial_adjustment_events",
         appendOnly = true,
+        isFinancialAggregate = true,
         immutableUpdateKeys = emptySet(),
         loadLocalRows = { uid, db, _ ->
           db.financialAdjustmentEventDao().getAllSync().map { ev ->
             val (fields, hash) = FirestoreFinanceMappers.toFinancialAdjustmentEventFields(uid, ev)
-            LocalSyncRow(ev.id.toString(), ev.id, ev.id.toString(), "Event ${ev.eventType.name} #${ev.id}", fields, hash, ev.createdAt, 1)
+            val txGroup = when (ev.sourceEntityType) {
+              "SALES_INVOICE" -> "tx_sinv_${ev.sourceEntityId}"
+              "PURCHASE_INVOICE" -> "tx_pinv_${ev.sourceEntityId}"
+              else -> "tx_adj_${ev.id}"
+            }
+            LocalSyncRow(
+              localKey = ev.id.toString(),
+              localId = ev.id,
+              cloudDocId = ev.id.toString(),
+              displayLabel = "Event ${ev.eventType.name} #${ev.id}",
+              fields = fields,
+              contentHash = hash,
+              localUpdatedAtMs = ev.createdAt,
+              revisionVersion = 1,
+              txGroupId = txGroup,
+              naturalUniqueKey = ev.idempotencyKey?.takeIf { it.isNotBlank() }?.let { "idem:$it" }
+            )
           }
-        }
+        },
+        extractNaturalUniqueKey = { (it["idempotencyKey"] as? String)?.takeIf { k -> k.isNotBlank() }?.let { k -> "idem:$k" } }
       ),
       SyncCollectionSpec(
         collectionName = "financial_operations",
         appendOnly = true,
+        isFinancialAggregate = true,
         immutableUpdateKeys = emptySet(),
         loadLocalRows = { uid, db, _ ->
           db.financialOperationDao().getAllSync().map { op ->
             val (fields, hash) = FirestoreFinanceMappers.toFinancialOperationFields(uid, op)
-            LocalSyncRow(op.id.toString(), op.id, op.id.toString(), "Op ${op.operationScope.name} #${op.id}", fields, hash, op.createdAt, 1)
+            val txGroup = when (op.resultEntityType) {
+              "SALES_INVOICE" -> "tx_sinv_${op.resultEntityId}"
+              "PURCHASE_INVOICE" -> "tx_pinv_${op.resultEntityId}"
+              else -> "tx_op_${op.id}"
+            }
+            LocalSyncRow(
+              localKey = op.id.toString(),
+              localId = op.id,
+              cloudDocId = op.id.toString(),
+              displayLabel = "Op ${op.operationScope.name} #${op.id}",
+              fields = fields,
+              contentHash = hash,
+              localUpdatedAtMs = op.createdAt,
+              revisionVersion = 1,
+              txGroupId = txGroup,
+              naturalUniqueKey = "finop:${op.operationScope.name}:${op.idempotencyKey}"
+            )
           }
+        },
+        extractNaturalUniqueKey = { data ->
+          val scope = data["operationScope"] as? String
+          val key = data["idempotencyKey"] as? String
+          if (!scope.isNullOrBlank() && !key.isNullOrBlank()) "finop:$scope:$key" else null
         }
       )
     )

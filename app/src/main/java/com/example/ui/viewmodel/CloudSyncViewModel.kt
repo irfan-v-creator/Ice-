@@ -11,7 +11,9 @@ import com.example.data.sync.CloudSyncSafetyPolicy
 import com.example.data.sync.SyncBlockReason
 import com.example.data.sync.SyncSummary
 import com.example.data.sync.SyncWorkspaceMetaEntity
+import com.example.domain.engine.CloudSyncConflictEngine
 import com.example.domain.engine.ConflictCandidate
+import com.example.domain.engine.ConflictGroup
 import com.example.domain.engine.ConflictResolutionStrategy
 import com.example.session.SessionMutationGate
 import com.google.firebase.auth.FirebaseAuth
@@ -47,7 +49,11 @@ data class CloudSyncUiState(
   val lastSummaryMessage: String? = null,
   val errorMessage: String? = null,
   val conflicts: List<ConflictCandidate> = emptyList(),
-  val remoteLastSyncEpochMs: Long? = null
+  val conflictGroups: List<ConflictGroup> = emptyList(),
+  val remoteLastSyncEpochMs: Long? = null,
+  val preFlightBackupVerified: Boolean = false,
+  val preFlightComparisonDone: Boolean = false,
+  val preFlightOwnerApproved: Boolean = false
 )
 
 @OptIn(FlowPreview::class)
@@ -103,6 +109,7 @@ class CloudSyncViewModel(
       syncGate.isPhase1SyncPaused -> SyncBlockReason.PHASE1_PAUSED.userMessage
       else -> null
     }
+    val grouped = CloudSyncConflictEngine.groupConflicts(conflicts)
     CloudSyncUiState(
       uid = uid,
       userEmail = userEmail,
@@ -119,7 +126,11 @@ class CloudSyncViewModel(
       lastSummaryMessage = summaryMsg,
       errorMessage = uiErr ?: meta?.lastErrorMessage,
       conflicts = conflicts,
-      remoteLastSyncEpochMs = remoteSyncMs
+      conflictGroups = grouped,
+      remoteLastSyncEpochMs = remoteSyncMs,
+      preFlightBackupVerified = !meta?.preFlightBackupSha256.isNullOrBlank() && (meta?.preFlightBackupVerifiedAtMs ?: 0L) > 0L,
+      preFlightComparisonDone = !meta?.preFlightComparisonSummaryJson.isNullOrBlank(),
+      preFlightOwnerApproved = (meta?.ownerActivationApprovedAtMs ?: 0L) > 0L
     )
   }.stateIn(
     scope = viewModelScope,
@@ -170,6 +181,8 @@ class CloudSyncViewModel(
       result.fold(
         onSuccess = { summary ->
           val msg = "Cloud sync complete: ${summary.uploadedCount} uploaded, ${summary.pulledCount} pulled" +
+            (if (summary.deletedCount > 0) ", ${summary.deletedCount} deletions synced" else "") +
+            (if (summary.remappedCollisionCount > 0) ", ${summary.remappedCollisionCount} IDs remapped safely" else "") +
             (if (summary.conflictCount > 0) ", ${summary.conflictCount} conflicts need review" else "") +
             (if (summary.skippedRetryBackoffCount > 0) " (${summary.skippedRetryBackoffCount} queued for backoff)" else "")
           _busyAndStatus.value = Triple(false, msg, null)
@@ -210,11 +223,40 @@ class CloudSyncViewModel(
     }
   }
 
+  fun resolveConflictGroup(
+    group: ConflictGroup,
+    strategy: ConflictResolutionStrategy
+  ) {
+    if (_busyAndStatus.value.first) return
+    viewModelScope.launch {
+      _busyAndStatus.value = Triple(true, null, null)
+      val result = if (group.candidates.size == 1 && group.candidates.first().txGroupId.isBlank()) {
+        syncRepository.resolveConflict(group.candidates.first(), strategy)
+      } else {
+        syncRepository.resolveConflictGroup(group.groupId, strategy)
+      }
+      result.fold(
+        onSuccess = {
+          _busyAndStatus.value = Triple(false, "Conflict group reconciled: ${group.title}.", null)
+        },
+        onFailure = { error ->
+          val msg = if (error is CloudSyncPausedException) {
+            error.message ?: SyncBlockReason.PHASE1_PAUSED.userMessage
+          } else {
+            FirestoreErrorHandler.userFriendlyMessage(error)
+          }
+          _busyAndStatus.value = Triple(false, null, msg)
+        }
+      )
+    }
+  }
+
   fun clearMessages() {
     _busyAndStatus.value = Triple(_busyAndStatus.value.first, null, null)
   }
 
   suspend fun cleanupOnSignOut(): Result<Unit> {
+    syncRepository.abortInFlightSyncForSignOut()
     return syncRepository.detachAllListenersStrict()
   }
 

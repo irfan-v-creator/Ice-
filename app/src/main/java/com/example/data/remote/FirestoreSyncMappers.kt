@@ -76,12 +76,26 @@ object FirestoreSyncMappers {
     return diff
   }
 
+  fun attachSyncIdentity(
+    map: MutableMap<String, Any>,
+    globalSyncId: String?,
+    originDeviceId: String?,
+    txGroupId: String? = null
+  ): MutableMap<String, Any> {
+    if (!globalSyncId.isNullOrBlank()) map["globalSyncId"] = globalSyncId.take(128)
+    if (!originDeviceId.isNullOrBlank()) map["originDeviceId"] = originDeviceId.take(80)
+    if (!txGroupId.isNullOrBlank()) map["txGroupId"] = txGroupId.take(128)
+    return map
+  }
+
   fun workspaceCreateMap(
     uid: String,
     email: String?,
     displayName: String?,
     businessName: String?,
-    lastSyncAtEpochMs: Long
+    lastSyncAtEpochMs: Long,
+    deviceId: String? = null,
+    lastSyncBatchId: String? = null
   ): Map<String, Any> = linkedMapOf<String, Any?>(
     "userId" to uid,
     "email" to email?.take(200),
@@ -89,6 +103,8 @@ object FirestoreSyncMappers {
     "businessName" to businessName?.take(150),
     "schemaVersion" to 6,
     "lastSyncAtEpochMs" to lastSyncAtEpochMs.coerceAtLeast(0L),
+    "deviceId" to deviceId?.takeIf { it.isNotBlank() }?.take(80),
+    "lastSyncBatchId" to lastSyncBatchId?.takeIf { it.isNotBlank() }?.take(128),
     "createdAt" to FieldValue.serverTimestamp(),
     "updatedAt" to FieldValue.serverTimestamp()
   ).filterValues { it != null }.mapValues { it.value!! }
@@ -97,13 +113,17 @@ object FirestoreSyncMappers {
     email: String?,
     displayName: String?,
     businessName: String?,
-    lastSyncAtEpochMs: Long
+    lastSyncAtEpochMs: Long,
+    deviceId: String? = null,
+    lastSyncBatchId: String? = null
   ): Map<String, Any> = linkedMapOf<String, Any?>(
     "email" to email?.take(200),
     "displayName" to displayName?.take(120),
     "businessName" to businessName?.take(150),
     "schemaVersion" to 6,
     "lastSyncAtEpochMs" to lastSyncAtEpochMs.coerceAtLeast(0L),
+    "deviceId" to deviceId?.takeIf { it.isNotBlank() }?.take(80),
+    "lastSyncBatchId" to lastSyncBatchId?.takeIf { it.isNotBlank() }?.take(128),
     "updatedAt" to FieldValue.serverTimestamp()
   ).filterValues { it != null }.mapValues { it.value!! }
 
@@ -112,6 +132,7 @@ object FirestoreSyncMappers {
       linkedMapOf(
         "userId" to uid,
         "localId" to p.id,
+        "unitLocalId" to unit?.id?.takeIf { it > 0L },
         "name" to p.name.ifBlank { "Unnamed Product" }.take(200),
         "sku" to p.sku.ifBlank { "SKU-${p.id}" }.take(80),
         "category" to p.category.ifBlank { "Ice Cream" }.take(100),
@@ -146,7 +167,7 @@ object FirestoreSyncMappers {
       deletedAt = numLongOrNull(data, "deletedAtEpochMs")
     )
     val unit = ProductUnitEntity(
-      id = pid,
+      id = numLongOrNull(data, "unitLocalId") ?: 0L,
       productId = pid,
       piecesPerBox = numInt(data, "piecesPerBox", 1).coerceAtLeast(1),
       boxesPerCarton = numInt(data, "boxesPerCarton", 1).coerceAtLeast(1)
