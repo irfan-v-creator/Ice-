@@ -11,7 +11,14 @@ enum class SyncStatus {
 
 enum class ConflictResolutionStrategy {
   KEEP_LOCAL_OVERWRITE_CLOUD,
-  APPLY_CLOUD_TO_LOCAL
+  APPLY_CLOUD_TO_LOCAL,
+  /**
+   * Recomputes `product_batches` remaining quantity & remaining cost pool directly from
+   * `initialQuantityPieces` + all synced `stock_movements` for that batch (blocking negative
+   * oversold quantities unless manually adjusted) so multi-device concurrent sales never lose
+   * stock deductions from either device.
+   */
+  RECONCILE_STOCK_FROM_MOVEMENTS
 }
 
 enum class SyncComparisonDecision {
@@ -25,6 +32,17 @@ data class ConflictFieldDiff(
   val fieldName: String,
   val localValue: String,
   val cloudValue: String
+)
+
+data class StockConflictReconciliationPreview(
+  val batchId: Long,
+  val initialQtyPieces: Int,
+  val localQtyPieces: Int,
+  val cloudQtyPieces: Int,
+  val movementDerivedQtyPieces: Int,
+  val movementDerivedRemainingCostPaise: Long,
+  val isOversold: Boolean,
+  val explanation: String
 )
 
 data class ConflictCandidate(
@@ -42,7 +60,8 @@ data class ConflictCandidate(
   val cloudPayloadJson: String = "",
   val txGroupId: String = "",
   val isFinancialAggregate: Boolean = false,
-  val fieldDiffs: List<ConflictFieldDiff> = emptyList()
+  val fieldDiffs: List<ConflictFieldDiff> = emptyList(),
+  val stockReconciliation: StockConflictReconciliationPreview? = null
 )
 
 data class ConflictGroup(
@@ -69,6 +88,7 @@ object CloudSyncConflictEngine {
     "globalSyncId",
     "originDeviceId",
     "txGroupId",
+    "stagedBatchId",
     "localUpdatedAtMs",
     "localId",
     "unitLocalId"
@@ -106,8 +126,7 @@ object CloudSyncConflictEngine {
 
   /**
    * Canonical deterministic hash helper that orders keys alphabetically and strips transient
-   * sync metadata (`createdAt`, `updatedAt`, `userId`, `contentHash`, `globalSyncId`,
-   * `originDeviceId`, `txGroupId`) so local and cloud payloads yield the exact same digest
+   * sync/device-local metadata so local and cloud payloads yield the exact same digest
    * whenever business fields match.
    */
   fun computeBusinessHash(fields: Map<String, Any?>): String {
@@ -127,7 +146,7 @@ object CloudSyncConflictEngine {
     cloudFields: Map<String, Any?>
   ): List<ConflictFieldDiff> {
     val allKeys = (localFields.keys + cloudFields.keys)
-      .filter { it !in IGNORED_HASH_KEYS && it != "localUpdatedAtMs" && it != "localCreatedAtMs" }
+      .filter { it !in IGNORED_HASH_KEYS && it != "localCreatedAtMs" }
       .sorted()
     val diffs = mutableListOf<ConflictFieldDiff>()
     for (key in allKeys) {
@@ -161,7 +180,7 @@ object CloudSyncConflictEngine {
       .map { (groupId, items) ->
         val isFin = items.any { it.isFinancialAggregate || isFinancialAggregateEntity(it.entityType) }
         val primary = items.firstOrNull {
-          it.entityType in setOf("sales_invoices", "purchase_invoices", "sales_returns", "purchase_returns", "expenses")
+          it.entityType in setOf("sales_invoices", "purchase_invoices", "sales_returns", "purchase_returns", "product_batches", "expenses")
         } ?: items.first()
         val title = if (items.size > 1) {
           "${primary.displayLabel} (+${items.size - 1} linked records)"
@@ -206,11 +225,9 @@ object CloudSyncConflictEngine {
         else -> SyncComparisonDecision.CONFLICT_NEEDS_REVIEW
       }
     }
-    // No prior sync baseline exists: only pull automatically when local has zero timestamp (empty/seed)
     if (localUpdatedAtMs == 0L && (cloudUpdatedAtMs ?: 0L) > 0L) {
       return SyncComparisonDecision.PULL_TO_LOCAL
     }
-    // Any non-matching local & cloud records without a common baseline MUST require explicit owner review
     return SyncComparisonDecision.CONFLICT_NEEDS_REVIEW
   }
 

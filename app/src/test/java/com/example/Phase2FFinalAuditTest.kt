@@ -624,7 +624,13 @@ class Phase2FFinalAuditTest {
       close()
     }
 
-    val migrated = migrationHelper.runMigrationsAndValidate(dbName, 6, true, DatabaseMigrations.MIGRATION_5_6)
+    val migrated = migrationHelper.runMigrationsAndValidate(
+      dbName,
+      7,
+      true,
+      DatabaseMigrations.MIGRATION_5_6,
+      DatabaseMigrations.MIGRATION_6_7
+    )
     migrated.close()
 
     val reopened = Room.databaseBuilder(context, IceTrackDatabase::class.java, dbName)
@@ -633,7 +639,8 @@ class Phase2FFinalAuditTest {
         DatabaseMigrations.MIGRATION_2_3,
         DatabaseMigrations.MIGRATION_3_4,
         DatabaseMigrations.MIGRATION_4_5,
-        DatabaseMigrations.MIGRATION_5_6
+        DatabaseMigrations.MIGRATION_5_6,
+        DatabaseMigrations.MIGRATION_6_7
       )
       .allowMainThreadQueries()
       .build()

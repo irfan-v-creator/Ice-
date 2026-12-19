@@ -870,3 +870,21 @@ data class FinancialOperationEntity(
   val createdAt: Long = System.currentTimeMillis()
 )
 
+@Entity(
+  tableName = "operation_boundary_journal",
+  indices = [
+    Index(value = ["operationKey"], unique = true),
+    Index(value = ["syncState", "createdAt"])
+  ]
+)
+data class OperationBoundaryJournalEntity(
+  @PrimaryKey(autoGenerate = true) val id: Long = 0,
+  val operationKey: String,
+  val operationScope: String,
+  val memberKeysJson: String,
+  val expectedMemberCount: Int,
+  val syncState: String = "PENDING",
+  val committedAtMs: Long = 0L,
+  val createdAt: Long = System.currentTimeMillis()
+)
+

@@ -724,9 +724,10 @@ class Phase3FinanceAndMigrationTest {
 
     val migratedDb = migrationHelper.runMigrationsAndValidate(
       dbName,
-      6,
+      7,
       true,
-      DatabaseMigrations.MIGRATION_5_6
+      DatabaseMigrations.MIGRATION_5_6,
+      DatabaseMigrations.MIGRATION_6_7
     )
     migratedDb.close()
     context.deleteDatabase(dbName)

@@ -74,20 +74,29 @@ class AuditRepository(
     operationReference: String = "",
     createdAt: Long = System.currentTimeMillis()
   ): Long = guardSessionMutation(mutationGate) {
-    auditDao.insert(
-      FinancialAuditLogEntity(
-        operationType = operationType,
-        entityType = entityType,
-        entityId = entityId,
-        relatedPartyType = relatedPartyType,
-        relatedPartyId = relatedPartyId,
-        reason = reason.trim().ifBlank { operationType.displayName },
-        beforeJson = beforeJson,
-        afterJson = afterJson,
-        operationReference = operationReference,
-        createdAt = createdAt
+    db.withTransaction {
+      val auditId = auditDao.insert(
+        FinancialAuditLogEntity(
+          operationType = operationType,
+          entityType = entityType,
+          entityId = entityId,
+          relatedPartyType = relatedPartyType,
+          relatedPartyId = relatedPartyId,
+          reason = reason.trim().ifBlank { operationType.displayName },
+          beforeJson = beforeJson,
+          afterJson = afterJson,
+          operationReference = operationReference,
+          createdAt = createdAt
+        )
       )
-    )
+      TransactionalOperationJournal.recordInTransaction(
+        db = db,
+        operationScope = "AUDIT_LOG",
+        members = listOf("financial_audit_logs" to auditId.toString()),
+        occurredAtMs = createdAt
+      )
+      auditId
+    }
   }
 }
 
@@ -220,6 +229,9 @@ class CreditDebitNoteRepository(
       )
     )
 
+    val journalMembers = mutableListOf<Pair<String, String>>()
+    journalMembers.add("subledger_entries" to subledgerId.toString())
+
     var appliedPaise = 0L
     if (reducesPartyBalance && applyToDues) {
       appliedPaise = applyReductionToPartyInvoices(
@@ -229,7 +241,8 @@ class CreditDebitNoteRepository(
         availablePaise = amountPaise,
         preferredInvoiceId = linkedInvoiceId,
         noteNumber = noteNumber,
-        appliedAt = issueDate
+        appliedAt = issueDate,
+        touchedMembers = journalMembers
       )
     }
 
@@ -260,13 +273,14 @@ class CreditDebitNoteRepository(
         updatedAt = now
       )
     )
+    journalMembers.add("credit_debit_notes" to noteId.toString())
 
     val auditOp = if (noteType == CreditDebitNoteType.CREDIT_NOTE) {
       AuditOperationType.CREDIT_NOTE
     } else {
       AuditOperationType.DEBIT_NOTE
     }
-    auditDao.insert(
+    val auditId = auditDao.insert(
       FinancialAuditLogEntity(
         operationType = auditOp,
         entityType = "CREDIT_DEBIT_NOTE",
@@ -285,6 +299,7 @@ class CreditDebitNoteRepository(
         createdAt = now
       )
     )
+    journalMembers.add("financial_audit_logs" to auditId.toString())
 
     FinancialIdempotencyService.recordCommitted(
       dao = operationDao,
@@ -293,6 +308,17 @@ class CreditDebitNoteRepository(
       payloadHash = payloadHash,
       resultEntityType = "CREDIT_DEBIT_NOTE",
       resultEntityId = noteId
+    )
+    normalizedIdemKey?.let { key ->
+      operationDao.getByScopeAndKeySync(FinancialOperationScope.CREATE_CREDIT_DEBIT_NOTE, key)?.let { op ->
+        journalMembers.add("financial_operations" to op.id.toString())
+      }
+    }
+    TransactionalOperationJournal.recordInTransaction(
+      db = db,
+      operationScope = "CREATE_CREDIT_DEBIT_NOTE",
+      members = journalMembers,
+      occurredAtMs = now
     )
 
     noteId
@@ -333,6 +359,7 @@ class CreditDebitNoteRepository(
     if (remaining <= 0L) return@withTransaction 0L
 
     val now = System.currentTimeMillis()
+    val journalMembers = mutableListOf<Pair<String, String>>()
     val appliedNow = applyReductionToPartyInvoices(
       partyType = note.partyType,
       partyId = note.partyId,
@@ -340,7 +367,8 @@ class CreditDebitNoteRepository(
       availablePaise = remaining,
       preferredInvoiceId = targetInvoiceId ?: note.linkedInvoiceId,
       noteNumber = note.noteNumber,
-      appliedAt = now
+      appliedAt = now,
+      touchedMembers = journalMembers
     )
     if (appliedNow <= 0L) return@withTransaction 0L
 
@@ -353,8 +381,9 @@ class CreditDebitNoteRepository(
         updatedAt = now
       )
     )
+    journalMembers.add("credit_debit_notes" to note.id.toString())
 
-    auditDao.insert(
+    val auditId = auditDao.insert(
       FinancialAuditLogEntity(
         operationType = if (note.noteType == CreditDebitNoteType.CREDIT_NOTE) {
           AuditOperationType.CREDIT_NOTE
@@ -372,6 +401,7 @@ class CreditDebitNoteRepository(
         createdAt = now
       )
     )
+    journalMembers.add("financial_audit_logs" to auditId.toString())
     FinancialIdempotencyService.recordCommitted(
       dao = operationDao,
       scope = FinancialOperationScope.APPLY_CREDIT_DEBIT_NOTE,
@@ -379,6 +409,17 @@ class CreditDebitNoteRepository(
       payloadHash = payloadHash,
       resultEntityType = "CREDIT_DEBIT_NOTE_APPLIED",
       resultEntityId = appliedNow
+    )
+    normalizedIdemKey?.let { key ->
+      operationDao.getByScopeAndKeySync(FinancialOperationScope.APPLY_CREDIT_DEBIT_NOTE, key)?.let { op ->
+        journalMembers.add("financial_operations" to op.id.toString())
+      }
+    }
+    TransactionalOperationJournal.recordInTransaction(
+      db = db,
+      operationScope = "APPLY_CREDIT_DEBIT_NOTE",
+      members = journalMembers,
+      occurredAtMs = now
     )
     appliedNow
     }
@@ -443,7 +484,7 @@ class CreditDebitNoteRepository(
       )
     )
 
-    auditDao.insert(
+    val auditId = auditDao.insert(
       FinancialAuditLogEntity(
         operationType = AuditOperationType.REFUND_PAYOUT,
         entityType = "CREDIT_DEBIT_NOTE",
@@ -465,6 +506,22 @@ class CreditDebitNoteRepository(
       payloadHash = payloadHash,
       resultEntityType = "REFUND_RECORD",
       resultEntityId = refundId
+    )
+    val journalMembers = mutableListOf(
+      "refund_records" to refundId.toString(),
+      "credit_debit_notes" to note.id.toString(),
+      "financial_audit_logs" to auditId.toString()
+    )
+    normalizedIdemKey?.let { key ->
+      operationDao.getByScopeAndKeySync(FinancialOperationScope.SETTLE_NOTE_AS_REFUND, key)?.let { op ->
+        journalMembers.add("financial_operations" to op.id.toString())
+      }
+    }
+    TransactionalOperationJournal.recordInTransaction(
+      db = db,
+      operationScope = "SETTLE_NOTE_AS_REFUND",
+      members = journalMembers,
+      occurredAtMs = now
     )
 
     refundId
@@ -499,9 +556,13 @@ class CreditDebitNoteRepository(
       "Cannot cancel note ${note.noteNumber} once applied or settled"
     }
     val now = System.currentTimeMillis()
-    note.subledgerEntryId?.let { subledgerDao.markReversed(it, now, cleanReason) }
+    val journalMembers = mutableListOf("credit_debit_notes" to note.id.toString())
+    note.subledgerEntryId?.let {
+      subledgerDao.markReversed(it, now, cleanReason)
+      journalMembers.add("subledger_entries" to it.toString())
+    }
     noteDao.update(note.copy(status = NoteStatus.CANCELLED, updatedAt = now))
-    auditDao.insert(
+    val auditId = auditDao.insert(
       FinancialAuditLogEntity(
         operationType = if (note.noteType == CreditDebitNoteType.CREDIT_NOTE) {
           AuditOperationType.CREDIT_NOTE
@@ -519,6 +580,7 @@ class CreditDebitNoteRepository(
         createdAt = now
       )
     )
+    journalMembers.add("financial_audit_logs" to auditId.toString())
     FinancialIdempotencyService.recordCommitted(
       dao = operationDao,
       scope = FinancialOperationScope.CANCEL_CREDIT_DEBIT_NOTE,
@@ -526,6 +588,17 @@ class CreditDebitNoteRepository(
       payloadHash = payloadHash,
       resultEntityType = "CREDIT_DEBIT_NOTE",
       resultEntityId = noteId
+    )
+    normalizedIdemKey?.let { key ->
+      operationDao.getByScopeAndKeySync(FinancialOperationScope.CANCEL_CREDIT_DEBIT_NOTE, key)?.let { op ->
+        journalMembers.add("financial_operations" to op.id.toString())
+      }
+    }
+    TransactionalOperationJournal.recordInTransaction(
+      db = db,
+      operationScope = "CANCEL_CREDIT_DEBIT_NOTE",
+      members = journalMembers,
+      occurredAtMs = now
     )
     }
   }
@@ -537,7 +610,8 @@ class CreditDebitNoteRepository(
     availablePaise: Long,
     preferredInvoiceId: Long?,
     noteNumber: String,
-    appliedAt: Long
+    appliedAt: Long,
+    touchedMembers: MutableList<Pair<String, String>> = mutableListOf()
   ): Long {
     var remaining = availablePaise
     var appliedTotal = 0L
@@ -549,7 +623,7 @@ class CreditDebitNoteRepository(
         val due = (inv.totalAmountPaise - inv.paidAmountPaise).coerceAtLeast(0L)
         if (due <= 0L) continue
         val take = kotlin.math.min(remaining, due)
-        allocationDao.insert(
+        val allocId = allocationDao.insert(
           PaymentAllocationEntity(
             paymentId = subledgerId,
             partyType = PartyType.CUSTOMER,
@@ -561,9 +635,11 @@ class CreditDebitNoteRepository(
             notes = "$noteNumber applied to Sale #${inv.invoiceNumber}"
           )
         )
+        touchedMembers.add("payment_allocations" to allocId.toString())
         val newPaid = inv.paidAmountPaise + take
         val newStatus = if (newPaid >= inv.totalAmountPaise) PaymentStatus.PAID else PaymentStatus.PARTIALLY_PAID
         salesDao.update(inv.copy(paidAmountPaise = newPaid, paymentStatus = newStatus, updatedAt = appliedAt))
+        touchedMembers.add("sales_invoices" to inv.id.toString())
         remaining -= take
         appliedTotal += take
       }
@@ -574,7 +650,7 @@ class CreditDebitNoteRepository(
         val due = (inv.totalAmountPaise - inv.paidAmountPaise).coerceAtLeast(0L)
         if (due <= 0L) continue
         val take = kotlin.math.min(remaining, due)
-        allocationDao.insert(
+        val allocId = allocationDao.insert(
           PaymentAllocationEntity(
             paymentId = subledgerId,
             partyType = PartyType.SUPPLIER,
@@ -586,9 +662,11 @@ class CreditDebitNoteRepository(
             notes = "$noteNumber applied to Purchase #${inv.invoiceNumber}"
           )
         )
+        touchedMembers.add("payment_allocations" to allocId.toString())
         val newPaid = inv.paidAmountPaise + take
         val newStatus = if (newPaid >= inv.totalAmountPaise) PaymentStatus.PAID else PaymentStatus.PARTIALLY_PAID
         purchaseDao.update(inv.copy(paidAmountPaise = newPaid, paymentStatus = newStatus, updatedAt = appliedAt))
+        touchedMembers.add("purchase_invoices" to inv.id.toString())
         remaining -= take
         appliedTotal += take
       }
@@ -688,7 +766,7 @@ class RefundRepository(
       )
     )
 
-    auditDao.insert(
+    val auditId = auditDao.insert(
       FinancialAuditLogEntity(
         operationType = AuditOperationType.REFUND_PAYOUT,
         entityType = "REFUND_RECORD",
@@ -714,6 +792,22 @@ class RefundRepository(
       payloadHash = payloadHash,
       resultEntityType = "REFUND_PAYOUT_SUBLEDGER",
       resultEntityId = settlementEntryId
+    )
+    val journalMembers = mutableListOf(
+      "subledger_entries" to settlementEntryId.toString(),
+      "refund_records" to record.id.toString(),
+      "financial_audit_logs" to auditId.toString()
+    )
+    normalizedIdemKey?.let { key ->
+      operationDao.getByScopeAndKeySync(FinancialOperationScope.EXECUTE_REFUND_PAYOUT, key)?.let { op ->
+        journalMembers.add("financial_operations" to op.id.toString())
+      }
+    }
+    TransactionalOperationJournal.recordInTransaction(
+      db = db,
+      operationScope = "EXECUTE_REFUND_PAYOUT",
+      members = journalMembers,
+      occurredAtMs = now
     )
     settlementEntryId
     }

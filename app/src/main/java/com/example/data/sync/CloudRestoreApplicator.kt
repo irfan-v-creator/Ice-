@@ -82,15 +82,198 @@ object CloudRestoreApplicator {
     val assignedLocalIds: Map<String, Long>
   )
 
+  private fun resolveEntityCollectionForReferenceType(
+    rawType: String?,
+    partyTypeName: String? = null
+  ): String? = when (rawType?.uppercase()) {
+    "SALES_INVOICE", "SALES" -> "sales_invoices"
+    "PURCHASE_INVOICE", "PURCHASE" -> "purchase_invoices"
+    "SALES_RETURN" -> "sales_returns"
+    "PURCHASE_RETURN" -> "purchase_returns"
+    "CREDIT_NOTE", "DEBIT_NOTE", "CREDIT_DEBIT_NOTE" -> "credit_debit_notes"
+    "REFUND", "REFUND_RECORD" -> "refund_records"
+    "PAYMENT", "SUBLEDGER", "SUBLEDGER_ENTRY" -> "subledger_entries"
+    "PAYMENT_ALLOCATION" -> "payment_allocations"
+    "EXPENSE" -> "expenses"
+    "PRODUCT" -> "products"
+    "PRODUCT_BATCH", "BATCH" -> "product_batches"
+    "STOCK_MOVEMENT" -> "stock_movements"
+    "CUSTOMER" -> "customers"
+    "SUPPLIER" -> "suppliers"
+    "INVOICE_EDIT_EXCESS", "INVOICE_CANCEL" -> when (partyTypeName?.uppercase()) {
+      "CUSTOMER" -> "sales_invoices"
+      "SUPPLIER" -> "purchase_invoices"
+      else -> null
+    }
+    else -> null
+  }
+
+  /**
+   * Rewrites foreign-key fields in an incoming remote update payload using persisted cross-device
+   * `originLocalId -> localId` remaps so `PULL_TO_LOCAL` and `APPLY_CLOUD_TO_LOCAL` updates to a
+   * previously remapped record NEVER clobber local parent foreign keys back to the remote device's
+   * colliding IDs.
+   */
+  fun remapRemotePayloadForeignKeys(
+    entityType: String,
+    payload: Map<String, Any?>,
+    originRemaps: Map<String, Long>
+  ): Map<String, Any?> {
+    if (originRemaps.isEmpty()) return payload
+    val patched = payload.toMutableMap()
+    fun remapField(fieldName: String, targetCollection: String?) {
+      if (targetCollection == null) return
+      val raw = (patched[fieldName] as? Number)?.toLong() ?: return
+      if (raw <= 0L) return
+      val mapped = originRemaps["$targetCollection:$raw"]
+      if (mapped != null) {
+        patched[fieldName] = mapped
+      }
+    }
+
+    val partyTypeName = patched["partyType"] as? String
+    val partyCollection = when (partyTypeName?.uppercase()) {
+      "CUSTOMER" -> "customers"
+      "SUPPLIER" -> "suppliers"
+      else -> null
+    }
+    val invoiceCollectionByParty = when (partyTypeName?.uppercase()) {
+      "CUSTOMER" -> "sales_invoices"
+      "SUPPLIER" -> "purchase_invoices"
+      else -> null
+    }
+    val returnCollectionByParty = when (partyTypeName?.uppercase()) {
+      "CUSTOMER" -> "sales_returns"
+      "SUPPLIER" -> "purchase_returns"
+      else -> null
+    }
+
+    when (entityType) {
+      "customer_product_prices" -> {
+        remapField("customerLocalId", "customers")
+        remapField("productLocalId", "products")
+      }
+      "product_suppliers" -> {
+        remapField("productLocalId", "products")
+        remapField("supplierLocalId", "suppliers")
+      }
+      "purchase_invoices" -> {
+        remapField("supplierLocalId", "suppliers")
+      }
+      "product_batches" -> {
+        remapField("productLocalId", "products")
+        remapField("purchaseInvoiceLocalId", "purchase_invoices")
+      }
+      "purchase_invoice_items" -> {
+        remapField("purchaseInvoiceLocalId", "purchase_invoices")
+        remapField("productLocalId", "products")
+      }
+      "sales_invoices" -> {
+        remapField("customerLocalId", "customers")
+      }
+      "sales_invoice_items" -> {
+        remapField("salesInvoiceLocalId", "sales_invoices")
+        remapField("productLocalId", "products")
+        remapField("batchLocalId", "product_batches")
+      }
+      "stock_movements" -> {
+        remapField("productLocalId", "products")
+        remapField("batchLocalId", "product_batches")
+        remapField("referenceId", resolveEntityCollectionForReferenceType(patched["referenceType"] as? String))
+      }
+      "sales_returns" -> {
+        remapField("salesInvoiceLocalId", "sales_invoices")
+        remapField("customerLocalId", "customers")
+        remapField("creditNoteLocalId", "credit_debit_notes")
+        remapField("refundRecordLocalId", "refund_records")
+        remapField("subledgerEntryLocalId", "subledger_entries")
+      }
+      "sales_return_items" -> {
+        remapField("salesReturnLocalId", "sales_returns")
+        remapField("originalSalesInvoiceItemLocalId", "sales_invoice_items")
+        remapField("productLocalId", "products")
+        remapField("batchLocalId", "product_batches")
+      }
+      "purchase_returns" -> {
+        remapField("purchaseInvoiceLocalId", "purchase_invoices")
+        remapField("supplierLocalId", "suppliers")
+        remapField("debitNoteLocalId", "credit_debit_notes")
+        remapField("refundRecordLocalId", "refund_records")
+        remapField("subledgerEntryLocalId", "subledger_entries")
+      }
+      "purchase_return_items" -> {
+        remapField("purchaseReturnLocalId", "purchase_returns")
+        remapField("originalPurchaseInvoiceItemLocalId", "purchase_invoice_items")
+        remapField("productLocalId", "products")
+        remapField("batchLocalId", "product_batches")
+      }
+      "subledger_entries" -> {
+        remapField("partyLocalId", partyCollection)
+        remapField("referenceId", resolveEntityCollectionForReferenceType(patched["referenceType"] as? String, partyTypeName))
+      }
+      "payment_allocations" -> {
+        remapField("paymentLocalId", "subledger_entries")
+        remapField("partyLocalId", partyCollection)
+        remapField("invoiceLocalId", invoiceCollectionByParty)
+      }
+      "credit_debit_notes" -> {
+        remapField("partyLocalId", partyCollection)
+        remapField("linkedInvoiceLocalId", invoiceCollectionByParty)
+        remapField("linkedReturnLocalId", returnCollectionByParty)
+        remapField("subledgerEntryLocalId", "subledger_entries")
+      }
+      "refund_records" -> {
+        remapField("partyLocalId", partyCollection)
+        remapField("sourceId", resolveEntityCollectionForReferenceType(patched["sourceType"] as? String, partyTypeName))
+        remapField("subledgerEntryLocalId", "subledger_entries")
+      }
+      "payment_reminders" -> {
+        remapField("customerLocalId", "customers")
+      }
+      "payment_reminder_invoices" -> {
+        remapField("reminderLocalId", "payment_reminders")
+        remapField("salesInvoiceLocalId", "sales_invoices")
+      }
+      "financial_audit_logs" -> {
+        val relParty = when ((patched["relatedPartyType"] as? String)?.uppercase()) {
+          "CUSTOMER" -> "customers"
+          "SUPPLIER" -> "suppliers"
+          else -> null
+        }
+        remapField("entityId", resolveEntityCollectionForReferenceType(patched["entityType"] as? String, patched["relatedPartyType"] as? String))
+        remapField("relatedPartyId", relParty)
+      }
+      "financial_invoice_baselines" -> {
+        val invCol = if ((patched["invoiceType"] as? String)?.uppercase() == "SALES") "sales_invoices" else "purchase_invoices"
+        remapField("invoiceLocalId", invCol)
+        remapField("partyLocalId", partyCollection)
+      }
+      "financial_adjustment_events" -> {
+        val relParty = when ((patched["relatedPartyType"] as? String)?.uppercase()) {
+          "CUSTOMER" -> "customers"
+          "SUPPLIER" -> "suppliers"
+          else -> null
+        }
+        remapField("sourceEntityId", resolveEntityCollectionForReferenceType(patched["sourceEntityType"] as? String, patched["relatedPartyType"] as? String))
+        remapField("relatedPartyLocalId", relParty)
+      }
+      "financial_operations" -> {
+        remapField("resultEntityId", resolveEntityCollectionForReferenceType(patched["resultEntityType"] as? String))
+      }
+    }
+    return patched
+  }
+
   suspend fun remapCollidingRemoteIds(
     db: IceTrackDatabase,
     bundle: RemoteSnapshotBundle,
-    collidingKeys: Set<String>
+    collidingKeys: Set<String>,
+    preExistingOriginRemaps: Map<String, Long> = emptyMap()
   ): RemapOutcome {
-    if (collidingKeys.isEmpty()) return RemapOutcome(bundle, emptyMap())
+    if (collidingKeys.isEmpty() && preExistingOriginRemaps.isEmpty()) return RemapOutcome(bundle, emptyMap())
 
     val assigned = mutableMapOf<String, Long>()
-    fun remapId(entityType: String, remoteId: Long, nextIdProvider: () -> Long): Long {
+    fun allocateId(entityType: String, remoteId: Long, nextIdProvider: () -> Long): Long {
       val key = "$entityType:$remoteId"
       assigned[key]?.let { return it }
       return if (key in collidingKeys) {
@@ -129,77 +312,110 @@ object CloudRestoreApplicator {
     var nextAdjId = (db.financialAdjustmentEventDao().getAllSync().maxOfOrNull { it.id } ?: 0L)
     var nextOpId = (db.financialOperationDao().getAllSync().maxOfOrNull { it.id } ?: 0L)
 
-    fun mapFk(entityType: String, remoteId: Long): Long = assigned["$entityType:$remoteId"] ?: remoteId
+    // PASS 1: Allocate fresh local IDs for ALL colliding entities BEFORE rewriting any foreign keys
+    // so bidirectional links (e.g., sales_returns <-> credit_debit_notes <-> refund_records <-> subledger_entries)
+    // always resolve consistently regardless of entity order.
+    bundle.products.forEach { (p, _) -> allocateId("products", p.id) { ++nextProductId } }
+    bundle.suppliers.forEach { s -> allocateId("suppliers", s.id) { ++nextSupplierId } }
+    bundle.customers.forEach { c -> allocateId("customers", c.id) { ++nextCustomerId } }
+    bundle.customerPrices.forEach { cp -> allocateId("customer_product_prices", cp.id) { ++nextCustPriceId } }
+    bundle.productSuppliers.forEach { ps -> allocateId("product_suppliers", ps.id) { ++nextProdSupId } }
+    bundle.purchaseInvoices.forEach { inv -> allocateId("purchase_invoices", inv.id) { ++nextPInvId } }
+    bundle.batches.forEach { b -> allocateId("product_batches", b.id) { ++nextBatchId } }
+    bundle.purchaseInvoiceItems.forEach { item -> allocateId("purchase_invoice_items", item.id) { ++nextPItemId } }
+    bundle.salesInvoices.forEach { inv -> allocateId("sales_invoices", inv.id) { ++nextSInvId } }
+    bundle.salesInvoiceItems.forEach { item -> allocateId("sales_invoice_items", item.id) { ++nextSItemId } }
+    bundle.stockMovements.forEach { m -> allocateId("stock_movements", m.id) { ++nextMovementId } }
+    bundle.salesReturns.forEach { r -> allocateId("sales_returns", r.id) { ++nextSRetId } }
+    bundle.salesReturnItems.forEach { item -> allocateId("sales_return_items", item.id) { ++nextSRetItemId } }
+    bundle.purchaseReturns.forEach { r -> allocateId("purchase_returns", r.id) { ++nextPRetId } }
+    bundle.purchaseReturnItems.forEach { item -> allocateId("purchase_return_items", item.id) { ++nextPRetItemId } }
+    bundle.subledgerEntries.forEach { entry -> allocateId("subledger_entries", entry.id) { ++nextSubledgerId } }
+    bundle.paymentAllocations.forEach { alloc -> allocateId("payment_allocations", alloc.id) { ++nextAllocId } }
+    bundle.creditDebitNotes.forEach { n -> allocateId("credit_debit_notes", n.id) { ++nextNoteId } }
+    bundle.refundRecords.forEach { r -> allocateId("refund_records", r.id) { ++nextRefundId } }
+    bundle.expenses.forEach { e -> allocateId("expenses", e.id) { ++nextExpenseId } }
+    bundle.paymentReminders.forEach { rem -> allocateId("payment_reminders", rem.id) { ++nextReminderId } }
+    bundle.paymentReminderInvoices.forEach { ri -> allocateId("payment_reminder_invoices", ri.id) { ++nextRemInvId } }
+    bundle.auditLogs.forEach { log -> allocateId("financial_audit_logs", log.id) { ++nextAuditId } }
+    bundle.financialBaselines.forEach { b -> allocateId("financial_invoice_baselines", b.id) { ++nextBaselineId } }
+    bundle.financialAdjustmentEvents.forEach { ev -> allocateId("financial_adjustment_events", ev.id) { ++nextAdjId } }
+    bundle.financialOperations.forEach { op -> allocateId("financial_operations", op.id) { ++nextOpId } }
+
+    fun mapSelf(entityType: String, remoteId: Long): Long {
+      val key = "$entityType:$remoteId"
+      return assigned[key] ?: remoteId
+    }
+    fun mapFk(entityType: String, remoteId: Long): Long {
+      val key = "$entityType:$remoteId"
+      return assigned[key] ?: preExistingOriginRemaps[key] ?: remoteId
+    }
     fun mapFkOrNull(entityType: String, remoteId: Long?): Long? = remoteId?.let { mapFk(entityType, it) }
 
+    // PASS 2: Rewrite all primary IDs and foreign keys across all 26 entities
     val products = bundle.products.map { (p, u) ->
-      val newPid = remapId("products", p.id) { ++nextProductId }
+      val newPid = mapSelf("products", p.id)
       p.copy(id = newPid) to u.copy(id = 0L, productId = newPid)
     }
     val suppliers = bundle.suppliers.map { s ->
-      s.copy(id = remapId("suppliers", s.id) { ++nextSupplierId })
+      s.copy(id = mapSelf("suppliers", s.id))
     }
     val customers = bundle.customers.map { c ->
-      c.copy(id = remapId("customers", c.id) { ++nextCustomerId })
+      c.copy(id = mapSelf("customers", c.id))
     }
     val customerPrices = bundle.customerPrices.map { cp ->
       cp.copy(
-        id = remapId("customer_product_prices", cp.id) { ++nextCustPriceId },
+        id = mapSelf("customer_product_prices", cp.id),
         customerId = mapFk("customers", cp.customerId),
         productId = mapFk("products", cp.productId)
       )
     }
     val productSuppliers = bundle.productSuppliers.map { ps ->
       ps.copy(
-        id = remapId("product_suppliers", ps.id) { ++nextProdSupId },
+        id = mapSelf("product_suppliers", ps.id),
         productId = mapFk("products", ps.productId),
         supplierId = mapFk("suppliers", ps.supplierId)
       )
     }
     val purchaseInvoices = bundle.purchaseInvoices.map { inv ->
       inv.copy(
-        id = remapId("purchase_invoices", inv.id) { ++nextPInvId },
+        id = mapSelf("purchase_invoices", inv.id),
         supplierId = mapFk("suppliers", inv.supplierId)
       )
     }
     val batches = bundle.batches.map { b ->
       b.copy(
-        id = remapId("product_batches", b.id) { ++nextBatchId },
+        id = mapSelf("product_batches", b.id),
         productId = mapFk("products", b.productId),
         purchaseInvoiceId = mapFkOrNull("purchase_invoices", b.purchaseInvoiceId)
       )
     }
     val purchaseInvoiceItems = bundle.purchaseInvoiceItems.map { item ->
       item.copy(
-        id = remapId("purchase_invoice_items", item.id) { ++nextPItemId },
+        id = mapSelf("purchase_invoice_items", item.id),
         purchaseInvoiceId = mapFk("purchase_invoices", item.purchaseInvoiceId),
         productId = mapFk("products", item.productId)
       )
     }
     val salesInvoices = bundle.salesInvoices.map { inv ->
       inv.copy(
-        id = remapId("sales_invoices", inv.id) { ++nextSInvId },
+        id = mapSelf("sales_invoices", inv.id),
         customerId = mapFk("customers", inv.customerId)
       )
     }
     val salesInvoiceItems = bundle.salesInvoiceItems.map { item ->
       item.copy(
-        id = remapId("sales_invoice_items", item.id) { ++nextSItemId },
+        id = mapSelf("sales_invoice_items", item.id),
         salesInvoiceId = mapFk("sales_invoices", item.salesInvoiceId),
         productId = mapFk("products", item.productId),
         batchId = mapFk("product_batches", item.batchId)
       )
     }
     val stockMovements = bundle.stockMovements.map { m ->
-      val mappedRefId = when (m.referenceType) {
-        "SALES_INVOICE" -> mapFk("sales_invoices", m.referenceId)
-        "PURCHASE_INVOICE" -> mapFk("purchase_invoices", m.referenceId)
-        "SALES_RETURN" -> mapFk("sales_returns", m.referenceId)
-        "PURCHASE_RETURN" -> mapFk("purchase_returns", m.referenceId)
-        else -> m.referenceId
-      }
+      val refCol = resolveEntityCollectionForReferenceType(m.referenceType)
+      val mappedRefId = if (refCol != null) mapFk(refCol, m.referenceId) else m.referenceId
       m.copy(
-        id = remapId("stock_movements", m.id) { ++nextMovementId },
+        id = mapSelf("stock_movements", m.id),
         productId = mapFk("products", m.productId),
         batchId = mapFkOrNull("product_batches", m.batchId),
         referenceId = mappedRefId
@@ -207,14 +423,17 @@ object CloudRestoreApplicator {
     }
     val salesReturns = bundle.salesReturns.map { r ->
       r.copy(
-        id = remapId("sales_returns", r.id) { ++nextSRetId },
+        id = mapSelf("sales_returns", r.id),
         salesInvoiceId = mapFk("sales_invoices", r.salesInvoiceId),
-        customerId = mapFk("customers", r.customerId)
+        customerId = mapFk("customers", r.customerId),
+        creditNoteId = mapFkOrNull("credit_debit_notes", r.creditNoteId),
+        refundRecordId = mapFkOrNull("refund_records", r.refundRecordId),
+        subledgerEntryId = mapFkOrNull("subledger_entries", r.subledgerEntryId)
       )
     }
     val salesReturnItems = bundle.salesReturnItems.map { item ->
       item.copy(
-        id = remapId("sales_return_items", item.id) { ++nextSRetItemId },
+        id = mapSelf("sales_return_items", item.id),
         salesReturnId = mapFk("sales_returns", item.salesReturnId),
         originalSalesInvoiceItemId = mapFkOrNull("sales_invoice_items", item.originalSalesInvoiceItemId),
         productId = mapFk("products", item.productId),
@@ -223,14 +442,17 @@ object CloudRestoreApplicator {
     }
     val purchaseReturns = bundle.purchaseReturns.map { r ->
       r.copy(
-        id = remapId("purchase_returns", r.id) { ++nextPRetId },
+        id = mapSelf("purchase_returns", r.id),
         purchaseInvoiceId = mapFk("purchase_invoices", r.purchaseInvoiceId),
-        supplierId = mapFk("suppliers", r.supplierId)
+        supplierId = mapFk("suppliers", r.supplierId),
+        debitNoteId = mapFkOrNull("credit_debit_notes", r.debitNoteId),
+        refundRecordId = mapFkOrNull("refund_records", r.refundRecordId),
+        subledgerEntryId = mapFkOrNull("subledger_entries", r.subledgerEntryId)
       )
     }
     val purchaseReturnItems = bundle.purchaseReturnItems.map { item ->
       item.copy(
-        id = remapId("purchase_return_items", item.id) { ++nextPRetItemId },
+        id = mapSelf("purchase_return_items", item.id),
         purchaseReturnId = mapFk("purchase_returns", item.purchaseReturnId),
         originalPurchaseInvoiceItemId = mapFkOrNull("purchase_invoice_items", item.originalPurchaseInvoiceItemId),
         productId = mapFk("products", item.productId),
@@ -239,15 +461,10 @@ object CloudRestoreApplicator {
     }
     val subledgerEntries = bundle.subledgerEntries.map { entry ->
       val partyEntity = if (entry.partyType.name == "CUSTOMER") "customers" else "suppliers"
-      val mappedRef = when (entry.referenceType) {
-        "SALES_INVOICE" -> mapFk("sales_invoices", entry.referenceId)
-        "PURCHASE_INVOICE" -> mapFk("purchase_invoices", entry.referenceId)
-        "SALES_RETURN" -> mapFk("sales_returns", entry.referenceId)
-        "PURCHASE_RETURN" -> mapFk("purchase_returns", entry.referenceId)
-        else -> entry.referenceId
-      }
+      val refCol = resolveEntityCollectionForReferenceType(entry.referenceType, entry.partyType.name)
+      val mappedRef = if (refCol != null) mapFk(refCol, entry.referenceId) else entry.referenceId
       entry.copy(
-        id = remapId("subledger_entries", entry.id) { ++nextSubledgerId },
+        id = mapSelf("subledger_entries", entry.id),
         partyId = mapFk(partyEntity, entry.partyId),
         referenceId = mappedRef
       )
@@ -256,7 +473,7 @@ object CloudRestoreApplicator {
       val partyEntity = if (alloc.partyType.name == "CUSTOMER") "customers" else "suppliers"
       val invEntity = if (alloc.partyType.name == "CUSTOMER") "sales_invoices" else "purchase_invoices"
       alloc.copy(
-        id = remapId("payment_allocations", alloc.id) { ++nextAllocId },
+        id = mapSelf("payment_allocations", alloc.id),
         paymentId = mapFk("subledger_entries", alloc.paymentId),
         partyId = mapFk(partyEntity, alloc.partyId),
         invoiceId = mapFkOrNull(invEntity, alloc.invoiceId)
@@ -267,7 +484,7 @@ object CloudRestoreApplicator {
       val invEntity = if (n.partyType.name == "CUSTOMER") "sales_invoices" else "purchase_invoices"
       val retEntity = if (n.partyType.name == "CUSTOMER") "sales_returns" else "purchase_returns"
       n.copy(
-        id = remapId("credit_debit_notes", n.id) { ++nextNoteId },
+        id = mapSelf("credit_debit_notes", n.id),
         partyId = mapFk(partyEntity, n.partyId),
         linkedInvoiceId = mapFkOrNull(invEntity, n.linkedInvoiceId),
         linkedReturnId = mapFkOrNull(retEntity, n.linkedReturnId),
@@ -276,55 +493,63 @@ object CloudRestoreApplicator {
     }
     val refundRecords = bundle.refundRecords.map { r ->
       val partyEntity = if (r.partyType.name == "CUSTOMER") "customers" else "suppliers"
+      val srcCol = resolveEntityCollectionForReferenceType(r.sourceType.name, r.partyType.name)
       r.copy(
-        id = remapId("refund_records", r.id) { ++nextRefundId },
+        id = mapSelf("refund_records", r.id),
         partyId = mapFk(partyEntity, r.partyId),
+        sourceId = if (srcCol != null) mapFk(srcCol, r.sourceId) else r.sourceId,
         subledgerEntryId = mapFkOrNull("subledger_entries", r.subledgerEntryId)
       )
     }
     val expenses = bundle.expenses.map { e ->
-      e.copy(id = remapId("expenses", e.id) { ++nextExpenseId })
+      e.copy(id = mapSelf("expenses", e.id))
     }
     val paymentReminders = bundle.paymentReminders.map { rem ->
       rem.copy(
-        id = remapId("payment_reminders", rem.id) { ++nextReminderId },
+        id = mapSelf("payment_reminders", rem.id),
         customerId = mapFk("customers", rem.customerId)
       )
     }
     val paymentReminderInvoices = bundle.paymentReminderInvoices.map { ri ->
       ri.copy(
-        id = remapId("payment_reminder_invoices", ri.id) { ++nextRemInvId },
+        id = mapSelf("payment_reminder_invoices", ri.id),
         reminderId = mapFk("payment_reminders", ri.reminderId),
         salesInvoiceId = mapFk("sales_invoices", ri.salesInvoiceId)
       )
     }
     val auditLogs = bundle.auditLogs.map { log ->
-      log.copy(id = remapId("financial_audit_logs", log.id) { ++nextAuditId })
+      val entityCol = resolveEntityCollectionForReferenceType(log.entityType, log.relatedPartyType?.name)
+      val partyCol = log.relatedPartyType?.let { if (it.name == "CUSTOMER") "customers" else "suppliers" }
+      log.copy(
+        id = mapSelf("financial_audit_logs", log.id),
+        entityId = if (entityCol != null) mapFk(entityCol, log.entityId) else log.entityId,
+        relatedPartyId = if (partyCol != null) mapFkOrNull(partyCol, log.relatedPartyId) else log.relatedPartyId
+      )
     }
     val financialBaselines = bundle.financialBaselines.map { b ->
       val invEntity = if (b.invoiceType == "SALES") "sales_invoices" else "purchase_invoices"
       val partyEntity = if (b.partyType.name == "CUSTOMER") "customers" else "suppliers"
       b.copy(
-        id = remapId("financial_invoice_baselines", b.id) { ++nextBaselineId },
+        id = mapSelf("financial_invoice_baselines", b.id),
         invoiceId = mapFk(invEntity, b.invoiceId),
         partyId = mapFk(partyEntity, b.partyId)
       )
     }
     val financialAdjustmentEvents = bundle.financialAdjustmentEvents.map { ev ->
-      val srcEntity = when (ev.sourceEntityType) {
-        "SALES_INVOICE" -> "sales_invoices"
-        "PURCHASE_INVOICE" -> "purchase_invoices"
-        else -> null
-      }
+      val srcEntity = resolveEntityCollectionForReferenceType(ev.sourceEntityType, ev.relatedPartyType?.name)
       val partyEntity = ev.relatedPartyType?.let { if (it.name == "CUSTOMER") "customers" else "suppliers" }
       ev.copy(
-        id = remapId("financial_adjustment_events", ev.id) { ++nextAdjId },
+        id = mapSelf("financial_adjustment_events", ev.id),
         sourceEntityId = if (srcEntity != null) mapFk(srcEntity, ev.sourceEntityId) else ev.sourceEntityId,
         relatedPartyId = if (partyEntity != null) mapFkOrNull(partyEntity, ev.relatedPartyId) else ev.relatedPartyId
       )
     }
     val financialOperations = bundle.financialOperations.map { op ->
-      op.copy(id = remapId("financial_operations", op.id) { ++nextOpId })
+      val resCol = resolveEntityCollectionForReferenceType(op.resultEntityType)
+      op.copy(
+        id = mapSelf("financial_operations", op.id),
+        resultEntityId = if (resCol != null) mapFk(resCol, op.resultEntityId) else op.resultEntityId
+      )
     }
 
     return RemapOutcome(

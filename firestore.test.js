@@ -891,3 +891,195 @@ test("Manual refund_records & credit_debit_notes enforce terminal locks", async 
     })
   );
 });
+
+// =========================================================================
+// 7. Secure Oversized Batch Publication (VALIDATED_CHUNKS & sync_staged_chunks lockout)
+// =========================================================================
+
+test("VALIDATED_CHUNKS enforces full schema validation per doc, SHA-256 manifest rules & locks sync_staged_chunks writes", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const created = ts(-4000);
+  const validSha64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+  // 1. ALL client writes to legacy sync_staged_chunks MUST be denied (zero unvalidated opsJson blobs)
+  await assertFails(
+    aliceDb.collection(`users/${ALICE_UID}/sync_staged_chunks`).doc("batch_big_1_c1").set({
+      userId: ALICE_UID,
+      batchId: "batch_big_1",
+      txGroupId: "g_devA_tx_sinv_500",
+      originDeviceId: "devA",
+      chunkIndex: 1,
+      totalChunks: 2,
+      operationCount: 200,
+      chunkSha256: validSha64,
+      opsJson: "{\"ops\":[]}",
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+  await assertFails(
+    aliceDb.collection(`users/${ALICE_UID}/sync_staged_chunks`).doc("batch_big_1_c1").update({
+      opsJson: "{\"ops\":[1]}",
+    })
+  );
+  await assertFails(
+    aliceDb.collection(`users/${ALICE_UID}/sync_staged_chunks`).doc("batch_big_1_c1").delete()
+  );
+  // Cross-user read on sync_staged_chunks denied
+  await assertFails(
+    bobDb.collection(`users/${ALICE_UID}/sync_staged_chunks`).doc("batch_big_1_c1").get()
+  );
+
+  // 2. Valid financial document tagged with stagedBatchId passes full Firestore rules validation
+  await assertSucceeds(
+    aliceDb.collection(`users/${ALICE_UID}/expenses`).doc("exp_staged_ok").set({
+      userId: ALICE_UID,
+      localId: 901,
+      globalSyncId: "exp_staged_ok",
+      originDeviceId: "devA",
+      txGroupId: "g_devA_tx_exp_901",
+      stagedBatchId: "batch_big_1",
+      category: "MISCELLANEOUS",
+      amountPaise: 5000,
+      expenseDateEpochMs: 1700000000000,
+      paymentMethod: "CASH",
+      referenceNumber: "REF-901",
+      notes: "Validated chunk expense",
+      idempotencyKey: "exp-staged-901",
+      localCreatedAtMs: 1700000000000,
+      contentHash: "exphash90101",
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+
+  // 3. Invalid financial payload MUST STILL be rejected even when tagged with stagedBatchId
+  await assertFails(
+    aliceDb.collection(`users/${ALICE_UID}/expenses`).doc("exp_staged_bad").set({
+      userId: ALICE_UID,
+      localId: 902,
+      globalSyncId: "exp_staged_bad",
+      originDeviceId: "devA",
+      txGroupId: "g_devA_tx_exp_902",
+      stagedBatchId: "batch_big_1",
+      category: "MISCELLANEOUS",
+      amountPaise: -500, // negative amount violates accounting invariant
+      expenseDateEpochMs: 1700000000000,
+      paymentMethod: "CASH",
+      referenceNumber: "REF-902",
+      notes: "Invalid negative expense",
+      idempotencyKey: "exp-staged-902",
+      localCreatedAtMs: 1700000000000,
+      contentHash: "exphash90201",
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+
+  // 4. Reject invalid stagedBatchId format (spaces / unsafe chars)
+  await assertFails(
+    aliceDb.collection(`users/${ALICE_UID}/expenses`).doc("exp_staged_badid").set({
+      userId: ALICE_UID,
+      localId: 903,
+      globalSyncId: "exp_staged_badid",
+      originDeviceId: "devA",
+      txGroupId: "g_devA_tx_exp_903",
+      stagedBatchId: "bad id with spaces!",
+      category: "MISCELLANEOUS",
+      amountPaise: 5000,
+      expenseDateEpochMs: 1700000000000,
+      paymentMethod: "CASH",
+      referenceNumber: "REF-903",
+      notes: "Bad stagedBatchId",
+      idempotencyKey: "exp-staged-903",
+      localCreatedAtMs: 1700000000000,
+      contentHash: "exphash90301",
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+
+  // 5. Reject legacy STAGED_CHUNKS publicationMode on sync_batches
+  await assertFails(
+    aliceDb.collection(`users/${ALICE_UID}/sync_batches`).doc("batch_legacy_rejected").set({
+      userId: ALICE_UID,
+      batchId: "batch_legacy_rejected",
+      originDeviceId: "devA",
+      txGroupId: "g_devA_tx_sinv_500",
+      operationCount: 460,
+      batchHash: validSha64,
+      committedAtEpochMs: 1700000005000,
+      entityTypesSummary: "products:460",
+      publicationMode: "STAGED_CHUNKS",
+      totalChunks: 3,
+      manifestSha256: validSha64,
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+
+  // 6. Reject VALIDATED_CHUNKS manifest missing upsertedDocCount or invalid manifestSha256
+  await assertFails(
+    aliceDb.collection(`users/${ALICE_UID}/sync_batches`).doc("batch_big_missing_cnt").set({
+      userId: ALICE_UID,
+      batchId: "batch_big_missing_cnt",
+      originDeviceId: "devA",
+      txGroupId: "g_devA_tx_sinv_500",
+      operationCount: 460,
+      batchHash: validSha64,
+      committedAtEpochMs: 1700000005000,
+      entityTypesSummary: "products:460",
+      publicationMode: "VALIDATED_CHUNKS",
+      totalChunks: 2,
+      manifestSha256: validSha64,
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+  await assertFails(
+    aliceDb.collection(`users/${ALICE_UID}/sync_batches`).doc("batch_big_bad_sha").set({
+      userId: ALICE_UID,
+      batchId: "batch_big_bad_sha",
+      originDeviceId: "devA",
+      txGroupId: "g_devA_tx_sinv_500",
+      operationCount: 460,
+      upsertedDocCount: 460,
+      batchHash: validSha64,
+      committedAtEpochMs: 1700000005000,
+      entityTypesSummary: "products:460",
+      publicationMode: "VALIDATED_CHUNKS",
+      totalChunks: 2,
+      manifestSha256: "short_not_sha256",
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+
+  // 7. Accept valid VALIDATED_CHUNKS manifest receipt (64-char hex SHA-256 + upsertedDocCount)
+  await assertSucceeds(
+    aliceDb.collection(`users/${ALICE_UID}/sync_batches`).doc("batch_big_1").set({
+      userId: ALICE_UID,
+      batchId: "batch_big_1",
+      originDeviceId: "devA",
+      txGroupId: "g_devA_tx_sinv_500",
+      operationCount: 460,
+      upsertedDocCount: 460,
+      batchHash: validSha64,
+      committedAtEpochMs: 1700000005000,
+      entityTypesSummary: "products:460",
+      publicationMode: "VALIDATED_CHUNKS",
+      totalChunks: 2,
+      manifestSha256: validSha64,
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+
+  // 8. Manifest remains strictly append-only (no update/delete) and owner-isolated
+  await assertFails(aliceDb.collection(`users/${ALICE_UID}/sync_batches`).doc("batch_big_1").update({ upsertedDocCount: 1 }));
+  await assertFails(aliceDb.collection(`users/${ALICE_UID}/sync_batches`).doc("batch_big_1").delete());
+  await assertFails(bobDb.collection(`users/${ALICE_UID}/sync_batches`).doc("batch_big_1").get());
+});
+
+

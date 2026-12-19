@@ -801,9 +801,10 @@ class Phase1V6FoundationTest {
 
       val migratedDb = migrationHelper.runMigrationsAndValidate(
         dbName,
-        6,
+        7,
         true,
-        DatabaseMigrations.MIGRATION_5_6
+        DatabaseMigrations.MIGRATION_5_6,
+        DatabaseMigrations.MIGRATION_6_7
       )
 
       // Verify NULL vs 0L preserved on products/prices/suppliers

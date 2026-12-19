@@ -21,10 +21,13 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -36,6 +39,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.sync.SyncNetworkPreference
 import com.example.domain.engine.ConflictResolutionStrategy
 import com.example.ui.theme.FigmaAmber
 import com.example.ui.theme.FigmaInk
@@ -258,48 +262,130 @@ fun CloudSyncSection(
                           color = FigmaMuted
                         )
                       }
+                      conflict.stockReconciliation?.let { stock ->
+                        Surface(
+                          color = if (stock.isOversold) FigmaRed.copy(alpha = 0.08f) else FigmaSoftTeal,
+                          shape = RoundedCornerShape(8.dp),
+                          modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp)
+                            .border(
+                              1.dp,
+                              if (stock.isOversold) FigmaRed.copy(alpha = 0.5f) else FigmaTeal.copy(alpha = 0.6f),
+                              RoundedCornerShape(8.dp)
+                            )
+                            .testTag("stock_conflict_preview_${conflict.localId}")
+                        ) {
+                          Column(
+                            modifier = Modifier.padding(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                          ) {
+                            Text(
+                              text = if (stock.isOversold) {
+                                "OVERSOLD STOCK WARNING (${stock.movementDerivedQtyPieces} pcs)"
+                              } else {
+                                "Movement-Reconciled Balance: ${stock.movementDerivedQtyPieces} pcs"
+                              },
+                              style = MaterialTheme.typography.labelSmall,
+                              fontWeight = FontWeight.Bold,
+                              color = if (stock.isOversold) FigmaRed else FigmaNavy
+                            )
+                            Text(
+                              text = stock.explanation,
+                              style = MaterialTheme.typography.labelSmall,
+                              color = FigmaInk
+                            )
+                            if (!stock.isOversold) {
+                              Button(
+                                onClick = { cloudSyncViewModel.reconcileStockConflict(conflict) },
+                                enabled = !syncState.isSyncing && !syncState.isCloudSyncPaused,
+                                colors = ButtonDefaults.buttonColors(containerColor = FigmaTeal, contentColor = FigmaWhite),
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier
+                                  .fillMaxWidth()
+                                  .defaultMinSize(minHeight = 48.dp)
+                                  .testTag("conflict_reconcile_stock_${conflict.localId}")
+                              ) {
+                                Text(
+                                  text = "Reconcile Stock (${stock.movementDerivedQtyPieces} pcs)",
+                                  style = MaterialTheme.typography.labelMedium,
+                                  fontWeight = FontWeight.SemiBold
+                                )
+                              }
+                            }
+                          }
+                        }
+                      }
                     }
                   }
-                  Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(
-                      onClick = {
-                        cloudSyncViewModel.resolveConflictGroup(
-                          group,
-                          ConflictResolutionStrategy.KEEP_LOCAL_OVERWRITE_CLOUD
-                        )
-                      },
-                      enabled = !syncState.isSyncing && !syncState.isCloudSyncPaused,
+                  val containsStockBatchConflict = group.candidates.any { it.entityType == "product_batches" }
+                  val hasOversoldStock = group.candidates.any { it.stockReconciliation?.isOversold == true }
+                  if (containsStockBatchConflict) {
+                    Surface(
+                      color = if (hasOversoldStock) FigmaRed.copy(alpha = 0.08f) else FigmaAmber.copy(alpha = 0.10f),
+                      shape = RoundedCornerShape(8.dp),
                       modifier = Modifier
-                        .weight(1f)
-                        .defaultMinSize(minHeight = 48.dp)
-                        .testTag("conflict_keep_local_${group.groupId}")
+                        .fillMaxWidth()
+                        .border(
+                          1.dp,
+                          if (hasOversoldStock) FigmaRed.copy(alpha = 0.45f) else FigmaAmber.copy(alpha = 0.5f),
+                          RoundedCornerShape(8.dp)
+                        )
+                        .testTag("stock_conflict_unsafe_actions_blocked_${group.groupId}")
                     ) {
                       Text(
-                        text = if (group.candidates.size > 1) "Keep Local Group" else "Keep Local",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = FigmaNavy,
-                        fontWeight = FontWeight.SemiBold
+                        text = if (hasOversoldStock) {
+                          "Keep Local / Use Cloud disabled for stock safety. Both original sales and stock movements are preserved. Record a legitimate sales edit, return, or stock receipt first, then reconcile from verified movements."
+                        } else {
+                          "Keep Local / Use Cloud disabled for stock batches. Use Reconcile Stock from verified movements above to preserve all sales and stock history."
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (hasOversoldStock) FigmaRed else FigmaInk,
+                        modifier = Modifier.padding(10.dp)
                       )
                     }
-                    OutlinedButton(
-                      onClick = {
-                        cloudSyncViewModel.resolveConflictGroup(
-                          group,
-                          ConflictResolutionStrategy.APPLY_CLOUD_TO_LOCAL
+                  } else {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                      OutlinedButton(
+                        onClick = {
+                          cloudSyncViewModel.resolveConflictGroup(
+                            group,
+                            ConflictResolutionStrategy.KEEP_LOCAL_OVERWRITE_CLOUD
+                          )
+                        },
+                        enabled = !syncState.isSyncing && !syncState.isCloudSyncPaused,
+                        modifier = Modifier
+                          .weight(1f)
+                          .defaultMinSize(minHeight = 48.dp)
+                          .testTag("conflict_keep_local_${group.groupId}")
+                      ) {
+                        Text(
+                          text = if (group.candidates.size > 1) "Keep Local Group" else "Keep Local",
+                          style = MaterialTheme.typography.labelMedium,
+                          color = FigmaNavy,
+                          fontWeight = FontWeight.SemiBold
                         )
-                      },
-                      enabled = !syncState.isSyncing && !syncState.isCloudSyncPaused,
-                      modifier = Modifier
-                        .weight(1f)
-                        .defaultMinSize(minHeight = 48.dp)
-                        .testTag("conflict_use_cloud_${group.groupId}")
-                    ) {
-                      Text(
-                        text = if (group.candidates.size > 1) "Use Cloud Group" else "Use Cloud",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = FigmaTeal,
-                        fontWeight = FontWeight.SemiBold
-                      )
+                      }
+                      OutlinedButton(
+                        onClick = {
+                          cloudSyncViewModel.resolveConflictGroup(
+                            group,
+                            ConflictResolutionStrategy.APPLY_CLOUD_TO_LOCAL
+                          )
+                        },
+                        enabled = !syncState.isSyncing && !syncState.isCloudSyncPaused,
+                        modifier = Modifier
+                          .weight(1f)
+                          .defaultMinSize(minHeight = 48.dp)
+                          .testTag("conflict_use_cloud_${group.groupId}")
+                      ) {
+                        Text(
+                          text = if (group.candidates.size > 1) "Use Cloud Group" else "Use Cloud",
+                          style = MaterialTheme.typography.labelMedium,
+                          color = FigmaTeal,
+                          fontWeight = FontWeight.SemiBold
+                        )
+                      }
                     }
                   }
                 }
@@ -312,6 +398,62 @@ fun CloudSyncSection(
           modifier = Modifier.fillMaxWidth(),
           verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+          if (!syncState.isCloudSyncPaused) {
+            HorizontalDivider(color = FigmaLine)
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+              Column(modifier = Modifier.weight(1f)) {
+                Text(
+                  text = "Daily Automatic Cloud Sync",
+                  style = MaterialTheme.typography.bodyMedium,
+                  fontWeight = FontWeight.SemiBold,
+                  color = FigmaInk
+                )
+                Text(
+                  text = "Runs once every 24 hours in the background via WorkManager.",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = FigmaMuted
+                )
+              }
+              Switch(
+                checked = syncState.autoSyncDailyEnabled,
+                onCheckedChange = { cloudSyncViewModel.setDailyAutoSyncEnabled(it) },
+                enabled = !syncState.isSyncing && syncState.isLiveSyncActivatedForUid,
+                modifier = Modifier.testTag("cloud_auto_sync_daily_switch")
+              )
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+              Text(
+                text = "Network Preference",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = FigmaInk
+              )
+              Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                SyncNetworkPreference.entries.forEach { pref ->
+                  val selected = syncState.syncNetworkPreference == pref
+                  FilterChip(
+                    selected = selected,
+                    onClick = { cloudSyncViewModel.setSyncNetworkPreference(pref) },
+                    label = {
+                      Text(
+                        text = if (pref == SyncNetworkPreference.WIFI_ONLY) "Wi-Fi only" else "Wi-Fi or mobile",
+                        style = MaterialTheme.typography.labelMedium
+                      )
+                    },
+                    modifier = Modifier
+                      .defaultMinSize(minHeight = 48.dp)
+                      .testTag("cloud_network_pref_${pref.name.lowercase()}")
+                  )
+                }
+              }
+            }
+          }
+
           Button(
             onClick = { cloudSyncViewModel.syncNow(forceRetryFailed = true) },
             enabled = !syncState.isSyncing && !syncState.isCloudSyncPaused,
@@ -329,11 +471,25 @@ fun CloudSyncSection(
             } else if (syncState.isCloudSyncPaused) {
               Icon(Icons.Default.Sync, contentDescription = null)
               Spacer(modifier = Modifier.width(8.dp))
-              Text("Sync Paused (Phase 1)", fontWeight = FontWeight.SemiBold)
+              Text("Sync Paused", fontWeight = FontWeight.SemiBold)
             } else {
               Icon(Icons.Default.Sync, contentDescription = null)
               Spacer(modifier = Modifier.width(8.dp))
               Text("Sync Now", fontWeight = FontWeight.SemiBold)
+            }
+          }
+
+          if (syncState.isLiveSyncActivatedForUid) {
+            OutlinedButton(
+              onClick = { cloudSyncViewModel.pauseCloudSync() },
+              enabled = !syncState.isSyncing,
+              shape = RoundedCornerShape(10.dp),
+              modifier = Modifier
+                .fillMaxWidth()
+                .defaultMinSize(minHeight = 48.dp)
+                .testTag("cloud_pause_sync_btn")
+            ) {
+              Text("Pause Cloud Sync", color = FigmaNavy, fontWeight = FontWeight.SemiBold)
             }
           }
 
@@ -352,6 +508,13 @@ fun CloudSyncSection(
           }
         }
       }
+    }
+
+    if (syncState.preFlight.isAvailable) {
+      CloudSyncPreActivationCard(
+        preFlight = syncState.preFlight,
+        cloudSyncViewModel = cloudSyncViewModel
+      )
     }
   }
 }

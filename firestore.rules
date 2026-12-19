@@ -49,10 +49,15 @@ service cloud.firestore {
       return v is string && v.size() >= 8 && v.size() <= 128;
     }
 
+    function isValidSha256Hex(v) {
+      return v is string && v.size() == 64 && v.matches('^[a-fA-F0-9]+$');
+    }
+
     function isValidSyncIdentity(data) {
       return (!('globalSyncId' in data) || isValidId(data.globalSyncId)) &&
              (!('originDeviceId' in data) || isValidStr(data.originDeviceId, 1, 80)) &&
-             (!('txGroupId' in data) || isValidStr(data.txGroupId, 1, 128));
+             (!('txGroupId' in data) || isValidStr(data.txGroupId, 1, 128)) &&
+             (!('stagedBatchId' in data) || isValidId(data.stagedBatchId));
     }
 
     function preservesImmutableSyncIdentity(inc, ext) {
@@ -726,9 +731,14 @@ service cloud.firestore {
              isValidStr(data.originDeviceId, 1, 80) &&
              (!('txGroupId' in data) || isValidStr(data.txGroupId, 1, 128)) &&
              isNonNegInt(data.operationCount) && data.operationCount > 0 &&
+             (!('upsertedDocCount' in data) || isNonNegInt(data.upsertedDocCount)) &&
              isValidHash(data.batchHash) &&
              isNonNegInt(data.committedAtEpochMs) &&
-             (!('entityTypesSummary' in data) || isValidStr(data.entityTypesSummary, 0, 500));
+             (!('entityTypesSummary' in data) || isValidStr(data.entityTypesSummary, 0, 500)) &&
+             (!('publicationMode' in data) || data.publicationMode in ['ATOMIC_SINGLE_BATCH', 'VALIDATED_CHUNKS']) &&
+             (!('totalChunks' in data) || (data.totalChunks is int && data.totalChunks >= 1)) &&
+             (!('manifestSha256' in data) || isValidSha256Hex(data.manifestSha256)) &&
+             (!('publicationMode' in data) || data.publicationMode != 'VALIDATED_CHUNKS' || ('totalChunks' in data && 'upsertedDocCount' in data && 'manifestSha256' in data));
     }
 
     // =========================================================
@@ -756,7 +766,7 @@ service cloud.firestore {
         allow list: if isOwner(userId);
         allow create: if isOwner(userId) && isValidId(docId) &&
                          incoming().keys().hasAll(['userId', 'localId', 'name', 'sku', 'category', 'defaultPurchasePricePaise', 'defaultSellingPricePaise', 'minStockLevelPieces', 'piecesPerBox', 'boxesPerCarton', 'active', 'localCreatedAtMs', 'localUpdatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'unitLocalId', 'name', 'sku', 'category', 'defaultPurchasePricePaise', 'defaultSellingPricePaise', 'defaultPurchasePricePerBoxPaise', 'defaultSellingPricePerBoxPaise', 'minStockLevelPieces', 'piecesPerBox', 'boxesPerCarton', 'active', 'localCreatedAtMs', 'localUpdatedAtMs', 'deletedAtEpochMs', 'contentHash', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'stagedBatchId', 'unitLocalId', 'name', 'sku', 'category', 'defaultPurchasePricePaise', 'defaultSellingPricePaise', 'defaultPurchasePricePerBoxPaise', 'defaultSellingPricePerBoxPaise', 'minStockLevelPieces', 'piecesPerBox', 'boxesPerCarton', 'active', 'localCreatedAtMs', 'localUpdatedAtMs', 'deletedAtEpochMs', 'contentHash', 'createdAt', 'updatedAt']) &&
                          isValidTimestamp(incoming().createdAt) && isValidTimestamp(incoming().updatedAt) &&
                          isValidProduct(incoming(), userId);
         allow update: if isOwner(userId) && isValidId(docId) &&
@@ -767,7 +777,7 @@ service cloud.firestore {
                          incoming().createdAt == existing().createdAt &&
                          incoming().localUpdatedAtMs >= existing().localUpdatedAtMs &&
                          isValidTimestamp(incoming().updatedAt) &&
-                         incoming().diff(existing()).affectedKeys().hasOnly(['name', 'sku', 'category', 'defaultPurchasePricePaise', 'defaultSellingPricePaise', 'defaultPurchasePricePerBoxPaise', 'defaultSellingPricePerBoxPaise', 'unitLocalId', 'minStockLevelPieces', 'piecesPerBox', 'boxesPerCarton', 'active', 'localUpdatedAtMs', 'deletedAtEpochMs', 'txGroupId', 'contentHash', 'updatedAt']);
+                         incoming().diff(existing()).affectedKeys().hasOnly(['name', 'sku', 'category', 'defaultPurchasePricePaise', 'defaultSellingPricePaise', 'defaultPurchasePricePerBoxPaise', 'defaultSellingPricePerBoxPaise', 'unitLocalId', 'minStockLevelPieces', 'piecesPerBox', 'boxesPerCarton', 'active', 'localUpdatedAtMs', 'deletedAtEpochMs', 'txGroupId', 'stagedBatchId', 'contentHash', 'updatedAt']);
         allow delete: if false;
       }
 
@@ -776,7 +786,7 @@ service cloud.firestore {
         allow list: if isOwner(userId);
         allow create: if isOwner(userId) && isValidId(docId) &&
                          incoming().keys().hasAll(['userId', 'localId', 'name', 'contactPerson', 'phoneNumber', 'address', 'openingBalancePaise', 'openingBalanceDateEpochMs', 'creditTermsDays', 'creditLimitPaise', 'active', 'localCreatedAtMs', 'localUpdatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'name', 'contactPerson', 'phoneNumber', 'address', 'openingBalancePaise', 'openingBalanceDateEpochMs', 'creditTermsDays', 'creditLimitPaise', 'active', 'localCreatedAtMs', 'localUpdatedAtMs', 'deletedAtEpochMs', 'contentHash', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'stagedBatchId', 'name', 'contactPerson', 'phoneNumber', 'address', 'openingBalancePaise', 'openingBalanceDateEpochMs', 'creditTermsDays', 'creditLimitPaise', 'active', 'localCreatedAtMs', 'localUpdatedAtMs', 'deletedAtEpochMs', 'contentHash', 'createdAt', 'updatedAt']) &&
                          isValidTimestamp(incoming().createdAt) && isValidTimestamp(incoming().updatedAt) &&
                          isValidSupplier(incoming(), userId);
         allow update: if isOwner(userId) && isValidId(docId) &&
@@ -787,7 +797,7 @@ service cloud.firestore {
                          incoming().createdAt == existing().createdAt &&
                          incoming().localUpdatedAtMs >= existing().localUpdatedAtMs &&
                          isValidTimestamp(incoming().updatedAt) &&
-                         incoming().diff(existing()).affectedKeys().hasOnly(['name', 'contactPerson', 'phoneNumber', 'address', 'openingBalancePaise', 'openingBalanceDateEpochMs', 'creditTermsDays', 'creditLimitPaise', 'active', 'localUpdatedAtMs', 'deletedAtEpochMs', 'txGroupId', 'contentHash', 'updatedAt']);
+                         incoming().diff(existing()).affectedKeys().hasOnly(['name', 'contactPerson', 'phoneNumber', 'address', 'openingBalancePaise', 'openingBalanceDateEpochMs', 'creditTermsDays', 'creditLimitPaise', 'active', 'localUpdatedAtMs', 'deletedAtEpochMs', 'txGroupId', 'stagedBatchId', 'contentHash', 'updatedAt']);
         allow delete: if false;
       }
 
@@ -796,7 +806,7 @@ service cloud.firestore {
         allow list: if isOwner(userId);
         allow create: if isOwner(userId) && isValidId(docId) &&
                          incoming().keys().hasAll(['userId', 'localId', 'shopName', 'ownerName', 'phoneNumber', 'address', 'openingBalancePaise', 'openingBalanceDateEpochMs', 'creditLimitPaise', 'paymentTermsDays', 'active', 'localCreatedAtMs', 'localUpdatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'shopName', 'ownerName', 'phoneNumber', 'address', 'openingBalancePaise', 'openingBalanceDateEpochMs', 'creditLimitPaise', 'paymentTermsDays', 'active', 'localCreatedAtMs', 'localUpdatedAtMs', 'deletedAtEpochMs', 'contentHash', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'stagedBatchId', 'shopName', 'ownerName', 'phoneNumber', 'address', 'openingBalancePaise', 'openingBalanceDateEpochMs', 'creditLimitPaise', 'paymentTermsDays', 'active', 'localCreatedAtMs', 'localUpdatedAtMs', 'deletedAtEpochMs', 'contentHash', 'createdAt', 'updatedAt']) &&
                          isValidTimestamp(incoming().createdAt) && isValidTimestamp(incoming().updatedAt) &&
                          isValidCustomer(incoming(), userId);
         allow update: if isOwner(userId) && isValidId(docId) &&
@@ -807,7 +817,7 @@ service cloud.firestore {
                          incoming().createdAt == existing().createdAt &&
                          incoming().localUpdatedAtMs >= existing().localUpdatedAtMs &&
                          isValidTimestamp(incoming().updatedAt) &&
-                         incoming().diff(existing()).affectedKeys().hasOnly(['shopName', 'ownerName', 'phoneNumber', 'address', 'openingBalancePaise', 'openingBalanceDateEpochMs', 'creditLimitPaise', 'paymentTermsDays', 'active', 'localUpdatedAtMs', 'deletedAtEpochMs', 'txGroupId', 'contentHash', 'updatedAt']);
+                         incoming().diff(existing()).affectedKeys().hasOnly(['shopName', 'ownerName', 'phoneNumber', 'address', 'openingBalancePaise', 'openingBalanceDateEpochMs', 'creditLimitPaise', 'paymentTermsDays', 'active', 'localUpdatedAtMs', 'deletedAtEpochMs', 'txGroupId', 'stagedBatchId', 'contentHash', 'updatedAt']);
         allow delete: if false;
       }
 
@@ -816,7 +826,7 @@ service cloud.firestore {
         allow list: if isOwner(userId);
         allow create: if isOwner(userId) && isValidId(docId) &&
                          incoming().keys().hasAll(['userId', 'localId', 'customerLocalId', 'productLocalId', 'localUpdatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'customerLocalId', 'productLocalId', 'customSellingPricePaise', 'customSellingPricePerBoxPaise', 'deleted', 'deletedAtEpochMs', 'localUpdatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'stagedBatchId', 'customerLocalId', 'productLocalId', 'customSellingPricePaise', 'customSellingPricePerBoxPaise', 'deleted', 'deletedAtEpochMs', 'localUpdatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
                          isValidTimestamp(incoming().createdAt) && isValidTimestamp(incoming().updatedAt) &&
                          isValidCustomerPrice(incoming(), userId);
         allow update: if isOwner(userId) && isValidId(docId) &&
@@ -826,7 +836,7 @@ service cloud.firestore {
                          incoming().localId == existing().localId &&
                          incoming().createdAt == existing().createdAt &&
                          isValidTimestamp(incoming().updatedAt) &&
-                         incoming().diff(existing()).affectedKeys().hasOnly(['customSellingPricePaise', 'customSellingPricePerBoxPaise', 'deleted', 'deletedAtEpochMs', 'txGroupId', 'localUpdatedAtMs', 'contentHash', 'updatedAt']);
+                         incoming().diff(existing()).affectedKeys().hasOnly(['customSellingPricePaise', 'customSellingPricePerBoxPaise', 'deleted', 'deletedAtEpochMs', 'txGroupId', 'stagedBatchId', 'localUpdatedAtMs', 'contentHash', 'updatedAt']);
         allow delete: if isOwner(userId) && isValidId(docId);
       }
 
@@ -835,7 +845,7 @@ service cloud.firestore {
         allow list: if isOwner(userId);
         allow create: if isOwner(userId) && isValidId(docId) &&
                          incoming().keys().hasAll(['userId', 'localId', 'productLocalId', 'supplierLocalId', 'supplierProductCode', 'preferredSupplier', 'localUpdatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'productLocalId', 'supplierLocalId', 'supplierProductCode', 'purchaseCostPaise', 'purchaseCostPerBoxPaise', 'preferredSupplier', 'deleted', 'deletedAtEpochMs', 'localUpdatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'stagedBatchId', 'productLocalId', 'supplierLocalId', 'supplierProductCode', 'purchaseCostPaise', 'purchaseCostPerBoxPaise', 'preferredSupplier', 'deleted', 'deletedAtEpochMs', 'localUpdatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
                          isValidTimestamp(incoming().createdAt) && isValidTimestamp(incoming().updatedAt) &&
                          isValidProductSupplier(incoming(), userId);
         allow update: if isOwner(userId) && isValidId(docId) &&
@@ -845,7 +855,7 @@ service cloud.firestore {
                          incoming().localId == existing().localId &&
                          incoming().createdAt == existing().createdAt &&
                          isValidTimestamp(incoming().updatedAt) &&
-                         incoming().diff(existing()).affectedKeys().hasOnly(['supplierProductCode', 'purchaseCostPaise', 'purchaseCostPerBoxPaise', 'preferredSupplier', 'deleted', 'deletedAtEpochMs', 'txGroupId', 'localUpdatedAtMs', 'contentHash', 'updatedAt']);
+                         incoming().diff(existing()).affectedKeys().hasOnly(['supplierProductCode', 'purchaseCostPaise', 'purchaseCostPerBoxPaise', 'preferredSupplier', 'deleted', 'deletedAtEpochMs', 'txGroupId', 'stagedBatchId', 'localUpdatedAtMs', 'contentHash', 'updatedAt']);
         allow delete: if isOwner(userId) && isValidId(docId);
       }
 
@@ -854,7 +864,7 @@ service cloud.firestore {
         allow list: if isOwner(userId);
         allow create: if isOwner(userId) && isValidId(docId) &&
                          incoming().keys().hasAll(['userId', 'localId', 'productLocalId', 'batchNumber', 'purchaseDateEpochMs', 'expiryDateEpochMs', 'initialQuantityPieces', 'currentQuantityPieces', 'purchaseCostPerPiecePaise', 'active', 'localCreatedAtMs', 'localUpdatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'productLocalId', 'batchNumber', 'purchaseInvoiceLocalId', 'purchaseDateEpochMs', 'expiryDateEpochMs', 'initialQuantityPieces', 'currentQuantityPieces', 'purchaseCostPerPiecePaise', 'initialTotalPurchaseCostPaise', 'remainingTotalCostPaise', 'costProvenance', 'active', 'localCreatedAtMs', 'localUpdatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'stagedBatchId', 'productLocalId', 'batchNumber', 'purchaseInvoiceLocalId', 'purchaseDateEpochMs', 'expiryDateEpochMs', 'initialQuantityPieces', 'currentQuantityPieces', 'purchaseCostPerPiecePaise', 'initialTotalPurchaseCostPaise', 'remainingTotalCostPaise', 'costProvenance', 'active', 'localCreatedAtMs', 'localUpdatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
                          isValidTimestamp(incoming().createdAt) && isValidTimestamp(incoming().updatedAt) &&
                          isValidBatch(incoming(), userId);
         allow update: if isOwner(userId) && isValidId(docId) &&
@@ -866,7 +876,7 @@ service cloud.firestore {
                          incoming().createdAt == existing().createdAt &&
                          incoming().localUpdatedAtMs >= existing().localUpdatedAtMs &&
                          isValidTimestamp(incoming().updatedAt) &&
-                         incoming().diff(existing()).affectedKeys().hasOnly(['batchNumber', 'expiryDateEpochMs', 'initialQuantityPieces', 'currentQuantityPieces', 'purchaseCostPerPiecePaise', 'initialTotalPurchaseCostPaise', 'remainingTotalCostPaise', 'costProvenance', 'active', 'txGroupId', 'localUpdatedAtMs', 'contentHash', 'updatedAt']);
+                         incoming().diff(existing()).affectedKeys().hasOnly(['batchNumber', 'expiryDateEpochMs', 'initialQuantityPieces', 'currentQuantityPieces', 'purchaseCostPerPiecePaise', 'initialTotalPurchaseCostPaise', 'remainingTotalCostPaise', 'costProvenance', 'active', 'txGroupId', 'stagedBatchId', 'localUpdatedAtMs', 'contentHash', 'updatedAt']);
         allow delete: if false;
       }
 
@@ -876,7 +886,7 @@ service cloud.firestore {
         allow list: if isOwner(userId);
         allow create: if isOwner(userId) && isValidId(docId) &&
                          incoming().keys().hasAll(['userId', 'localId', 'productLocalId', 'movementType', 'quantityPieces', 'unitCostPaise', 'referenceType', 'referenceId', 'movementDateEpochMs', 'notes', 'localCreatedAtMs', 'contentHash', 'createdAt']) &&
-                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'productLocalId', 'batchLocalId', 'movementType', 'quantityPieces', 'unitCostPaise', 'referenceType', 'referenceId', 'movementDateEpochMs', 'notes', 'localCreatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'stagedBatchId', 'productLocalId', 'batchLocalId', 'movementType', 'quantityPieces', 'unitCostPaise', 'referenceType', 'referenceId', 'movementDateEpochMs', 'notes', 'localCreatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
                          isValidTimestamp(incoming().createdAt) &&
                          (!('updatedAt' in incoming()) || isValidTimestamp(incoming().updatedAt)) &&
                          isValidStockMovement(incoming(), userId);
@@ -888,7 +898,7 @@ service cloud.firestore {
         allow list: if isOwner(userId);
         allow create: if isOwner(userId) && isValidId(docId) &&
                          incoming().keys().hasAll(['userId', 'localId', 'invoiceNumber', 'supplierLocalId', 'invoiceDateEpochMs', 'dueDateEpochMs', 'subtotalPaise', 'discountType', 'discountValueRaw', 'discountAmountPaise', 'additionalChargesPaise', 'totalAmountPaise', 'paidAmountPaise', 'paymentStatus', 'invoiceStatus', 'revisionVersion', 'notes', 'confirmed', 'partyNameSnapshot', 'partyPhoneSnapshot', 'partyAddressSnapshot', 'localCreatedAtMs', 'localUpdatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'invoiceNumber', 'supplierLocalId', 'invoiceDateEpochMs', 'dueDateEpochMs', 'subtotalPaise', 'discountType', 'discountValueRaw', 'discountAmountPaise', 'additionalChargesPaise', 'capitalizedAcquisitionChargesPaise', 'nonInventoryChargesPaise', 'chargeClassificationProvenance', 'totalAmountPaise', 'originalTotalAmountPaise', 'originalInvoiceDateEpochMs', 'paidAmountPaise', 'paymentStatus', 'paymentMethod', 'invoiceStatus', 'revisionVersion', 'notes', 'confirmed', 'partyNameSnapshot', 'partyPhoneSnapshot', 'partyAddressSnapshot', 'cancelledAtEpochMs', 'cancellationReason', 'idempotencyKey', 'localCreatedAtMs', 'localUpdatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'stagedBatchId', 'invoiceNumber', 'supplierLocalId', 'invoiceDateEpochMs', 'dueDateEpochMs', 'subtotalPaise', 'discountType', 'discountValueRaw', 'discountAmountPaise', 'additionalChargesPaise', 'capitalizedAcquisitionChargesPaise', 'nonInventoryChargesPaise', 'chargeClassificationProvenance', 'totalAmountPaise', 'originalTotalAmountPaise', 'originalInvoiceDateEpochMs', 'paidAmountPaise', 'paymentStatus', 'paymentMethod', 'invoiceStatus', 'revisionVersion', 'notes', 'confirmed', 'partyNameSnapshot', 'partyPhoneSnapshot', 'partyAddressSnapshot', 'cancelledAtEpochMs', 'cancellationReason', 'idempotencyKey', 'localCreatedAtMs', 'localUpdatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
                          isValidTimestamp(incoming().createdAt) && isValidTimestamp(incoming().updatedAt) &&
                          isValidPurchaseInvoice(incoming(), userId);
         allow update: if isOwner(userId) && isValidId(docId) &&
@@ -912,7 +922,7 @@ service cloud.firestore {
         allow list: if isOwner(userId);
         allow create: if isOwner(userId) && isValidId(docId) &&
                          incoming().keys().hasAll(['userId', 'localId', 'purchaseInvoiceLocalId', 'productLocalId', 'batchNumber', 'expiryDateEpochMs', 'quantityPieces', 'costPerPiecePaise', 'lineTotalPaise', 'productNameSnapshot', 'unitType', 'unitQuantity', 'unitRatePaise', 'itemDiscountPaise', 'localUpdatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'purchaseInvoiceLocalId', 'productLocalId', 'batchNumber', 'expiryDateEpochMs', 'quantityPieces', 'costPerPiecePaise', 'lineTotalPaise', 'productNameSnapshot', 'unitType', 'unitQuantity', 'unitRatePaise', 'itemDiscountPaise', 'allocatedInvoiceDiscountPaise', 'allocatedAcquisitionChargePaise', 'effectiveLandedTotalCostPaise', 'nonInventoryExpenseReclassifiedPaise', 'piecesPerBoxSnapshot', 'boxesPerCartonSnapshot', 'packSizeProvenance', 'returnedQuantityPieces', 'returnedCreditAmountPaise', 'deleted', 'deletedAtEpochMs', 'localUpdatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'stagedBatchId', 'purchaseInvoiceLocalId', 'productLocalId', 'batchNumber', 'expiryDateEpochMs', 'quantityPieces', 'costPerPiecePaise', 'lineTotalPaise', 'productNameSnapshot', 'unitType', 'unitQuantity', 'unitRatePaise', 'itemDiscountPaise', 'allocatedInvoiceDiscountPaise', 'allocatedAcquisitionChargePaise', 'effectiveLandedTotalCostPaise', 'nonInventoryExpenseReclassifiedPaise', 'piecesPerBoxSnapshot', 'boxesPerCartonSnapshot', 'packSizeProvenance', 'returnedQuantityPieces', 'returnedCreditAmountPaise', 'deleted', 'deletedAtEpochMs', 'localUpdatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
                          isValidTimestamp(incoming().createdAt) && isValidTimestamp(incoming().updatedAt) &&
                          isValidPurchaseInvoiceItem(incoming(), userId);
         allow update: if isOwner(userId) && isValidId(docId) &&
@@ -931,7 +941,7 @@ service cloud.firestore {
         allow list: if isOwner(userId);
         allow create: if isOwner(userId) && isValidId(docId) &&
                          incoming().keys().hasAll(['userId', 'localId', 'invoiceNumber', 'customerLocalId', 'invoiceDateEpochMs', 'dueDateEpochMs', 'subtotalPaise', 'discountType', 'discountValueRaw', 'discountAmountPaise', 'additionalChargesPaise', 'totalAmountPaise', 'paidAmountPaise', 'paymentStatus', 'invoiceStatus', 'revisionVersion', 'notes', 'confirmed', 'partyNameSnapshot', 'partyPhoneSnapshot', 'partyAddressSnapshot', 'localCreatedAtMs', 'localUpdatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'invoiceNumber', 'customerLocalId', 'invoiceDateEpochMs', 'dueDateEpochMs', 'subtotalPaise', 'discountType', 'discountValueRaw', 'discountAmountPaise', 'additionalChargesPaise', 'totalAmountPaise', 'originalTotalAmountPaise', 'originalInvoiceDateEpochMs', 'paidAmountPaise', 'paymentStatus', 'paymentMethod', 'invoiceStatus', 'revisionVersion', 'notes', 'confirmed', 'partyNameSnapshot', 'partyPhoneSnapshot', 'partyAddressSnapshot', 'cancelledAtEpochMs', 'cancellationReason', 'idempotencyKey', 'localCreatedAtMs', 'localUpdatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'stagedBatchId', 'invoiceNumber', 'customerLocalId', 'invoiceDateEpochMs', 'dueDateEpochMs', 'subtotalPaise', 'discountType', 'discountValueRaw', 'discountAmountPaise', 'additionalChargesPaise', 'totalAmountPaise', 'originalTotalAmountPaise', 'originalInvoiceDateEpochMs', 'paidAmountPaise', 'paymentStatus', 'paymentMethod', 'invoiceStatus', 'revisionVersion', 'notes', 'confirmed', 'partyNameSnapshot', 'partyPhoneSnapshot', 'partyAddressSnapshot', 'cancelledAtEpochMs', 'cancellationReason', 'idempotencyKey', 'localCreatedAtMs', 'localUpdatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
                          isValidTimestamp(incoming().createdAt) && isValidTimestamp(incoming().updatedAt) &&
                          isValidSalesInvoice(incoming(), userId);
         allow update: if isOwner(userId) && isValidId(docId) &&
@@ -955,7 +965,7 @@ service cloud.firestore {
         allow list: if isOwner(userId);
         allow create: if isOwner(userId) && isValidId(docId) &&
                          incoming().keys().hasAll(['userId', 'localId', 'salesInvoiceLocalId', 'productLocalId', 'batchLocalId', 'quantityPieces', 'unitPricePaise', 'lineTotalPaise', 'productNameSnapshot', 'unitType', 'unitQuantity', 'unitRatePaise', 'itemDiscountPaise', 'localUpdatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'salesInvoiceLocalId', 'productLocalId', 'batchLocalId', 'quantityPieces', 'unitPricePaise', 'lineTotalPaise', 'productNameSnapshot', 'unitType', 'unitQuantity', 'unitRatePaise', 'itemDiscountPaise', 'lineGroupId', 'logicalUnitType', 'logicalUnitQuantity', 'logicalUnitRatePaise', 'allocatedInvoiceDiscountPaise', 'netRefundableLineTotalPaise', 'allocatedCogsPaise', 'cogsProvenance', 'piecesPerBoxSnapshot', 'boxesPerCartonSnapshot', 'packSizeProvenance', 'returnedQuantityPieces', 'returnedCreditAmountPaise', 'returnedTotalCogsConsumedPaise', 'returnedSaleableCogsRestoredPaise', 'returnedNonSaleableCogsPaise', 'deleted', 'deletedAtEpochMs', 'localUpdatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'stagedBatchId', 'salesInvoiceLocalId', 'productLocalId', 'batchLocalId', 'quantityPieces', 'unitPricePaise', 'lineTotalPaise', 'productNameSnapshot', 'unitType', 'unitQuantity', 'unitRatePaise', 'itemDiscountPaise', 'lineGroupId', 'logicalUnitType', 'logicalUnitQuantity', 'logicalUnitRatePaise', 'allocatedInvoiceDiscountPaise', 'netRefundableLineTotalPaise', 'allocatedCogsPaise', 'cogsProvenance', 'piecesPerBoxSnapshot', 'boxesPerCartonSnapshot', 'packSizeProvenance', 'returnedQuantityPieces', 'returnedCreditAmountPaise', 'returnedTotalCogsConsumedPaise', 'returnedSaleableCogsRestoredPaise', 'returnedNonSaleableCogsPaise', 'deleted', 'deletedAtEpochMs', 'localUpdatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
                          isValidTimestamp(incoming().createdAt) && isValidTimestamp(incoming().updatedAt) &&
                          isValidSalesInvoiceItem(incoming(), userId);
         allow update: if isOwner(userId) && isValidId(docId) &&
@@ -975,7 +985,7 @@ service cloud.firestore {
         allow list: if isOwner(userId);
         allow create: if isOwner(userId) && isValidId(docId) &&
                          incoming().keys().hasAll(['userId', 'localId', 'partyType', 'partyLocalId', 'entryType', 'referenceType', 'referenceId', 'debitPaise', 'creditPaise', 'entryDateEpochMs', 'notes', 'reversed', 'operationRef', 'localCreatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'partyType', 'partyLocalId', 'entryType', 'referenceType', 'referenceId', 'debitPaise', 'creditPaise', 'entryDateEpochMs', 'notes', 'reversed', 'operationRef', 'reversedAtEpochMs', 'reversalReason', 'localCreatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'stagedBatchId', 'partyType', 'partyLocalId', 'entryType', 'referenceType', 'referenceId', 'debitPaise', 'creditPaise', 'entryDateEpochMs', 'notes', 'reversed', 'operationRef', 'reversedAtEpochMs', 'reversalReason', 'localCreatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
                          isValidTimestamp(incoming().createdAt) && isValidTimestamp(incoming().updatedAt) &&
                          isValidSubledgerEntry(incoming(), userId);
         allow update: if isOwner(userId) && isValidId(docId) &&
@@ -992,7 +1002,7 @@ service cloud.firestore {
                          incoming().creditPaise == existing().creditPaise &&
                          incoming().createdAt == existing().createdAt &&
                          isValidTimestamp(incoming().updatedAt) &&
-                         incoming().diff(existing()).affectedKeys().hasOnly(['reversed', 'reversedAtEpochMs', 'reversalReason', 'txGroupId', 'contentHash', 'updatedAt']);
+                         incoming().diff(existing()).affectedKeys().hasOnly(['reversed', 'reversedAtEpochMs', 'reversalReason', 'txGroupId', 'stagedBatchId', 'contentHash', 'updatedAt']);
         allow delete: if false;
       }
 
@@ -1002,7 +1012,7 @@ service cloud.firestore {
         allow list: if isOwner(userId);
         allow create: if isOwner(userId) && isValidId(docId) &&
                          incoming().keys().hasAll(['userId', 'localId', 'paymentLocalId', 'partyType', 'partyLocalId', 'allocationType', 'allocatedAmountPaise', 'allocatedAtEpochMs', 'notes', 'reversed', 'fromAdvanceConsumption', 'contentHash', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'paymentLocalId', 'partyType', 'partyLocalId', 'allocationType', 'invoiceLocalId', 'allocatedAmountPaise', 'allocatedAtEpochMs', 'notes', 'reversed', 'fromAdvanceConsumption', 'reversedAtEpochMs', 'reversalReason', 'contentHash', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'stagedBatchId', 'paymentLocalId', 'partyType', 'partyLocalId', 'allocationType', 'invoiceLocalId', 'allocatedAmountPaise', 'allocatedAtEpochMs', 'notes', 'reversed', 'fromAdvanceConsumption', 'reversedAtEpochMs', 'reversalReason', 'contentHash', 'createdAt', 'updatedAt']) &&
                          isValidTimestamp(incoming().createdAt) && isValidTimestamp(incoming().updatedAt) &&
                          isValidPaymentAllocation(incoming(), userId);
         allow update: if isOwner(userId) && isValidId(docId) &&
@@ -1015,7 +1025,7 @@ service cloud.firestore {
                          incoming().allocatedAmountPaise == existing().allocatedAmountPaise &&
                          incoming().createdAt == existing().createdAt &&
                          isValidTimestamp(incoming().updatedAt) &&
-                         incoming().diff(existing()).affectedKeys().hasOnly(['reversed', 'reversedAtEpochMs', 'reversalReason', 'txGroupId', 'contentHash', 'updatedAt']);
+                         incoming().diff(existing()).affectedKeys().hasOnly(['reversed', 'reversedAtEpochMs', 'reversalReason', 'txGroupId', 'stagedBatchId', 'contentHash', 'updatedAt']);
         allow delete: if false;
       }
 
@@ -1025,7 +1035,7 @@ service cloud.firestore {
         allow list: if isOwner(userId);
         allow create: if isOwner(userId) && isValidId(docId) &&
                          incoming().keys().hasAll(['userId', 'localId', 'returnNumber', 'salesInvoiceLocalId', 'customerLocalId', 'returnDateEpochMs', 'totalReturnAmountPaise', 'settlementType', 'reason', 'notes', 'localCreatedAtMs', 'contentHash', 'createdAt']) &&
-                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'returnNumber', 'salesInvoiceLocalId', 'customerLocalId', 'returnDateEpochMs', 'totalReturnAmountPaise', 'settlementType', 'creditNoteLocalId', 'refundRecordLocalId', 'subledgerEntryLocalId', 'reason', 'notes', 'idempotencyKey', 'localCreatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'stagedBatchId', 'returnNumber', 'salesInvoiceLocalId', 'customerLocalId', 'returnDateEpochMs', 'totalReturnAmountPaise', 'settlementType', 'creditNoteLocalId', 'refundRecordLocalId', 'subledgerEntryLocalId', 'reason', 'notes', 'idempotencyKey', 'localCreatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
                          isValidTimestamp(incoming().createdAt) &&
                          (!('updatedAt' in incoming()) || isValidTimestamp(incoming().updatedAt)) &&
                          isValidSalesReturn(incoming(), userId);
@@ -1037,7 +1047,7 @@ service cloud.firestore {
         allow list: if isOwner(userId);
         allow create: if isOwner(userId) && isValidId(docId) &&
                          incoming().keys().hasAll(['userId', 'localId', 'salesReturnLocalId', 'productLocalId', 'batchLocalId', 'productNameSnapshot', 'quantityPieces', 'unitPricePaise', 'lineTotalPaise', 'condition', 'restoredToSaleableStock', 'contentHash', 'createdAt']) &&
-                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'salesReturnLocalId', 'originalSalesInvoiceItemLocalId', 'productLocalId', 'batchLocalId', 'productNameSnapshot', 'quantityPieces', 'unitPricePaise', 'lineTotalPaise', 'condition', 'restoredToSaleableStock', 'costConsumedPaise', 'costRestoredToSaleablePaise', 'costNonSaleablePaise', 'contentHash', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'stagedBatchId', 'salesReturnLocalId', 'originalSalesInvoiceItemLocalId', 'productLocalId', 'batchLocalId', 'productNameSnapshot', 'quantityPieces', 'unitPricePaise', 'lineTotalPaise', 'condition', 'restoredToSaleableStock', 'costConsumedPaise', 'costRestoredToSaleablePaise', 'costNonSaleablePaise', 'contentHash', 'createdAt', 'updatedAt']) &&
                          isValidTimestamp(incoming().createdAt) &&
                          (!('updatedAt' in incoming()) || isValidTimestamp(incoming().updatedAt)) &&
                          isValidSalesReturnItem(incoming(), userId);
@@ -1049,7 +1059,7 @@ service cloud.firestore {
         allow list: if isOwner(userId);
         allow create: if isOwner(userId) && isValidId(docId) &&
                          incoming().keys().hasAll(['userId', 'localId', 'returnNumber', 'purchaseInvoiceLocalId', 'supplierLocalId', 'returnDateEpochMs', 'totalReturnAmountPaise', 'settlementType', 'reason', 'notes', 'localCreatedAtMs', 'contentHash', 'createdAt']) &&
-                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'returnNumber', 'purchaseInvoiceLocalId', 'supplierLocalId', 'returnDateEpochMs', 'totalReturnAmountPaise', 'settlementType', 'debitNoteLocalId', 'refundRecordLocalId', 'subledgerEntryLocalId', 'reason', 'notes', 'idempotencyKey', 'localCreatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'stagedBatchId', 'returnNumber', 'purchaseInvoiceLocalId', 'supplierLocalId', 'returnDateEpochMs', 'totalReturnAmountPaise', 'settlementType', 'debitNoteLocalId', 'refundRecordLocalId', 'subledgerEntryLocalId', 'reason', 'notes', 'idempotencyKey', 'localCreatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
                          isValidTimestamp(incoming().createdAt) &&
                          (!('updatedAt' in incoming()) || isValidTimestamp(incoming().updatedAt)) &&
                          isValidPurchaseReturn(incoming(), userId);
@@ -1061,7 +1071,7 @@ service cloud.firestore {
         allow list: if isOwner(userId);
         allow create: if isOwner(userId) && isValidId(docId) &&
                          incoming().keys().hasAll(['userId', 'localId', 'purchaseReturnLocalId', 'productLocalId', 'batchLocalId', 'productNameSnapshot', 'batchNumberSnapshot', 'quantityPieces', 'costPerPiecePaise', 'lineTotalPaise', 'condition', 'contentHash', 'createdAt']) &&
-                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'purchaseReturnLocalId', 'originalPurchaseInvoiceItemLocalId', 'productLocalId', 'batchLocalId', 'productNameSnapshot', 'batchNumberSnapshot', 'quantityPieces', 'costPerPiecePaise', 'lineTotalPaise', 'condition', 'contentHash', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'stagedBatchId', 'purchaseReturnLocalId', 'originalPurchaseInvoiceItemLocalId', 'productLocalId', 'batchLocalId', 'productNameSnapshot', 'batchNumberSnapshot', 'quantityPieces', 'costPerPiecePaise', 'lineTotalPaise', 'condition', 'contentHash', 'createdAt', 'updatedAt']) &&
                          isValidTimestamp(incoming().createdAt) &&
                          (!('updatedAt' in incoming()) || isValidTimestamp(incoming().updatedAt)) &&
                          isValidPurchaseReturnItem(incoming(), userId);
@@ -1074,7 +1084,7 @@ service cloud.firestore {
         allow list: if isOwner(userId);
         allow create: if isOwner(userId) && isValidId(docId) &&
                          incoming().keys().hasAll(['userId', 'localId', 'noteNumber', 'noteType', 'partyType', 'partyLocalId', 'amountPaise', 'appliedAmountPaise', 'status', 'issueDateEpochMs', 'reason', 'notes', 'localCreatedAtMs', 'localUpdatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'noteNumber', 'noteType', 'partyType', 'partyLocalId', 'linkedInvoiceLocalId', 'linkedReturnLocalId', 'subledgerEntryLocalId', 'amountPaise', 'appliedAmountPaise', 'status', 'issueDateEpochMs', 'reason', 'notes', 'idempotencyKey', 'localCreatedAtMs', 'localUpdatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'stagedBatchId', 'noteNumber', 'noteType', 'partyType', 'partyLocalId', 'linkedInvoiceLocalId', 'linkedReturnLocalId', 'subledgerEntryLocalId', 'amountPaise', 'appliedAmountPaise', 'status', 'issueDateEpochMs', 'reason', 'notes', 'idempotencyKey', 'localCreatedAtMs', 'localUpdatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
                          isValidTimestamp(incoming().createdAt) && isValidTimestamp(incoming().updatedAt) &&
                          isValidCreditDebitNote(incoming(), userId);
         allow update: if isOwner(userId) && isValidId(docId) &&
@@ -1087,7 +1097,7 @@ service cloud.firestore {
                          incoming().amountPaise == existing().amountPaise &&
                          incoming().createdAt == existing().createdAt &&
                          isValidTimestamp(incoming().updatedAt) &&
-                         incoming().diff(existing()).affectedKeys().hasOnly(['appliedAmountPaise', 'status', 'subledgerEntryLocalId', 'notes', 'txGroupId', 'localUpdatedAtMs', 'contentHash', 'updatedAt']);
+                         incoming().diff(existing()).affectedKeys().hasOnly(['appliedAmountPaise', 'status', 'subledgerEntryLocalId', 'notes', 'txGroupId', 'stagedBatchId', 'localUpdatedAtMs', 'contentHash', 'updatedAt']);
         allow delete: if false;
       }
 
@@ -1097,7 +1107,7 @@ service cloud.firestore {
         allow list: if isOwner(userId);
         allow create: if isOwner(userId) && isValidId(docId) &&
                          incoming().keys().hasAll(['userId', 'localId', 'partyType', 'partyLocalId', 'sourceType', 'sourceId', 'amountPaise', 'paymentMethod', 'executionStatus', 'reason', 'notes', 'referenceNumber', 'recordedAtEpochMs', 'contentHash', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'partyType', 'partyLocalId', 'sourceType', 'sourceId', 'amountPaise', 'paymentMethod', 'executionStatus', 'reason', 'notes', 'referenceNumber', 'subledgerEntryLocalId', 'recordedAtEpochMs', 'executedAtEpochMs', 'idempotencyKey', 'contentHash', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'stagedBatchId', 'partyType', 'partyLocalId', 'sourceType', 'sourceId', 'amountPaise', 'paymentMethod', 'executionStatus', 'reason', 'notes', 'referenceNumber', 'subledgerEntryLocalId', 'recordedAtEpochMs', 'executedAtEpochMs', 'idempotencyKey', 'contentHash', 'createdAt', 'updatedAt']) &&
                          isValidTimestamp(incoming().createdAt) && isValidTimestamp(incoming().updatedAt) &&
                          isValidRefundRecord(incoming(), userId);
         allow update: if isOwner(userId) && isValidId(docId) &&
@@ -1110,7 +1120,7 @@ service cloud.firestore {
                          incoming().amountPaise == existing().amountPaise &&
                          incoming().createdAt == existing().createdAt &&
                          isValidTimestamp(incoming().updatedAt) &&
-                         incoming().diff(existing()).affectedKeys().hasOnly(['paymentMethod', 'executionStatus', 'referenceNumber', 'subledgerEntryLocalId', 'notes', 'executedAtEpochMs', 'txGroupId', 'contentHash', 'updatedAt']);
+                         incoming().diff(existing()).affectedKeys().hasOnly(['paymentMethod', 'executionStatus', 'referenceNumber', 'subledgerEntryLocalId', 'notes', 'executedAtEpochMs', 'txGroupId', 'stagedBatchId', 'contentHash', 'updatedAt']);
         allow delete: if false;
       }
 
@@ -1120,7 +1130,7 @@ service cloud.firestore {
         allow list: if isOwner(userId);
         allow create: if isOwner(userId) && isValidId(docId) &&
                          incoming().keys().hasAll(['userId', 'localId', 'operationType', 'entityType', 'entityId', 'actorLabel', 'reason', 'beforeJson', 'afterJson', 'operationReference', 'localCreatedAtMs', 'contentHash', 'createdAt']) &&
-                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'operationType', 'entityType', 'entityId', 'relatedPartyType', 'relatedPartyId', 'actorLabel', 'reason', 'beforeJson', 'afterJson', 'operationReference', 'localCreatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'stagedBatchId', 'operationType', 'entityType', 'entityId', 'relatedPartyType', 'relatedPartyId', 'actorLabel', 'reason', 'beforeJson', 'afterJson', 'operationReference', 'localCreatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
                          isValidTimestamp(incoming().createdAt) &&
                          (!('updatedAt' in incoming()) || isValidTimestamp(incoming().updatedAt)) &&
                          isValidAuditLog(incoming(), userId);
@@ -1133,7 +1143,7 @@ service cloud.firestore {
         allow list: if isOwner(userId);
         allow create: if isOwner(userId) && isValidId(docId) &&
                          incoming().keys().hasAll(['userId', 'localId', 'category', 'amountPaise', 'expenseDateEpochMs', 'paymentMethod', 'referenceNumber', 'notes', 'localCreatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'category', 'amountPaise', 'expenseDateEpochMs', 'paymentMethod', 'referenceNumber', 'notes', 'idempotencyKey', 'localCreatedAtMs', 'deletedAtEpochMs', 'contentHash', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'stagedBatchId', 'category', 'amountPaise', 'expenseDateEpochMs', 'paymentMethod', 'referenceNumber', 'notes', 'idempotencyKey', 'localCreatedAtMs', 'deletedAtEpochMs', 'contentHash', 'createdAt', 'updatedAt']) &&
                          isValidTimestamp(incoming().createdAt) && isValidTimestamp(incoming().updatedAt) &&
                          isValidExpense(incoming(), userId);
         allow update: if isOwner(userId) && isValidId(docId) &&
@@ -1150,7 +1160,7 @@ service cloud.firestore {
                          incoming().localCreatedAtMs == existing().localCreatedAtMs &&
                          incoming().createdAt == existing().createdAt &&
                          isValidTimestamp(incoming().updatedAt) &&
-                         incoming().diff(existing()).affectedKeys().hasOnly(['deletedAtEpochMs', 'txGroupId', 'contentHash', 'updatedAt']);
+                         incoming().diff(existing()).affectedKeys().hasOnly(['deletedAtEpochMs', 'txGroupId', 'stagedBatchId', 'contentHash', 'updatedAt']);
         allow delete: if false;
       }
 
@@ -1159,7 +1169,7 @@ service cloud.firestore {
         allow list: if isOwner(userId);
         allow create: if isOwner(userId) && isValidId(docId) &&
                          incoming().keys().hasAll(['userId', 'localId', 'customerLocalId', 'targetPhoneE164', 'dueKind', 'status', 'snapshotPendingInvoiceCount', 'snapshotTotalInvoicePaise', 'snapshotTotalInvoicePendingPaise', 'snapshotNetOutstandingPaise', 'renderedMessage', 'awaitingUserConfirmation', 'localCreatedAtMs', 'localUpdatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'customerLocalId', 'targetPhoneE164', 'dueKind', 'status', 'snapshotPendingInvoiceCount', 'snapshotTotalInvoicePaise', 'snapshotTotalInvoicePendingPaise', 'snapshotNetOutstandingPaise', 'renderedMessage', 'whatsappPackageUsed', 'failureReason', 'awaitingUserConfirmation', 'localCreatedAtMs', 'whatsappOpenedAtEpochMs', 'confirmedSentAtEpochMs', 'localUpdatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'stagedBatchId', 'customerLocalId', 'targetPhoneE164', 'dueKind', 'status', 'snapshotPendingInvoiceCount', 'snapshotTotalInvoicePaise', 'snapshotTotalInvoicePendingPaise', 'snapshotNetOutstandingPaise', 'renderedMessage', 'whatsappPackageUsed', 'failureReason', 'awaitingUserConfirmation', 'localCreatedAtMs', 'whatsappOpenedAtEpochMs', 'confirmedSentAtEpochMs', 'localUpdatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
                          isValidTimestamp(incoming().createdAt) && isValidTimestamp(incoming().updatedAt) &&
                          isValidPaymentReminder(incoming(), userId);
         allow update: if isOwner(userId) && isValidId(docId) &&
@@ -1177,7 +1187,7 @@ service cloud.firestore {
         allow list: if isOwner(userId);
         allow create: if isOwner(userId) && isValidId(docId) &&
                          incoming().keys().hasAll(['userId', 'localId', 'reminderLocalId', 'salesInvoiceLocalId', 'invoiceDateSnapshotMs', 'totalAmountPaiseSnapshot', 'pendingAmountPaiseSnapshot', 'contentHash', 'createdAt']) &&
-                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'reminderLocalId', 'salesInvoiceLocalId', 'invoiceDateSnapshotMs', 'totalAmountPaiseSnapshot', 'pendingAmountPaiseSnapshot', 'contentHash', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'stagedBatchId', 'reminderLocalId', 'salesInvoiceLocalId', 'invoiceDateSnapshotMs', 'totalAmountPaiseSnapshot', 'pendingAmountPaiseSnapshot', 'contentHash', 'createdAt', 'updatedAt']) &&
                          isValidTimestamp(incoming().createdAt) &&
                          (!('updatedAt' in incoming()) || isValidTimestamp(incoming().updatedAt)) &&
                          isValidPaymentReminderInvoice(incoming(), userId);
@@ -1189,7 +1199,7 @@ service cloud.firestore {
         allow list: if isOwner(userId);
         allow create: if isOwner(userId) && isValidId(docId) &&
                          incoming().keys().hasAll(['userId', 'settingKey', 'settingValue', 'localUpdatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['userId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'settingKey', 'settingValue', 'localUpdatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'stagedBatchId', 'settingKey', 'settingValue', 'localUpdatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
                          isValidTimestamp(incoming().createdAt) && isValidTimestamp(incoming().updatedAt) &&
                          isValidAppSetting(incoming(), userId);
         allow update: if isOwner(userId) && isValidId(docId) &&
@@ -1210,7 +1220,7 @@ service cloud.firestore {
         allow list: if isOwner(userId);
         allow create: if isOwner(userId) && isValidId(docId) &&
                          incoming().keys().hasAll(['userId', 'localId', 'invoiceType', 'invoiceLocalId', 'invoiceNumberSnapshot', 'partyType', 'partyLocalId', 'partyNameSnapshot', 'originalInvoiceDateEpochMs', 'originalSubtotalPaise', 'originalDiscountAmountPaise', 'originalAdditionalChargesPaise', 'originalCapitalizedChargesPaise', 'originalNonInventoryChargesPaise', 'originalTotalAmountPaise', 'originalCogsOrLandedCostPaise', 'provenance', 'lineSummaryJson', 'localCreatedAtMs', 'contentHash', 'createdAt']) &&
-                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'invoiceType', 'invoiceLocalId', 'invoiceNumberSnapshot', 'partyType', 'partyLocalId', 'partyNameSnapshot', 'originalInvoiceDateEpochMs', 'originalSubtotalPaise', 'originalDiscountAmountPaise', 'originalAdditionalChargesPaise', 'originalCapitalizedChargesPaise', 'originalNonInventoryChargesPaise', 'originalTotalAmountPaise', 'originalCogsOrLandedCostPaise', 'provenance', 'lineSummaryJson', 'localCreatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'stagedBatchId', 'invoiceType', 'invoiceLocalId', 'invoiceNumberSnapshot', 'partyType', 'partyLocalId', 'partyNameSnapshot', 'originalInvoiceDateEpochMs', 'originalSubtotalPaise', 'originalDiscountAmountPaise', 'originalAdditionalChargesPaise', 'originalCapitalizedChargesPaise', 'originalNonInventoryChargesPaise', 'originalTotalAmountPaise', 'originalCogsOrLandedCostPaise', 'provenance', 'lineSummaryJson', 'localCreatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
                          isValidTimestamp(incoming().createdAt) &&
                          (!('updatedAt' in incoming()) || isValidTimestamp(incoming().updatedAt)) &&
                          isValidFinancialBaseline(incoming(), userId);
@@ -1222,7 +1232,7 @@ service cloud.firestore {
         allow list: if isOwner(userId);
         allow create: if isOwner(userId) && isValidId(docId) &&
                          incoming().keys().hasAll(['userId', 'localId', 'eventType', 'sourceEntityType', 'sourceEntityId', 'effectiveDateEpochMs', 'originalTransactionDateEpochMs', 'revenueDeltaPaise', 'purchaseDeltaPaise', 'cogsDeltaPaise', 'nonInventoryExpenseDeltaPaise', 'reason', 'operationReference', 'localCreatedAtMs', 'contentHash', 'createdAt']) &&
-                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'eventType', 'sourceEntityType', 'sourceEntityId', 'relatedPartyType', 'relatedPartyLocalId', 'effectiveDateEpochMs', 'originalTransactionDateEpochMs', 'revenueDeltaPaise', 'purchaseDeltaPaise', 'cogsDeltaPaise', 'nonInventoryExpenseDeltaPaise', 'reason', 'operationReference', 'idempotencyKey', 'localCreatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'stagedBatchId', 'eventType', 'sourceEntityType', 'sourceEntityId', 'relatedPartyType', 'relatedPartyLocalId', 'effectiveDateEpochMs', 'originalTransactionDateEpochMs', 'revenueDeltaPaise', 'purchaseDeltaPaise', 'cogsDeltaPaise', 'nonInventoryExpenseDeltaPaise', 'reason', 'operationReference', 'idempotencyKey', 'localCreatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
                          isValidTimestamp(incoming().createdAt) &&
                          (!('updatedAt' in incoming()) || isValidTimestamp(incoming().updatedAt)) &&
                          isValidFinancialAdjustmentEvent(incoming(), userId);
@@ -1234,7 +1244,7 @@ service cloud.firestore {
         allow list: if isOwner(userId);
         allow create: if isOwner(userId) && isValidId(docId) &&
                          incoming().keys().hasAll(['userId', 'localId', 'operationScope', 'idempotencyKey', 'payloadHash', 'status', 'resultEntityType', 'resultEntityId', 'localCreatedAtMs', 'contentHash', 'createdAt']) &&
-                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'operationScope', 'idempotencyKey', 'payloadHash', 'status', 'resultEntityType', 'resultEntityId', 'localCreatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'localId', 'globalSyncId', 'originDeviceId', 'txGroupId', 'stagedBatchId', 'operationScope', 'idempotencyKey', 'payloadHash', 'status', 'resultEntityType', 'resultEntityId', 'localCreatedAtMs', 'contentHash', 'createdAt', 'updatedAt']) &&
                          isValidTimestamp(incoming().createdAt) &&
                          (!('updatedAt' in incoming()) || isValidTimestamp(incoming().updatedAt)) &&
                          isValidFinancialOperation(incoming(), userId);
@@ -1247,12 +1257,19 @@ service cloud.firestore {
         allow list: if isOwner(userId);
         allow create: if isOwner(userId) && isValidId(docId) &&
                          incoming().keys().hasAll(['userId', 'batchId', 'originDeviceId', 'operationCount', 'batchHash', 'committedAtEpochMs', 'createdAt']) &&
-                         incoming().keys().hasOnly(['userId', 'batchId', 'originDeviceId', 'txGroupId', 'operationCount', 'batchHash', 'committedAtEpochMs', 'entityTypesSummary', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'batchId', 'originDeviceId', 'txGroupId', 'operationCount', 'upsertedDocCount', 'batchHash', 'committedAtEpochMs', 'entityTypesSummary', 'publicationMode', 'totalChunks', 'manifestSha256', 'createdAt', 'updatedAt']) &&
                          incoming().batchId == docId &&
                          isValidTimestamp(incoming().createdAt) &&
                          (!('updatedAt' in incoming()) || isValidTimestamp(incoming().updatedAt)) &&
                          isValidSyncBatchReceipt(incoming(), userId);
         allow update, delete: if false;
+      }
+
+      // Legacy Staged Chunks Collection: Read-only audit trail; ALL client writes strictly prohibited!
+      match /sync_staged_chunks/{docId} {
+        allow get: if isOwner(userId) && isValidId(docId);
+        allow list: if isOwner(userId);
+        allow create, update, delete: if false;
       }
     }
   }

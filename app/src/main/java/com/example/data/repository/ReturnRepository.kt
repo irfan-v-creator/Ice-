@@ -304,8 +304,14 @@ class ReturnRepository(
     )
 
     // 2. Insert items, update cumulative SalesInvoiceItem counters, + adjust inventory cleanly based on condition
+    val journalMembers = mutableListOf<Pair<String, String>>()
+    journalMembers.add("sales_returns" to returnId.toString())
+
     val itemsWithParent = preparedItems.map { it.copy(salesReturnId = returnId) }
     salesReturnDao.insertItems(itemsWithParent)
+    salesReturnDao.getItemsForReturnSync(returnId).forEach { sri ->
+      journalMembers.add("sales_return_items" to sri.id.toString())
+    }
 
     for (state in itemStateMap.values) {
       salesItemDao.update(
@@ -317,6 +323,7 @@ class ReturnRepository(
           returnedNonSaleableCogsPaise = state.returnedNonSaleableCogsPaise
         )
       )
+      journalMembers.add("sales_invoice_items" to state.entity.id.toString())
     }
 
     for (item in itemsWithParent) {
@@ -336,8 +343,9 @@ class ReturnRepository(
               remainingTotalCostPaise = updatedCost
             )
           )
+          journalMembers.add("product_batches" to batch.id.toString())
         }
-        movementDao.insert(
+        val moveId = movementDao.insert(
           StockMovementEntity(
             productId = item.productId,
             batchId = item.batchId,
@@ -351,9 +359,10 @@ class ReturnRepository(
             createdAt = now
           )
         )
+        journalMembers.add("stock_movements" to moveId.toString())
       } else {
         // Damaged / Melted / Expired return: NEVER add back to saleable batch inventory or remainingTotalCostPaise; log wastage movement
-        movementDao.insert(
+        val moveId = movementDao.insert(
           StockMovementEntity(
             productId = item.productId,
             batchId = item.batchId,
@@ -367,6 +376,7 @@ class ReturnRepository(
             createdAt = now
           )
         )
+        journalMembers.add("stock_movements" to moveId.toString())
       }
     }
 
@@ -395,6 +405,7 @@ class ReturnRepository(
       )
     )
 
+    journalMembers.add("subledger_entries" to subledgerId.toString())
     when (settlementType) {
       ReturnSettlementType.CREDIT_NOTE -> {
         val cnRepo = CreditDebitNoteRepository(db)
@@ -402,7 +413,7 @@ class ReturnRepository(
         val currentInvoiceDue = (invoice.totalAmountPaise - invoice.paidAmountPaise).coerceAtLeast(0L)
         val autoApplyToInvoice = kotlin.math.min(totalReturnAmountPaise, currentInvoiceDue)
         if (autoApplyToInvoice > 0L) {
-          allocationDao.insert(
+          val allocId = allocationDao.insert(
             PaymentAllocationEntity(
               paymentId = subledgerId,
               partyType = PartyType.CUSTOMER,
@@ -414,16 +425,18 @@ class ReturnRepository(
               notes = "Credit Note $cnNum from return $returnNumber"
             )
           )
+          journalMembers.add("payment_allocations" to allocId.toString())
           val newPaid = invoice.paidAmountPaise + autoApplyToInvoice
           val newStatus = if (newPaid >= invoice.totalAmountPaise) PaymentStatus.PAID else PaymentStatus.PARTIALLY_PAID
           salesDao.update(invoice.copy(paidAmountPaise = newPaid, paymentStatus = newStatus, updatedAt = now))
+          journalMembers.add("sales_invoices" to invoice.id.toString())
         }
         val cnStatus = when {
           autoApplyToInvoice >= totalReturnAmountPaise -> NoteStatus.SETTLED
           autoApplyToInvoice > 0L -> NoteStatus.APPLIED
           else -> NoteStatus.OPEN
         }
-        creditNoteId = noteDao.insert(
+        val noteId = noteDao.insert(
           CreditDebitNoteEntity(
             noteNumber = cnNum,
             noteType = CreditDebitNoteType.CREDIT_NOTE,
@@ -442,9 +455,11 @@ class ReturnRepository(
             updatedAt = now
           )
         )
+        creditNoteId = noteId
+        journalMembers.add("credit_debit_notes" to noteId.toString())
       }
       ReturnSettlementType.ADVANCE -> {
-        allocationDao.insert(
+        val allocId = allocationDao.insert(
           PaymentAllocationEntity(
             paymentId = subledgerId,
             partyType = PartyType.CUSTOMER,
@@ -457,9 +472,10 @@ class ReturnRepository(
             isFromAdvanceConsumption = false
           )
         )
+        journalMembers.add("payment_allocations" to allocId.toString())
       }
       ReturnSettlementType.CASH_REFUND -> {
-        refundRecordId = refundDao.insert(
+        val refId = refundDao.insert(
           RefundRecordEntity(
             partyType = PartyType.CUSTOMER,
             partyId = invoice.customerId,
@@ -475,6 +491,8 @@ class ReturnRepository(
             recordedAt = now
           )
         )
+        refundRecordId = refId
+        journalMembers.add("refund_records" to refId.toString())
       }
       ReturnSettlementType.DEBIT_NOTE -> Unit
     }
@@ -488,7 +506,7 @@ class ReturnRepository(
       )
     )
 
-    auditDao.insert(
+    val auditId = auditDao.insert(
       FinancialAuditLogEntity(
         operationType = AuditOperationType.SALES_RETURN,
         entityType = "SALES_RETURN",
@@ -508,8 +526,9 @@ class ReturnRepository(
         createdAt = now
       )
     )
+    journalMembers.add("financial_audit_logs" to auditId.toString())
 
-    adjustmentEventDao.insert(
+    val adjId = adjustmentEventDao.insert(
       FinancialAdjustmentEventEntity(
         eventType = FinancialAdjustmentEventType.SALE_RETURN,
         sourceEntityType = "SALES_RETURN",
@@ -526,6 +545,7 @@ class ReturnRepository(
         createdAt = now
       )
     )
+    journalMembers.add("financial_adjustment_events" to adjId.toString())
 
     FinancialIdempotencyService.recordCommitted(
       dao = operationDao,
@@ -534,6 +554,17 @@ class ReturnRepository(
       payloadHash = payloadHash,
       resultEntityType = "SALES_RETURN",
       resultEntityId = returnId
+    )
+    normalizedIdemKey?.let { key ->
+      operationDao.getByScopeAndKeySync(FinancialOperationScope.CREATE_SALES_RETURN, key)?.let { op ->
+        journalMembers.add("financial_operations" to op.id.toString())
+      }
+    }
+    TransactionalOperationJournal.recordInTransaction(
+      db = db,
+      operationScope = "CREATE_SALES_RETURN",
+      members = journalMembers,
+      occurredAtMs = now
     )
 
     returnId
@@ -711,8 +742,14 @@ class ReturnRepository(
       )
     )
 
+    val journalMembers = mutableListOf<Pair<String, String>>()
+    journalMembers.add("purchase_returns" to returnId.toString())
+
     val itemsWithParent = preparedItems.map { it.copy(purchaseReturnId = returnId) }
     purchaseReturnDao.insertItems(itemsWithParent)
+    purchaseReturnDao.getItemsForReturnSync(returnId).forEach { pri ->
+      journalMembers.add("purchase_return_items" to pri.id.toString())
+    }
 
     for (state in itemStateMap.values) {
       purchaseItemDao.update(
@@ -721,6 +758,7 @@ class ReturnRepository(
           returnedCreditAmountPaise = state.returnedCreditPaise
         )
       )
+      journalMembers.add("purchase_invoice_items" to state.entity.id.toString())
     }
 
     for (item in itemsWithParent) {
@@ -741,7 +779,8 @@ class ReturnRepository(
           remainingTotalCostPaise = (batchBefore.remainingTotalCostPaise - costReduction).coerceAtLeast(0L)
         )
       )
-      movementDao.insert(
+      journalMembers.add("product_batches" to item.batchId.toString())
+      val moveId = movementDao.insert(
         StockMovementEntity(
           productId = item.productId,
           batchId = item.batchId,
@@ -755,6 +794,7 @@ class ReturnRepository(
           createdAt = now
         )
       )
+      journalMembers.add("stock_movements" to moveId.toString())
     }
 
     val entryType = if (settlementType == ReturnSettlementType.DEBIT_NOTE) {
@@ -779,6 +819,7 @@ class ReturnRepository(
       )
     )
 
+    journalMembers.add("subledger_entries" to subledgerId.toString())
     var debitNoteId: Long? = null
     var refundRecordId: Long? = null
 
@@ -789,7 +830,7 @@ class ReturnRepository(
         val currentDue = (invoice.totalAmountPaise - invoice.paidAmountPaise).coerceAtLeast(0L)
         val autoApply = kotlin.math.min(totalReturnAmountPaise, currentDue)
         if (autoApply > 0L) {
-          allocationDao.insert(
+          val allocId = allocationDao.insert(
             PaymentAllocationEntity(
               paymentId = subledgerId,
               partyType = PartyType.SUPPLIER,
@@ -801,16 +842,18 @@ class ReturnRepository(
               notes = "Debit Note $dnNum from return $returnNumber"
             )
           )
+          journalMembers.add("payment_allocations" to allocId.toString())
           val newPaid = invoice.paidAmountPaise + autoApply
           val newStatus = if (newPaid >= invoice.totalAmountPaise) PaymentStatus.PAID else PaymentStatus.PARTIALLY_PAID
           purchaseDao.update(invoice.copy(paidAmountPaise = newPaid, paymentStatus = newStatus, updatedAt = now))
+          journalMembers.add("purchase_invoices" to invoice.id.toString())
         }
         val dnStatus = when {
           autoApply >= totalReturnAmountPaise -> NoteStatus.SETTLED
           autoApply > 0L -> NoteStatus.APPLIED
           else -> NoteStatus.OPEN
         }
-        debitNoteId = noteDao.insert(
+        val noteId = noteDao.insert(
           CreditDebitNoteEntity(
             noteNumber = dnNum,
             noteType = CreditDebitNoteType.DEBIT_NOTE,
@@ -829,9 +872,11 @@ class ReturnRepository(
             updatedAt = now
           )
         )
+        debitNoteId = noteId
+        journalMembers.add("credit_debit_notes" to noteId.toString())
       }
       ReturnSettlementType.ADVANCE -> {
-        allocationDao.insert(
+        val allocId = allocationDao.insert(
           PaymentAllocationEntity(
             paymentId = subledgerId,
             partyType = PartyType.SUPPLIER,
@@ -844,9 +889,10 @@ class ReturnRepository(
             isFromAdvanceConsumption = false
           )
         )
+        journalMembers.add("payment_allocations" to allocId.toString())
       }
       ReturnSettlementType.CASH_REFUND -> {
-        refundRecordId = refundDao.insert(
+        val refId = refundDao.insert(
           RefundRecordEntity(
             partyType = PartyType.SUPPLIER,
             partyId = invoice.supplierId,
@@ -862,6 +908,8 @@ class ReturnRepository(
             recordedAt = now
           )
         )
+        refundRecordId = refId
+        journalMembers.add("refund_records" to refId.toString())
       }
       ReturnSettlementType.CREDIT_NOTE -> Unit
     }
@@ -875,7 +923,7 @@ class ReturnRepository(
       )
     )
 
-    auditDao.insert(
+    val auditId = auditDao.insert(
       FinancialAuditLogEntity(
         operationType = AuditOperationType.PURCHASE_RETURN,
         entityType = "PURCHASE_RETURN",
@@ -893,8 +941,9 @@ class ReturnRepository(
         createdAt = now
       )
     )
+    journalMembers.add("financial_audit_logs" to auditId.toString())
 
-    adjustmentEventDao.insert(
+    val adjId = adjustmentEventDao.insert(
       FinancialAdjustmentEventEntity(
         eventType = FinancialAdjustmentEventType.PURCHASE_RETURN,
         sourceEntityType = "PURCHASE_RETURN",
@@ -910,6 +959,7 @@ class ReturnRepository(
         createdAt = now
       )
     )
+    journalMembers.add("financial_adjustment_events" to adjId.toString())
 
     FinancialIdempotencyService.recordCommitted(
       dao = operationDao,
@@ -918,6 +968,17 @@ class ReturnRepository(
       payloadHash = payloadHash,
       resultEntityType = "PURCHASE_RETURN",
       resultEntityId = returnId
+    )
+    normalizedIdemKey?.let { key ->
+      operationDao.getByScopeAndKeySync(FinancialOperationScope.CREATE_PURCHASE_RETURN, key)?.let { op ->
+        journalMembers.add("financial_operations" to op.id.toString())
+      }
+    }
+    TransactionalOperationJournal.recordInTransaction(
+      db = db,
+      operationScope = "CREATE_PURCHASE_RETURN",
+      members = journalMembers,
+      occurredAtMs = now
     )
 
     returnId

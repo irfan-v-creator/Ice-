@@ -1,11 +1,13 @@
 package com.example
 
 import android.content.Context
+import android.os.Looper
 import androidx.room.Room
 import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.sqlite.db.SupportSQLiteOpenHelper
 import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.core.app.ApplicationProvider
+import org.robolectric.Shadows
 import com.example.data.local.IceTrackDatabase
 import com.example.data.local.entity.*
 import com.example.data.sync.*
@@ -16,12 +18,16 @@ import com.example.domain.model.*
 import com.example.service.EncryptedSafetyBackupService
 import com.example.session.DrainResult
 import com.example.session.SessionMutationGate
+import com.example.ui.viewmodel.CloudSyncViewModel
 import com.google.firebase.FirebaseApp
 import com.google.firebase.FirebaseOptions
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FieldValue
+import com.google.firebase.firestore.FirebaseFirestoreException
+import java.io.File
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -83,6 +89,9 @@ class PriorityCloudSyncFixTest {
     val commitBatchCalls = AtomicInteger(0)
     @Volatile var throwAfterNextCommit: Boolean = false
     @Volatile var onBeforeFetchPage: (suspend (collectionName: String) -> Unit)? = null
+    @Volatile var workspaceInfo: RemoteWorkspaceInfo = RemoteWorkspaceInfo(exists = true, schemaVersion = 6)
+    @Volatile var deniedCollections: Set<String> = emptySet()
+    @Volatile var forcedCommitTimestampMs: Long? = null
 
     private fun col(name: String) = collections.computeIfAbsent(name) { ConcurrentHashMap() }
 
@@ -91,6 +100,8 @@ class PriorityCloudSyncFixTest {
 
     private fun cleanServerValue(v: Any): Any =
       if (v is FieldValue) clock.get() else v
+
+    override suspend fun getWorkspaceInfo(uid: String): RemoteWorkspaceInfo = workspaceInfo
 
     override suspend fun ensureWorkspace(
       uid: String,
@@ -103,20 +114,42 @@ class PriorityCloudSyncFixTest {
       collectionName: String,
       afterServerUpdatedAtMs: Long,
       startAfterDocId: String?,
-      pageSize: Int
+      pageSize: Int,
+      startAfterServerUpdatedAtMs: Long?
     ): RemotePageResult {
       onBeforeFetchPage?.invoke(collectionName)
+      if (collectionName in deniedCollections) {
+        throw FirebaseFirestoreException(
+          "Simulated V5 rules PERMISSION_DENIED on $collectionName",
+          FirebaseFirestoreException.Code.PERMISSION_DENIED
+        )
+      }
       pageFetchCountByCollection.computeIfAbsent(collectionName) { AtomicInteger(0) }.incrementAndGet()
 
-      val sorted = col(collectionName).values
-        .filter { afterServerUpdatedAtMs == 0L || it.serverUpdatedAtMs > afterServerUpdatedAtMs }
-        .sortedWith(compareBy<RemoteDocSnapshot> { it.serverUpdatedAtMs }.thenBy { it.docId })
+      val sorted = if (afterServerUpdatedAtMs > 0L) {
+        val safeFloor = (afterServerUpdatedAtMs - CloudSyncTransport.CURSOR_SAFETY_OVERLAP_MS).coerceAtLeast(1L)
+        col(collectionName).values
+          .filter { it.serverUpdatedAtMs >= safeFloor }
+          .sortedWith(compareBy<RemoteDocSnapshot> { it.serverUpdatedAtMs }.thenBy { it.docId })
+      } else {
+        col(collectionName).values
+          .sortedBy { it.docId }
+      }
 
       val startIdx = if (startAfterDocId.isNullOrBlank()) {
         0
       } else {
         val anchorPos = sorted.indexOfFirst { it.docId == startAfterDocId }
-        if (anchorPos >= 0) anchorPos + 1 else sorted.size
+        if (anchorPos >= 0) {
+          anchorPos + 1
+        } else if (afterServerUpdatedAtMs > 0L && startAfterServerUpdatedAtMs != null) {
+          sorted.indexOfFirst {
+            it.serverUpdatedAtMs > startAfterServerUpdatedAtMs ||
+              (it.serverUpdatedAtMs == startAfterServerUpdatedAtMs && it.docId > startAfterDocId)
+          }.let { if (it >= 0) it else sorted.size }
+        } else {
+          sorted.indexOfFirst { it.docId > startAfterDocId }.let { if (it >= 0) it else sorted.size }
+        }
       }
 
       val slice = if (startIdx < sorted.size) {
@@ -126,12 +159,14 @@ class PriorityCloudSyncFixTest {
       }
       val hasMore = (startIdx + slice.size) < sorted.size
       val nextCursor = if (hasMore) slice.lastOrNull()?.docId else null
+      val nextCursorTs = if (hasMore) slice.lastOrNull()?.serverUpdatedAtMs else null
       val maxTs = slice.maxOfOrNull { it.serverUpdatedAtMs } ?: afterServerUpdatedAtMs
       return RemotePageResult(
         docs = slice,
         nextCursorDocId = nextCursor,
         maxServerUpdatedAtMs = maxTs,
-        hasMore = hasMore
+        hasMore = hasMore,
+        nextCursorServerUpdatedAtMs = nextCursorTs
       )
     }
 
@@ -153,7 +188,7 @@ class PriorityCloudSyncFixTest {
       committedAtEpochMs: Long
     ) {
       commitBatchCalls.incrementAndGet()
-      val commitTs = clock.addAndGet(10L)
+      val commitTs = forcedCommitTimestampMs ?: clock.addAndGet(10L)
       for (op in ops) {
         val targetCol = col(op.collectionName)
         when (op) {
@@ -218,7 +253,8 @@ class PriorityCloudSyncFixTest {
     transport: CloudSyncTransport,
     pageSize: Int = CloudSyncTransport.DEFAULT_PAGE_SIZE,
     mutationGate: SessionMutationGate? = null,
-    policy: CloudSyncSafetyPolicy = testAllowSyncPolicy
+    policy: CloudSyncSafetyPolicy = testAllowSyncPolicy,
+    enforceInitialPreFlight: Boolean = false
   ): Triple<IceTrackDatabase, IceTrackSyncDatabase, CloudSyncRepository> {
     val db = Room.inMemoryDatabaseBuilder(context, IceTrackDatabase::class.java)
       .allowMainThreadQueries()
@@ -235,7 +271,8 @@ class PriorityCloudSyncFixTest {
       mutationGate = mutationGate,
       transport = transport,
       pullPageSize = pageSize,
-      currentUidProvider = { uid }
+      currentUidProvider = { uid },
+      enforceInitialPreFlight = enforceInitialPreFlight
     )
     return Triple(db, syncDb, repo)
   }
@@ -902,5 +939,444 @@ class PriorityCloudSyncFixTest {
     assertTrue("All 4 pre-flight checks must pass", approvedReport.allPreFlightChecksPassed)
     assertTrue("Production safety pause must STILL remain active", approvedReport.productionPauseStillActive)
     assertFalse("Live sync cannot activate while CloudSyncSafetyGate pause is active", approvedReport.canActivateLiveCloudSync)
+  }
+
+  @Test
+  fun syncDbMigrationV2ToV3_preservesPendingRecordsAndAddsOriginLocalIdAndPreFlightColumns(): Unit = runBlocking {
+    val dbName = "test_sync_v2_to_v3_${System.nanoTime()}.db"
+    context.deleteDatabase(dbName)
+
+    val openHelper = FrameworkSQLiteOpenHelperFactory().create(
+      SupportSQLiteOpenHelper.Configuration.builder(context)
+        .name(dbName)
+        .callback(object : SupportSQLiteOpenHelper.Callback(2) {
+          override fun onCreate(db: SupportSQLiteDatabase) {
+            db.execSQL(
+              """
+              CREATE TABLE IF NOT EXISTS `sync_record_states` (
+                `ownerUid` TEXT NOT NULL,
+                `entityType` TEXT NOT NULL,
+                `localKey` TEXT NOT NULL,
+                `localId` INTEGER NOT NULL,
+                `cloudDocId` TEXT NOT NULL,
+                `displayLabel` TEXT NOT NULL,
+                `syncStatus` TEXT NOT NULL,
+                `lastSyncedHash` TEXT,
+                `currentLocalHash` TEXT NOT NULL,
+                `remoteConflictHash` TEXT,
+                `remotePayloadJson` TEXT,
+                `localRevision` INTEGER NOT NULL,
+                `remoteRevision` INTEGER NOT NULL,
+                `localUpdatedAtMs` INTEGER NOT NULL,
+                `remoteUpdatedAtMs` INTEGER NOT NULL,
+                `lastSyncedAtMs` INTEGER,
+                `retryCount` INTEGER NOT NULL,
+                `nextRetryAtMs` INTEGER NOT NULL,
+                `lastError` TEXT,
+                `globalSyncId` TEXT NOT NULL DEFAULT '',
+                `originDeviceId` TEXT NOT NULL DEFAULT '',
+                `txGroupId` TEXT NOT NULL DEFAULT '',
+                `isDeleted` INTEGER NOT NULL DEFAULT 0,
+                `deletedAtMs` INTEGER,
+                `lastServerUpdatedAtMs` INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(`ownerUid`, `entityType`, `localKey`)
+              )
+              """.trimIndent()
+            )
+            db.execSQL("CREATE INDEX IF NOT EXISTS `index_sync_record_states_ownerUid_syncStatus` ON `sync_record_states` (`ownerUid`, `syncStatus`)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS `index_sync_record_states_ownerUid_entityType_cloudDocId` ON `sync_record_states` (`ownerUid`, `entityType`, `cloudDocId`)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS `index_sync_record_states_ownerUid_entityType_globalSyncId` ON `sync_record_states` (`ownerUid`, `entityType`, `globalSyncId`)")
+            db.execSQL(
+              """
+              CREATE TABLE IF NOT EXISTS `sync_workspace_meta` (
+                `ownerUid` TEXT NOT NULL,
+                `lastSuccessfulSyncAtMs` INTEGER,
+                `lastPullAtMs` INTEGER,
+                `lastErrorMessage` TEXT,
+                `pendingCount` INTEGER NOT NULL,
+                `syncedCount` INTEGER NOT NULL,
+                `conflictCount` INTEGER NOT NULL,
+                `failedCount` INTEGER NOT NULL,
+                `deviceId` TEXT NOT NULL DEFAULT '',
+                `lastSyncBatchId` TEXT,
+                `preFlightBackupSha256` TEXT,
+                `preFlightBackupVerifiedAtMs` INTEGER,
+                `preFlightComparisonSummaryJson` TEXT,
+                `ownerActivationApprovedAtMs` INTEGER,
+                PRIMARY KEY(`ownerUid`)
+              )
+              """.trimIndent()
+            )
+            db.execSQL(
+              """
+              CREATE TABLE IF NOT EXISTS `sync_outbox_entries` (
+                `outboxId` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                `ownerUid` TEXT NOT NULL,
+                `txGroupId` TEXT NOT NULL,
+                `entityType` TEXT NOT NULL,
+                `localKey` TEXT NOT NULL,
+                `globalSyncId` TEXT NOT NULL,
+                `operationType` TEXT NOT NULL,
+                `payloadHash` TEXT NOT NULL,
+                `status` TEXT NOT NULL,
+                `attemptCount` INTEGER NOT NULL,
+                `nextRetryAtMs` INTEGER NOT NULL,
+                `createdAtMs` INTEGER NOT NULL,
+                `updatedAtMs` INTEGER NOT NULL,
+                `lastError` TEXT
+              )
+              """.trimIndent()
+            )
+            db.execSQL("CREATE INDEX IF NOT EXISTS `index_sync_outbox_entries_ownerUid_status_nextRetryAtMs` ON `sync_outbox_entries` (`ownerUid`, `status`, `nextRetryAtMs`)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS `index_sync_outbox_entries_ownerUid_txGroupId` ON `sync_outbox_entries` (`ownerUid`, `txGroupId`)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS `index_sync_outbox_entries_ownerUid_entityType_localKey` ON `sync_outbox_entries` (`ownerUid`, `entityType`, `localKey`)")
+            db.execSQL(
+              """
+              CREATE TABLE IF NOT EXISTS `sync_collection_cursors` (
+                `ownerUid` TEXT NOT NULL,
+                `collectionName` TEXT NOT NULL,
+                `lastServerUpdatedAtMs` INTEGER NOT NULL,
+                `lastDocId` TEXT NOT NULL,
+                `lastFullScanAtMs` INTEGER NOT NULL,
+                `pageSize` INTEGER NOT NULL,
+                `updatedAtMs` INTEGER NOT NULL,
+                PRIMARY KEY(`ownerUid`, `collectionName`)
+              )
+              """.trimIndent()
+            )
+            db.execSQL(
+              "INSERT INTO `sync_record_states` VALUES (?, 'customers', '1', 1, 'gsid_c1', 'Shop 1', 'PENDING_UPLOAD', NULL, 'h1', NULL, NULL, 1, 1, 1000, 0, NULL, 0, 0, NULL, 'gsid_c1', 'dev_1', 'tx_1', 0, NULL, 0)",
+              arrayOf(uid)
+            )
+            db.execSQL(
+              "INSERT INTO `sync_workspace_meta` VALUES (?, NULL, NULL, NULL, 1, 0, 0, 0, 'dev_1', NULL, 'sha_prev', 9999, '{}', NULL)",
+              arrayOf(uid)
+            )
+          }
+
+          override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+        })
+        .build()
+    )
+    openHelper.writableDatabase.close()
+    openHelper.close()
+
+    val migrated = IceTrackSyncDatabase.buildSyncDatabase(context, dbName).also { openedSyncDbs.add(it) }
+    val rows = migrated.syncStateDao().getAllForUserSync(uid)
+    assertEquals(1, rows.size)
+    assertEquals("gsid_c1", rows.first().globalSyncId)
+    assertEquals(0L, rows.first().originLocalId)
+    val meta = migrated.syncStateDao().getWorkspaceMetaSync(uid)
+    assertNotNull(meta)
+    assertEquals("sha_prev", meta!!.preFlightBackupSha256)
+    assertEquals(null, meta.preFlightBackupFilePath)
+    assertEquals(null, meta.preFlightLiveRulesStatus)
+
+    migrated.close()
+    context.deleteDatabase(dbName)
+  }
+
+  @Test
+  fun crossPullMultiDeviceFkRemapping_linksLaterChildInvoiceToPreviouslyRemappedParentCustomer() = runBlocking {
+    val cloud = InMemoryCloudSyncTransport()
+    val (dbA, syncDbA, repoA) = newDevicePair(cloud)
+    val (dbB, _, repoB) = newDevicePair(cloud)
+    val now = 1_700_000_000_000L
+
+    // Pull 1: Both Device A and Device B create colliding Customer id=1 offline
+    dbA.customerDao().insert(customer(1L, "Device A Shop", "9111111111", now))
+    dbB.customerDao().insert(customer(1L, "Device B Shop", "9222222222", now + 50))
+
+    assertTrue(repoB.syncNow().isSuccess)
+    val pullA1 = repoA.syncNow()
+    assertTrue(pullA1.isSuccess)
+    assertEquals(1, pullA1.getOrThrow().remappedCollisionCount)
+
+    val remappedBShopOnA = dbA.customerDao().getAllIncludingArchivedSync().first { it.shopName == "Device B Shop" }
+    assertTrue("Device B's customer id=1 must remap to a new localId != 1 on Device A", remappedBShopOnA.id != 1L)
+    val remappedRecords = syncDbA.syncStateDao().getRemappedOriginRecordsSync(uid)
+    assertTrue(remappedRecords.any { it.entityType == "customers" && it.originLocalId == 1L && it.localId == remappedBShopOnA.id })
+
+    // Pull 2 (LATER sync): Device B creates a new SalesInvoice referencing ITS customerId=1!
+    dbB.salesInvoiceDao().insert(salesInvoice(10L, "INV-LATER-B", customerId = 1L, totalPaise = 8500L, now = now + 5000))
+    assertTrue(repoB.syncNow().isSuccess)
+
+    val pullA2 = repoA.syncNow()
+    assertTrue("Second pull on Device A failed: ${pullA2.exceptionOrNull()}", pullA2.isSuccess)
+
+    val laterInvoiceOnA = dbA.salesInvoiceDao().getAllSync().first { it.invoiceNumber == "INV-LATER-B" }
+    assertEquals(
+      "Later child invoice pulled from Device B must link to previously remapped Device B Shop (NOT Device A Shop id=1)!",
+      remappedBShopOnA.id,
+      laterInvoiceOnA.customerId
+    )
+  }
+
+  @Test
+  fun cursorSafetyOverlapWindow_neverSkipsSameMillisecondWritesAndProducesZeroDuplicates() = runBlocking {
+    val cloud = InMemoryCloudSyncTransport()
+    val (dbA, _, repoA) = newDevicePair(cloud)
+    val (dbB, _, repoB) = newDevicePair(cloud, pageSize = 2)
+    val now = 1_700_000_000_000L
+
+    // Force identical server timestamp across two separate commits (same-millisecond edge case!)
+    cloud.forcedCommitTimestampMs = 2_000_000L
+    dbA.customerDao().insert(customer(1L, "SameMs Shop 1", "9300000001", now))
+    assertTrue(repoA.syncNow().isSuccess)
+
+    // Device B pulls first doc at serverUpdatedAtMs = 2_000_000L
+    assertTrue(repoB.syncNow().isSuccess)
+    assertEquals(1, dbB.customerDao().getAllIncludingArchivedSync().size)
+
+    // Now Device A commits a second doc with the EXACT SAME server timestamp (2_000_000L)!
+    dbA.customerDao().insert(customer(2L, "SameMs Shop 2", "9300000002", now + 1))
+    assertTrue(repoA.syncNow().isSuccess)
+
+    // Because of the 5-second safety overlap window, Device B MUST NOT skip doc #2 AND must not duplicate doc #1!
+    val pull2 = repoB.syncNow()
+    assertTrue(pull2.isSuccess)
+    assertEquals(1, pull2.getOrThrow().pulledCount)
+    assertEquals(
+      setOf("SameMs Shop 1", "SameMs Shop 2"),
+      dbB.customerDao().getAllIncludingArchivedSync().map { it.shopName }.toSet()
+    )
+
+    // Re-syncing inside overlap window with no new docs must yield 0 duplicate pulls
+    val pull3 = repoB.syncNow()
+    assertTrue(pull3.isSuccess)
+    assertEquals(0, pull3.getOrThrow().pulledCount)
+    assertEquals(2, dbB.customerDao().getAllIncludingArchivedSync().size)
+  }
+
+  @Test
+  fun multiDeviceStockBatchConflict_reconcilesFromCombinedMovementsAndRejectsOversoldStock() = runBlocking {
+    val cloud = InMemoryCloudSyncTransport()
+    val (dbA, syncDbA, repoA) = newDevicePair(cloud)
+    val (dbB, _, repoB) = newDevicePair(cloud)
+    val now = 1_700_000_000_000L
+
+    // Initial synced baseline: Batch #1 with initial=40 pcs, current=40 pcs, 1000 paise/pc (total 40000 paise)
+    dbA.productDao().insert(product(1L, "Pistachio Tub", "PT-1", 1000L, 1500L, now = now))
+    dbA.productUnitDao().insertOrUpdate(ProductUnitEntity(id = 1L, productId = 1L, piecesPerBox = 10, boxesPerCarton = 2))
+    dbA.productBatchDao().insert(batch(1L, 1L, "BATCH-STOCK-1", initialQty = 40, currentQty = 40, costPaise = 1000L, now = now))
+    dbA.stockMovementDao().insert(
+      StockMovementEntity(
+        id = 1L,
+        productId = 1L,
+        batchId = 1L,
+        movementType = StockMovementType.PURCHASE_RECEIPT,
+        quantityPieces = 40,
+        unitCostPaise = 1000L,
+        referenceType = "PURCHASE_INVOICE",
+        referenceId = 1L,
+        movementDate = now,
+        createdAt = now
+      )
+    )
+    assertTrue(repoA.syncNow().isSuccess)
+    assertTrue(repoB.syncNow().isSuccess)
+
+    // OFFLINE concurrent sales from the SAME batch:
+    // Device A sells 5 pcs -> 40 -> 35
+    dbA.productBatchDao().update(
+      dbA.productBatchDao().getById(1L)!!.copy(currentQuantityPieces = 35, remainingTotalCostPaise = 35_000L)
+    )
+    dbA.stockMovementDao().insert(
+      StockMovementEntity(
+        id = 2L,
+        productId = 1L,
+        batchId = 1L,
+        movementType = StockMovementType.SALE_DISPATCH,
+        quantityPieces = -5,
+        unitCostPaise = 1000L,
+        referenceType = "SALES_INVOICE",
+        referenceId = 101L,
+        movementDate = now + 1000,
+        createdAt = now + 1000
+      )
+    )
+
+    // Device B sells 3 pcs -> 40 -> 37
+    dbB.productBatchDao().update(
+      dbB.productBatchDao().getById(1L)!!.copy(currentQuantityPieces = 37, remainingTotalCostPaise = 37_000L)
+    )
+    dbB.stockMovementDao().insert(
+      StockMovementEntity(
+        id = 2L,
+        productId = 1L,
+        batchId = 1L,
+        movementType = StockMovementType.SALE_DISPATCH,
+        quantityPieces = -3,
+        unitCostPaise = 1000L,
+        referenceType = "SALES_INVOICE",
+        referenceId = 201L,
+        movementDate = now + 2000,
+        createdAt = now + 2000
+      )
+    )
+
+    // Device B pushes first, then Device A syncs -> pulls Device B's -3 movement AND flags product_batches CONFLICT!
+    assertTrue(repoB.syncNow().isSuccess)
+    val syncA = repoA.syncNow()
+    assertTrue(syncA.isSuccess)
+    assertEquals(1, syncA.getOrThrow().conflictCount)
+
+    // Outbox entry for conflicted product_batches must transition cleanly to CONFLICT_HELD!
+    val batchOutbox = syncDbA.syncOutboxDao().getActiveEntryForRecordSync(uid, "product_batches", "1")
+    assertEquals("CONFLICT_HELD", batchOutbox?.status)
+
+    // Verify conflict candidate surfaces exact movement-reconciled preview: 40 - 5 - 3 = 32 pcs!
+    val conflict = repoA.observeConflicts(uid).first().single { it.entityType == "product_batches" }
+    val preview = conflict.stockReconciliation
+    assertNotNull("Product batch conflict must include movement reconciliation preview", preview)
+    assertEquals(40, preview!!.initialQtyPieces)
+    assertEquals(35, preview.localQtyPieces)
+    assertEquals(37, preview.cloudQtyPieces)
+    assertEquals(32, preview.movementDerivedQtyPieces)
+    assertEquals(32_000L, preview.movementDerivedRemainingCostPaise)
+    assertFalse(preview.isOversold)
+
+    // Reconcile stock from combined movements -> commits 32 pcs to local & cloud, marks outbox COMMITTED!
+    val reconcileRes = repoA.resolveConflict(conflict, ConflictResolutionStrategy.RECONCILE_STOCK_FROM_MOVEMENTS)
+    assertTrue("Stock reconciliation failed: ${reconcileRes.exceptionOrNull()}", reconcileRes.isSuccess)
+    assertEquals(32, dbA.productBatchDao().getById(1L)!!.currentQuantityPieces)
+    assertEquals(32_000L, dbA.productBatchDao().getById(1L)!!.remainingTotalCostPaise)
+    assertEquals(0, syncDbA.syncOutboxDao().countUncommittedSync(uid))
+
+    // Device B pulls reconciled 32 pcs -> BOTH devices converge accurately to 32 pcs!
+    assertTrue(repoB.syncNow().isSuccess)
+    assertEquals(32, dbB.productBatchDao().getById(1L)!!.currentQuantityPieces)
+
+    // Oversold guard test: if combined movements exceed initial stock (40 - 5 - 3 - 40 = -8), reject!
+    dbA.stockMovementDao().insert(
+      StockMovementEntity(
+        id = 99L,
+        productId = 1L,
+        batchId = 1L,
+        movementType = StockMovementType.SALE_DISPATCH,
+        quantityPieces = -40,
+        unitCostPaise = 1000L,
+        referenceType = "SALES_INVOICE",
+        referenceId = 999L,
+        movementDate = now + 5000,
+        createdAt = now + 5000
+      )
+    )
+    dbA.productBatchDao().update(dbA.productBatchDao().getById(1L)!!.copy(currentQuantityPieces = 2))
+    dbB.productBatchDao().update(dbB.productBatchDao().getById(1L)!!.copy(currentQuantityPieces = 30))
+    assertTrue(repoB.syncNow().isSuccess)
+    assertTrue(repoA.syncNow().isSuccess)
+    val oversoldConflict = repoA.observeConflicts(uid).first().single { it.entityType == "product_batches" }
+    assertTrue("Oversold batch must flag isOversold=true", oversoldConflict.stockReconciliation!!.isOversold)
+    assertEquals(-8, oversoldConflict.stockReconciliation!!.movementDerivedQtyPieces)
+    val oversoldRes = repoA.resolveConflict(oversoldConflict, ConflictResolutionStrategy.RECONCILE_STOCK_FROM_MOVEMENTS)
+    assertTrue("Oversold negative stock reconciliation MUST be rejected", oversoldRes.isFailure)
+  }
+
+  @Test
+  fun liveFirebaseV5RulesCompatibilityProbe_flagsBlockedV6CollectionsWhileComparingV5Collections() = runBlocking {
+    val cloud = InMemoryCloudSyncTransport().apply {
+      workspaceInfo = RemoteWorkspaceInfo(exists = true, schemaVersion = 5)
+      deniedCollections = setOf(
+        "financial_invoice_baselines",
+        "financial_adjustment_events",
+        "financial_operations"
+      )
+    }
+    val (db, syncDb, repo) = newDevicePair(cloud, policy = CloudSyncSafetyGate)
+    val preFlight = CloudSyncActivationPreFlight(syncDb, syncPolicy = CloudSyncSafetyGate)
+    val now = 1_700_000_000_000L
+    db.customerDao().insert(customer(1L, "Legacy V5 Customer", now = now))
+
+    val comparisonRes = preFlight.runAndRecordComparison(repo, uid)
+    assertTrue("Comparison must succeed even when V6 collections return PERMISSION_DENIED", comparisonRes.isSuccess)
+    val report = comparisonRes.getOrThrow()
+    assertEquals(5, report.remoteWorkspaceSchemaVersion)
+    assertEquals(LiveRulesCompatibilityStatus.V6_RULES_DEPLOYMENT_REQUIRED, report.liveRulesStatus)
+    assertEquals(
+      setOf("financial_invoice_baselines", "financial_adjustment_events", "financial_operations"),
+      report.blockedV6Collections.toSet()
+    )
+    assertEquals(1, report.totalLocalRecords)
+
+    // Pre-flight readiness must surface V6 rules deployment blocker even if pause were lifted!
+    val unpausedPreFlight = CloudSyncActivationPreFlight(syncDb, syncPolicy = testAllowSyncPolicy)
+    assertTrue(unpausedPreFlight.createAndRecordVerifiedBackup(db, uid, "OwnerVault#2026").isSuccess)
+    assertTrue(unpausedPreFlight.recordOwnerApproval(uid, ownerExplicitlyConfirmed = true).isSuccess)
+    val readiness = unpausedPreFlight.evaluateReadiness(uid)
+    assertEquals(LiveRulesCompatibilityStatus.V6_RULES_DEPLOYMENT_REQUIRED, readiness.liveRulesCompatibilityStatus)
+    assertFalse("Activation MUST stay blocked when live rules are still V5", readiness.canActivateLiveCloudSync)
+    assertTrue(readiness.remainingBlockers.any { it.contains("V6 security rules", ignoreCase = true) })
+  }
+
+  @Test
+  fun businessSettingsPreActivationViewModelFlow_createsPrivateBackupComparesAndRecordsApprovalWhilePaused(): Unit = runBlocking {
+    val cloud = InMemoryCloudSyncTransport()
+    val (db, syncDb, repo) = newDevicePair(cloud, policy = CloudSyncSafetyGate)
+    val preFlight = CloudSyncActivationPreFlight(syncDb, syncPolicy = CloudSyncSafetyGate)
+    val now = 1_700_000_000_000L
+    db.customerDao().insert(customer(1L, "Settings PreFlight Shop", now = now))
+
+    val vm = CloudSyncViewModel(
+      uid = uid,
+      userEmail = "owner@icetrack.test",
+      userDisplayName = "IceTrack Owner",
+      syncRepository = repo,
+      syncGate = CloudSyncSafetyGate,
+      localDb = db,
+      preFlight = preFlight,
+      appContext = context
+    )
+
+    // Keep stateIn active during test
+    val collector = launch(Dispatchers.Default) { vm.uiState.collect {} }
+
+    suspend fun waitForCondition(timeoutMs: Long = 10_000L, predicate: () -> Boolean) {
+      withTimeout(timeoutMs) {
+        while (!predicate()) {
+          Shadows.shadowOf(Looper.getMainLooper()).idle()
+          delay(20)
+        }
+      }
+    }
+
+    // Wait for initial combine emission
+    waitForCondition(3_000L) { vm.uiState.value.preFlight.isAvailable }
+
+    // 1. Short/mismatched passphrases rejected cleanly
+    vm.createVerifiedEncryptedBackup("short", "short")
+    waitForCondition(3_000L) { vm.uiState.value.preFlight.errorMessage != null }
+    assertFalse(vm.uiState.value.preFlight.backupVerified)
+
+    // 2. Valid passphrase creates round-trip verified AES-256-GCM private backup file
+    vm.createVerifiedEncryptedBackup("SafeOwner#2026", "SafeOwner#2026")
+    waitForCondition(10_000L) { vm.uiState.value.preFlight.backupVerified }
+    val backupPath = vm.uiState.value.preFlight.backupFilePath
+    assertNotNull("Verified encrypted backup must persist to app-private storage", backupPath)
+    assertTrue("Private backup file must exist on disk", File(backupPath!!).exists())
+    assertNotNull("Exportable backup JSON must be readable for SAF copy", vm.loadVerifiedBackupJsonForExport())
+
+    // 3. Non-destructive local vs cloud comparison + Recovery Preview
+    vm.runLocalVsCloudComparison()
+    waitForCondition(5_000L) {
+      vm.uiState.value.preFlight.comparisonDone && vm.uiState.value.preFlight.recoveryPreview != null
+    }
+    assertEquals(0, cloud.commitBatchCalls.get())
+    assertEquals(1, vm.uiState.value.preFlight.recoveryPreview!!.toUploadFromLocal)
+
+    // 4. Explicit owner confirmation recorded while CloudSyncSafetyGate remains strictly PAUSED!
+    vm.recordOwnerPreFlightApproval(ownerExplicitlyConfirmed = true)
+    waitForCondition(5_000L) { vm.uiState.value.preFlight.ownerApproved }
+    assertTrue(vm.uiState.value.preFlightOwnerApproved)
+    assertTrue("CloudSyncSafetyGate pause MUST remain active", vm.uiState.value.isCloudSyncPaused)
+    assertTrue(CloudSyncSafetyGate.OWNER_PHASE1_CLOUD_SYNC_PAUSED)
+
+    // 5. Revoking owner confirmation clears approval cleanly
+    vm.revokeOwnerPreFlightApproval()
+    waitForCondition(5_000L) { !vm.uiState.value.preFlight.ownerApproved }
+    assertFalse(vm.uiState.value.preFlightOwnerApproved)
+
+    collector.cancel()
+    File(backupPath).delete()
   }
 }

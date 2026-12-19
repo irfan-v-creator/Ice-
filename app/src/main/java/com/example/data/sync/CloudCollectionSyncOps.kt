@@ -226,8 +226,10 @@ internal class SyncCollectionSpec(
           db.stockMovementDao().getAllSync().map { m ->
             val (fields, hash) = FirestoreSyncMappers.toStockMovementFields(uid, m)
             val txGroup = when (m.referenceType) {
-              "SALES_INVOICE" -> "tx_sinv_${m.referenceId}"
-              "PURCHASE_INVOICE" -> "tx_pinv_${m.referenceId}"
+              "SALES_INVOICE", "SALES_INVOICE_EDIT", "SALES_INVOICE_EDIT_REVERSAL", "SALES_INVOICE_CANCEL" ->
+                "tx_sinv_${m.referenceId}"
+              "PURCHASE_INVOICE", "PURCHASE_INVOICE_EDIT", "PURCHASE_INVOICE_EDIT_REMOVAL", "PURCHASE_INVOICE_CANCEL" ->
+                "tx_pinv_${m.referenceId}"
               "SALES_RETURN" -> "tx_sret_${m.referenceId}"
               "PURCHASE_RETURN" -> "tx_pret_${m.referenceId}"
               else -> "tx_stock_${m.id}"
@@ -385,8 +387,8 @@ internal class SyncCollectionSpec(
           db.subledgerDao().getAllEntriesSync().map { s ->
             val (fields, hash) = FirestoreFinanceMappers.toSubledgerFields(uid, s)
             val txGroup = when (s.referenceType) {
-              "SALES_INVOICE" -> "tx_sinv_${s.referenceId}"
-              "PURCHASE_INVOICE" -> "tx_pinv_${s.referenceId}"
+              "SALES_INVOICE", "SALES_INVOICE_EDIT", "SALES_INVOICE_CANCEL" -> "tx_sinv_${s.referenceId}"
+              "PURCHASE_INVOICE", "PURCHASE_INVOICE_EDIT", "PURCHASE_INVOICE_CANCEL" -> "tx_pinv_${s.referenceId}"
               "SALES_RETURN" -> "tx_sret_${s.referenceId}"
               "PURCHASE_RETURN" -> "tx_pret_${s.referenceId}"
               else -> "tx_ledger_${s.id}"
@@ -535,6 +537,13 @@ internal class SyncCollectionSpec(
         loadLocalRows = { uid, db, _ ->
           db.creditDebitNoteDao().getAllSync().map { n ->
             val (fields, hash) = FirestoreFinanceMappers.toCreditDebitNoteFields(uid, n)
+            val txGroup = when {
+              n.linkedReturnId != null && n.partyType.name == "CUSTOMER" -> "tx_sret_${n.linkedReturnId}"
+              n.linkedReturnId != null && n.partyType.name == "SUPPLIER" -> "tx_pret_${n.linkedReturnId}"
+              n.linkedInvoiceId != null && n.partyType.name == "CUSTOMER" -> "tx_sinv_${n.linkedInvoiceId}"
+              n.linkedInvoiceId != null && n.partyType.name == "SUPPLIER" -> "tx_pinv_${n.linkedInvoiceId}"
+              else -> "tx_note_${n.id}"
+            }
             LocalSyncRow(
               localKey = n.id.toString(),
               localId = n.id,
@@ -544,7 +553,7 @@ internal class SyncCollectionSpec(
               contentHash = hash,
               localUpdatedAtMs = n.updatedAt,
               revisionVersion = 1,
-              txGroupId = "tx_note_${n.id}",
+              txGroupId = txGroup,
               naturalUniqueKey = n.idempotencyKey?.takeIf { it.isNotBlank() }?.let { "idem:$it" }
                 ?: "note:${n.noteNumber.trim().lowercase()}"
             )
@@ -570,6 +579,14 @@ internal class SyncCollectionSpec(
         loadLocalRows = { uid, db, _ ->
           db.refundRecordDao().getAllSync().map { r ->
             val (fields, hash) = FirestoreFinanceMappers.toRefundRecordFields(uid, r)
+            val txGroup = when (r.sourceType.name) {
+              "SALES_RETURN" -> "tx_sret_${r.sourceId}"
+              "PURCHASE_RETURN" -> "tx_pret_${r.sourceId}"
+              "INVOICE_EDIT_EXCESS", "INVOICE_CANCEL" ->
+                if (r.partyType.name == "CUSTOMER") "tx_sinv_${r.sourceId}" else "tx_pinv_${r.sourceId}"
+              "CREDIT_DEBIT_NOTE" -> "tx_note_${r.sourceId}"
+              else -> "tx_refund_${r.id}"
+            }
             LocalSyncRow(
               localKey = r.id.toString(),
               localId = r.id,
@@ -579,7 +596,7 @@ internal class SyncCollectionSpec(
               contentHash = hash,
               localUpdatedAtMs = r.executedAt ?: r.recordedAt,
               revisionVersion = if (r.executionStatus.name == "PAYOUT_EXECUTED") 2 else 1,
-              txGroupId = "tx_refund_${r.id}",
+              txGroupId = txGroup,
               naturalUniqueKey = r.idempotencyKey?.takeIf { it.isNotBlank() }?.let { "idem:$it" }
             )
           }
@@ -603,6 +620,16 @@ internal class SyncCollectionSpec(
             val txGroup = when (a.entityType) {
               "SALES_INVOICE" -> "tx_sinv_${a.entityId}"
               "PURCHASE_INVOICE" -> "tx_pinv_${a.entityId}"
+              "SALES_RETURN" -> "tx_sret_${a.entityId}"
+              "PURCHASE_RETURN" -> "tx_pret_${a.entityId}"
+              "SUBLEDGER_ENTRY", "PAYMENT", "PAYMENT_ALLOCATION" -> "tx_ledger_${a.entityId}"
+              "CREDIT_DEBIT_NOTE" -> "tx_note_${a.entityId}"
+              "REFUND_RECORD" -> "tx_refund_${a.entityId}"
+              "EXPENSE" -> "tx_expense_${a.entityId}"
+              "PRODUCT" -> "master_product_${a.entityId}"
+              "SUPPLIER" -> "master_supplier_${a.entityId}"
+              "CUSTOMER" -> "master_customer_${a.entityId}"
+              "PRODUCT_BATCH" -> "tx_batch_${a.entityId}"
               else -> "tx_audit_${a.id}"
             }
             LocalSyncRow(a.id.toString(), a.id, a.id.toString(), "Audit #${a.id} (${a.operationType.name})", fields, hash, a.createdAt, 1, txGroup)
@@ -735,6 +762,10 @@ internal class SyncCollectionSpec(
             val txGroup = when (ev.sourceEntityType) {
               "SALES_INVOICE" -> "tx_sinv_${ev.sourceEntityId}"
               "PURCHASE_INVOICE" -> "tx_pinv_${ev.sourceEntityId}"
+              "SALES_RETURN" -> "tx_sret_${ev.sourceEntityId}"
+              "PURCHASE_RETURN" -> "tx_pret_${ev.sourceEntityId}"
+              "SUBLEDGER_ENTRY", "PAYMENT", "SUBLEDGER_PAYMENT" -> "tx_ledger_${ev.sourceEntityId}"
+              "CREDIT_DEBIT_NOTE" -> "tx_note_${ev.sourceEntityId}"
               else -> "tx_adj_${ev.id}"
             }
             LocalSyncRow(
@@ -764,6 +795,12 @@ internal class SyncCollectionSpec(
             val txGroup = when (op.resultEntityType) {
               "SALES_INVOICE" -> "tx_sinv_${op.resultEntityId}"
               "PURCHASE_INVOICE" -> "tx_pinv_${op.resultEntityId}"
+              "SALES_RETURN" -> "tx_sret_${op.resultEntityId}"
+              "PURCHASE_RETURN" -> "tx_pret_${op.resultEntityId}"
+              "SUBLEDGER_ENTRY", "PAYMENT", "SUBLEDGER_PAYMENT", "SUBLEDGER_PAYMENT_REVERSAL" -> "tx_ledger_${op.resultEntityId}"
+              "CREDIT_DEBIT_NOTE" -> "tx_note_${op.resultEntityId}"
+              "REFUND_RECORD" -> "tx_refund_${op.resultEntityId}"
+              "EXPENSE" -> "tx_expense_${op.resultEntityId}"
               else -> "tx_op_${op.id}"
             }
             LocalSyncRow(

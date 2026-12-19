@@ -269,6 +269,7 @@ class SessionScopeManager(
   }
 
   suspend fun signOutFromBlockedPrompt() = sessionMutex.withLock {
+    com.example.data.sync.DailyCloudSyncScheduler.cancelAllDailySyncs(appContext)
     authGateway.clearCredentialState()
     authGateway.signOutFirebase()
     activeSession = null
@@ -320,6 +321,7 @@ class SessionScopeManager(
           }
         }
       }
+      com.example.data.sync.DailyCloudSyncScheduler.cancelAllDailySyncs(appContext)
       authGateway.clearCredentialState()
       authGateway.signOutFirebase()
       pendingSignOutSession = null
@@ -451,6 +453,7 @@ class SessionScopeManager(
       return@withContext false
     }
     activeSession = null
+    com.example.data.sync.DailyCloudSyncScheduler.cancelDailySync(appContext, outgoing.uid)
     outgoing.cancelJobsAndClearViewModels()
     val (bizClose, syncClose) = withContext(Dispatchers.IO) {
       databaseGateway.closeBusinessDb(outgoing.uid) to databaseGateway.closeSyncDb(outgoing.uid)

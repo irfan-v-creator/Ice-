@@ -1654,5 +1654,32 @@ object DatabaseMigrations {
       return floors.toList()
     }
   }
+
+  val MIGRATION_6_7 = object : Migration(6, 7) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+      db.execSQL(
+        """
+        CREATE TABLE IF NOT EXISTS `operation_boundary_journal` (
+          `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+          `operationKey` TEXT NOT NULL,
+          `operationScope` TEXT NOT NULL,
+          `memberKeysJson` TEXT NOT NULL,
+          `expectedMemberCount` INTEGER NOT NULL,
+          `syncState` TEXT NOT NULL,
+          `committedAtMs` INTEGER NOT NULL,
+          `createdAt` INTEGER NOT NULL
+        )
+        """.trimIndent()
+      )
+      db.execSQL(
+        "CREATE UNIQUE INDEX IF NOT EXISTS `index_operation_boundary_journal_operationKey` " +
+          "ON `operation_boundary_journal` (`operationKey`)"
+      )
+      db.execSQL(
+        "CREATE INDEX IF NOT EXISTS `index_operation_boundary_journal_syncState_createdAt` " +
+          "ON `operation_boundary_journal` (`syncState`, `createdAt`)"
+      )
+    }
+  }
 }
 

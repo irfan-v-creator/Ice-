@@ -14,6 +14,7 @@ import com.example.data.local.dao.FinancialAdjustmentEventDao
 import com.example.data.local.dao.FinancialAuditLogDao
 import com.example.data.local.dao.FinancialInvoiceBaselineDao
 import com.example.data.local.dao.FinancialOperationDao
+import com.example.data.local.dao.OperationBoundaryJournalDao
 import com.example.data.local.dao.PaymentAllocationDao
 import com.example.data.local.dao.ProductBatchDao
 import com.example.data.local.dao.ProductDao
@@ -40,6 +41,7 @@ import com.example.data.local.entity.FinancialAdjustmentEventEntity
 import com.example.data.local.entity.FinancialAuditLogEntity
 import com.example.data.local.entity.FinancialInvoiceBaselineEntity
 import com.example.data.local.entity.FinancialOperationEntity
+import com.example.data.local.entity.OperationBoundaryJournalEntity
 import com.example.data.local.entity.PaymentAllocationEntity
 import com.example.data.local.entity.ProductBatchEntity
 import com.example.data.local.entity.ProductEntity
@@ -90,9 +92,11 @@ import com.example.data.local.entity.SupplierEntity
     // Phase 1 (V6) Entities:
     FinancialInvoiceBaselineEntity::class,
     FinancialAdjustmentEventEntity::class,
-    FinancialOperationEntity::class
+    FinancialOperationEntity::class,
+    // Cloud Sync V7 Transactional Boundary Journal:
+    OperationBoundaryJournalEntity::class
   ],
-  version = 6,
+  version = 7,
   exportSchema = true
 )
 abstract class IceTrackDatabase : RoomDatabase() {
@@ -128,9 +132,10 @@ abstract class IceTrackDatabase : RoomDatabase() {
   abstract fun financialInvoiceBaselineDao(): FinancialInvoiceBaselineDao
   abstract fun financialAdjustmentEventDao(): FinancialAdjustmentEventDao
   abstract fun financialOperationDao(): FinancialOperationDao
+  abstract fun operationBoundaryJournalDao(): OperationBoundaryJournalDao
 
   companion object {
-    const val CURRENT_SCHEMA_VERSION = 6
+    const val CURRENT_SCHEMA_VERSION = 7
     const val LEGACY_GLOBAL_DB_NAME = "icetrack_database.db"
 
     private data class ManagedDbHandle(
@@ -267,7 +272,8 @@ abstract class IceTrackDatabase : RoomDatabase() {
           DatabaseMigrations.MIGRATION_2_3,
           DatabaseMigrations.MIGRATION_3_4,
           DatabaseMigrations.MIGRATION_4_5,
-          DatabaseMigrations.MIGRATION_5_6
+          DatabaseMigrations.MIGRATION_5_6,
+          DatabaseMigrations.MIGRATION_6_7
         )
       if (queryExecutor != null) {
         builder.setQueryExecutor(queryExecutor)

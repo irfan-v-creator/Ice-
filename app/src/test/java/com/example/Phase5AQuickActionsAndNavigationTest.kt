@@ -929,6 +929,6 @@ class Phase5AQuickActionsAndNavigationTest {
   fun protectedPhase1AndPhase2Invariants_remainIntact() {
     assertTrue(CloudSyncSafetyGate.OWNER_PHASE1_CLOUD_SYNC_PAUSED)
     assertEquals(28, BackupRestoreService.EXPORTED_TABLE_COUNT)
-    assertEquals(6, db.openHelper.readableDatabase.version)
+    assertEquals(7, db.openHelper.readableDatabase.version)
   }
 }

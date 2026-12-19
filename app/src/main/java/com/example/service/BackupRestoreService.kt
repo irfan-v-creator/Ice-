@@ -889,6 +889,7 @@ object BackupRestoreService {
       }
       val writableDb = db.openHelper.writableDatabase
       val deleteOrder = listOf(
+        "operation_boundary_journal",
         "financial_operations",
         "financial_adjustment_events",
         "financial_invoice_baselines",

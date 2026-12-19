@@ -883,3 +883,21 @@ interface FinancialOperationDao {
   suspend fun insert(operation: FinancialOperationEntity): Long
 }
 
+@Dao
+interface OperationBoundaryJournalDao {
+  @Query("SELECT * FROM operation_boundary_journal WHERE syncState != 'COMMITTED' ORDER BY createdAt ASC, id ASC")
+  suspend fun getPendingSync(): List<com.example.data.local.entity.OperationBoundaryJournalEntity>
+
+  @Query("SELECT * FROM operation_boundary_journal ORDER BY createdAt ASC, id ASC")
+  suspend fun getAllSync(): List<com.example.data.local.entity.OperationBoundaryJournalEntity>
+
+  @Query("UPDATE operation_boundary_journal SET syncState = 'COMMITTED', committedAtMs = :nowMs WHERE operationKey IN (:operationKeys)")
+  suspend fun markCommittedByKeysSync(operationKeys: List<String>, nowMs: Long = System.currentTimeMillis())
+
+  @Query("DELETE FROM operation_boundary_journal WHERE syncState = 'COMMITTED' AND committedAtMs > 0 AND committedAtMs < :olderThanMs")
+  suspend fun pruneCommittedBeforeSync(olderThanMs: Long)
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun insert(entry: com.example.data.local.entity.OperationBoundaryJournalEntity): Long
+}
+

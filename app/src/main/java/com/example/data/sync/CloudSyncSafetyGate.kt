@@ -19,6 +19,12 @@ enum class SyncBlockReason(val userMessage: String) {
   ),
   UNAUTHENTICATED(
     "Cloud Sync blocked: Google Sign-In required."
+  ),
+  PREFLIGHT_REQUIRED(
+    "Cloud Sync blocked: verified external encrypted backup, V6 live rules compatibility, fresh local/cloud comparison, and explicit owner approval are required before initial live sync."
+  ),
+  NETWORK_CONSTRAINED(
+    "Cloud Sync deferred: current network does not match your selected preference (Wi-Fi only)."
   )
 }
 
@@ -30,7 +36,8 @@ sealed interface SyncGateDecision {
 /**
  * Centralized Cloud Sync safety gate (Single Source of Truth).
  * Phase 1 owner authorization mandates Option 1: automatic, background, and manual Cloud Sync
- * are paused while Firebase Auth, local sync queue records, and remote data stay intact.
+ * are paused by default until the owner explicitly completes pre-flight checks and activates
+ * live Cloud Sync for their signed-in UID.
  */
 interface CloudSyncSafetyPolicy {
   val isPhase1SyncPaused: Boolean
@@ -40,13 +47,31 @@ interface CloudSyncSafetyPolicy {
     mutationGate: SessionMutationGate? = null,
     recoveryPending: Boolean = false
   ): SyncGateDecision
+
+  fun checkSyncAllowedForUid(
+    uid: String?,
+    uidLiveSyncActivated: Boolean,
+    mutationGate: SessionMutationGate? = null,
+    recoveryPending: Boolean = false
+  ): SyncGateDecision {
+    val baseDecision = checkSyncAllowed(uid, mutationGate, recoveryPending)
+    if (baseDecision is SyncGateDecision.Blocked &&
+      baseDecision.reason == SyncBlockReason.PHASE1_PAUSED &&
+      uidLiveSyncActivated
+    ) {
+      return SyncGateDecision.Allowed
+    }
+    return baseDecision
+  }
 }
 
 object CloudSyncSafetyGate : CloudSyncSafetyPolicy {
 
   /**
    * Confirmed Owner Decision (Option 1 — Phase 1 Cloud Sync Pause).
-   * Must NOT be enabled automatically without explicit owner authorization after Phase 1 verification.
+   * Remains `true` as the safe default for every fresh UID until the owner completes
+   * all Pre-Flight checks + SAF external backup export + live V6 rules verification
+   * and explicitly taps "Activate Live Cloud Sync" for their UID.
    */
   const val OWNER_PHASE1_CLOUD_SYNC_PAUSED: Boolean = true
 
@@ -58,6 +83,18 @@ object CloudSyncSafetyGate : CloudSyncSafetyPolicy {
 
   override fun checkSyncAllowed(
     uid: String?,
+    mutationGate: SessionMutationGate?,
+    recoveryPending: Boolean
+  ): SyncGateDecision = checkSyncAllowedForUid(
+    uid = uid,
+    uidLiveSyncActivated = false,
+    mutationGate = mutationGate,
+    recoveryPending = recoveryPending
+  )
+
+  override fun checkSyncAllowedForUid(
+    uid: String?,
+    uidLiveSyncActivated: Boolean,
     mutationGate: SessionMutationGate?,
     recoveryPending: Boolean
   ): SyncGateDecision {
@@ -79,7 +116,9 @@ object CloudSyncSafetyGate : CloudSyncSafetyPolicy {
         details = SyncBlockReason.SESSION_MUTATIONS_FROZEN.userMessage
       )
     }
-    if (isPhase1SyncPaused) {
+    val override = phase1SyncPausedOverride
+    val effectivelyPaused = if (override != null) override else (OWNER_PHASE1_CLOUD_SYNC_PAUSED && !uidLiveSyncActivated)
+    if (effectivelyPaused) {
       return SyncGateDecision.Blocked(
         reason = SyncBlockReason.PHASE1_PAUSED,
         details = SyncBlockReason.PHASE1_PAUSED.userMessage

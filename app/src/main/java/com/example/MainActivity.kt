@@ -405,7 +405,10 @@ private fun IsolatedSessionHost(
             userDisplayName = session.userDisplayName,
             syncRepository = session.cloudSyncRepo,
             isReconciliationRequired = { session.reconciliationRequired },
-            mutationGate = session.mutationGate
+            mutationGate = session.mutationGate,
+            localDb = session.database,
+            preFlight = session.cloudSyncPreFlight,
+            appContext = session.appContext
           )
         )
       )

@@ -156,13 +156,14 @@ object PreMigrationRecoveryManager {
       require(trimmedExpected.isNotEmpty() && trimmedExpected == metadata.uidHash) {
         "Cross-UID migration restore blocked: expected=$trimmedExpected, snapshotUid=${metadata.uidHash}."
       }
-      val expectedDbName = if (metadata.dbName == IceTrackDatabase.LEGACY_GLOBAL_DB_NAME) {
-        IceTrackDatabase.LEGACY_GLOBAL_DB_NAME
-      } else {
-        "icetrack_db_${trimmedExpected}.db"
-      }
-      require(metadata.dbName == expectedDbName) {
-        "Snapshot database name mismatch: expected=$expectedDbName, actual=${metadata.dbName}."
+      val allowedDbNames = setOf(
+        IceTrackDatabase.LEGACY_GLOBAL_DB_NAME,
+        com.example.data.sync.IceTrackSyncDatabase.LEGACY_GLOBAL_SYNC_DB_NAME,
+        "icetrack_db_${trimmedExpected}.db",
+        "icetrack_sync_${trimmedExpected}.db"
+      )
+      require(metadata.dbName in allowedDbNames) {
+        "Snapshot database name mismatch: allowed=$allowedDbNames, actual=${metadata.dbName}."
       }
 
       val snapshotFile = File(metadata.snapshotPath)

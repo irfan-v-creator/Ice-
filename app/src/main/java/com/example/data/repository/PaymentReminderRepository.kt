@@ -143,6 +143,14 @@ class PaymentReminderRepository(
             }
           )
         }
+        val persistedInvoices = reminderDao.getInvoicesForReminderSync(reminderId)
+        TransactionalOperationJournal.recordInTransaction(
+          db = db,
+          operationScope = "CREATE_PAYMENT_REMINDER",
+          members = listOf("payment_reminders" to reminderId.toString()) +
+            persistedInvoices.map { "payment_reminder_invoices" to it.id.toString() },
+          occurredAtMs = now
+        )
         val persisted = draftEntity.copy(id = reminderId).toDomain()
         PrepareDraftResult.Created(reminder = persisted, composed = composed)
       }
@@ -226,6 +234,16 @@ class PaymentReminderRepository(
               }
             )
           }
+          val persistedInvoices = reminderDao.getInvoicesForReminderSync(newId)
+          TransactionalOperationJournal.recordInTransaction(
+            db = db,
+            operationScope = "REFRESH_PAYMENT_REMINDER_DRAFT",
+            members = listOf(
+              "payment_reminders" to existing.id.toString(),
+              "payment_reminders" to newId.toString()
+            ) + persistedInvoices.map { "payment_reminder_invoices" to it.id.toString() },
+            occurredAtMs = now
+          )
           return@withTransaction HandoffPreparationResult.BalanceChangedNeedsReview(
             updatedReminder = updatedDraft.copy(id = newId).toDomain(),
             updatedComposed = composed,
@@ -241,6 +259,12 @@ class PaymentReminderRepository(
           updatedAt = now
         )
         reminderDao.updateReminder(opened)
+        TransactionalOperationJournal.recordInTransaction(
+          db = db,
+          operationScope = "MARK_PAYMENT_REMINDER_OPENED",
+          members = listOf("payment_reminders" to existing.id.toString()),
+          occurredAtMs = now
+        )
         HandoffPreparationResult.ReadyToLaunch(
           reminder = opened.toDomain(),
           whatsappPhoneDigits = composed.whatsappPhoneDigits
@@ -268,6 +292,12 @@ class PaymentReminderRepository(
         confirmedSentAt = now,
         updatedAt = now
       )
+    )
+    TransactionalOperationJournal.recordInTransaction(
+      db = db,
+      operationScope = "CONFIRM_PAYMENT_REMINDER_SENT",
+      members = listOf("payment_reminders" to existing.id.toString()),
+      occurredAtMs = now
     )
     }
   }

@@ -23,6 +23,7 @@ import com.example.data.repository.SalesRepository
 import com.example.data.repository.SettingsRepository
 import com.example.data.repository.SubledgerRepository
 import com.example.data.repository.SupplierRepository
+import com.example.data.sync.CloudSyncActivationPreFlight
 import com.example.data.sync.CloudSyncRepository
 import com.example.data.sync.CloudSyncSafetyGate
 import com.example.data.sync.CloudSyncSafetyPolicy
@@ -66,14 +67,43 @@ class ActiveUserSession(
       get() = this@ActiveUserSession.viewModelStore
   }
 
+  val appContext: Context = appContext.applicationContext
+
+  val cloudSyncPreFlight = CloudSyncActivationPreFlight(
+    syncDb = syncDatabase,
+    syncPolicy = syncSafetyPolicy
+  )
+
+  val cloudSyncRepo = CloudSyncRepository(
+    context = this.appContext,
+    localDb = database,
+    syncDb = syncDatabase,
+    auth = auth,
+    syncGate = syncSafetyPolicy,
+    mutationGate = mutationGate,
+    isReconciliationRequired = { reconciliationRequired },
+    preFlight = cloudSyncPreFlight,
+    enforceInitialPreFlight = true,
+    networkChecker = { pref ->
+      com.example.data.sync.SyncNetworkConstraintChecker(this.appContext).isNetworkAllowed(pref)
+    }
+  )
+
+  val operationJournalRecorder: com.example.data.sync.FinancialOperationJournalRecorder =
+    com.example.data.sync.RoomFinancialOperationJournalRecorder(
+      syncDb = syncDatabase,
+      ownerUid = uid,
+      deviceIdProvider = { cloudSyncRepo.getOrCreateDeviceId(uid) }
+    )
+
   val productRepo = ProductRepository(database, mutationGate)
   val supplierRepo = SupplierRepository(database, mutationGate)
   val customerRepo = CustomerRepository(database, mutationGate)
   val subledgerRepo = SubledgerRepository(database, mutationGate)
   val settingsRepo = SettingsRepository(database, mutationGate)
   val inventoryRepo = InventoryRepository(database, mutationGate)
-  val purchaseRepo = PurchaseRepository(database, mutationGate)
-  val salesRepo = SalesRepository(database, mutationGate)
+  val purchaseRepo = PurchaseRepository(database, mutationGate, operationJournalRecorder)
+  val salesRepo = SalesRepository(database, mutationGate, operationJournalRecorder)
   val expenseRepo = ExpenseRepository(database, mutationGate)
   val reminderRepo = PaymentReminderRepository(database, mutationGate)
   val returnRepo = ReturnRepository(database, mutationGate)
@@ -81,16 +111,6 @@ class ActiveUserSession(
   val refundRepo = RefundRepository(database, mutationGate)
   val auditRepo = AuditRepository(database, mutationGate)
   val lifecycleRepo = InvoiceLifecycleRepository(database, mutationGate)
-
-  val cloudSyncRepo = CloudSyncRepository(
-    context = appContext.applicationContext,
-    localDb = database,
-    syncDb = syncDatabase,
-    auth = auth,
-    syncGate = syncSafetyPolicy,
-    mutationGate = mutationGate,
-    isReconciliationRequired = { reconciliationRequired }
-  )
 
   /**
    * Registers a ViewModel's [viewModelScope] Job so session teardown deterministically waits for
@@ -119,6 +139,7 @@ class ActiveUserSession(
   }
 
   suspend fun cancelJobsAndClearViewModels() {
+    runCatching { com.example.data.sync.DailyCloudSyncScheduler.cancelDailySync(appContext, uid) }
     runCatching { cloudSyncRepo.detachAllListeners() }
     viewModelStore.clear()
     withTimeoutOrNull(3_000L) {

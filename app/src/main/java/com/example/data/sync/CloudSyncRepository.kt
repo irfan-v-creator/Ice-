@@ -1,6 +1,7 @@
 package com.example.data.sync
 
 import android.content.Context
+import androidx.room.withTransaction
 import com.example.R
 import com.example.data.local.IceTrackDatabase
 import com.example.data.remote.FirestoreErrorHandler
@@ -9,14 +10,17 @@ import com.example.data.remote.OperationType
 import com.example.domain.engine.CloudSyncConflictEngine
 import com.example.domain.engine.ConflictCandidate
 import com.example.domain.engine.ConflictResolutionStrategy
+import com.example.domain.engine.StockConflictReconciliationPreview
 import com.example.domain.engine.SyncComparisonDecision
 import com.example.domain.engine.SyncStatus
+import com.example.domain.model.StockMovementType
 import com.example.session.DefaultFirestoreLifecycleGateway
 import com.example.session.SessionMutationGate
 import com.example.session.guardSessionMutation
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.ListenerRegistration
 import com.google.firebase.firestore.MemoryCacheSettings
 import com.google.firebase.firestore.firestoreSettings
@@ -58,6 +62,13 @@ data class CollectionComparisonSummary(
   val conflictCount: Int
 )
 
+enum class LiveRulesCompatibilityStatus(val displayLabel: String) {
+  V6_COMPATIBLE("Live Firestore rules V6 compatible"),
+  V6_RULES_DEPLOYMENT_REQUIRED("V6 Firestore rules deployment required before live sync"),
+  UNAUTHENTICATED_OR_OFFLINE("Offline or sign-in required to inspect live Firestore rules"),
+  ERROR("Unable to verify live Firestore rules compatibility")
+}
+
 data class SyncComparisonReport(
   val ownerUid: String,
   val comparedAtEpochMs: Long,
@@ -68,7 +79,12 @@ data class SyncComparisonReport(
   val cloudOnlyRecords: Int,
   val potentialIdCollisions: Int,
   val potentialConflicts: Int,
-  val collections: List<CollectionComparisonSummary>
+  val collections: List<CollectionComparisonSummary>,
+  val remoteWorkspaceExists: Boolean = false,
+  val remoteWorkspaceSchemaVersion: Int? = null,
+  val liveRulesStatus: LiveRulesCompatibilityStatus = LiveRulesCompatibilityStatus.V6_COMPATIBLE,
+  val blockedV6Collections: List<String> = emptyList(),
+  val cloudStateFingerprint: String = ""
 ) {
   fun toSummaryJson(): String {
     val map = linkedMapOf<String, Any?>(
@@ -81,7 +97,12 @@ data class SyncComparisonReport(
       "cloudOnlyRecords" to cloudOnlyRecords,
       "potentialIdCollisions" to potentialIdCollisions,
       "potentialConflicts" to potentialConflicts,
-      "collectionCount" to collections.size
+      "collectionCount" to collections.size,
+      "remoteWorkspaceExists" to remoteWorkspaceExists,
+      "remoteWorkspaceSchemaVersion" to remoteWorkspaceSchemaVersion,
+      "liveRulesStatus" to liveRulesStatus.name,
+      "blockedV6Collections" to blockedV6Collections,
+      "cloudStateFingerprint" to cloudStateFingerprint
     )
     return com.example.service.StrictJson.stringify(map, indent = 0)
   }
@@ -100,18 +121,246 @@ class CloudSyncRepository(
   },
   private val transport: CloudSyncTransport? = null,
   private val pullPageSize: Int = CloudSyncTransport.DEFAULT_PAGE_SIZE,
-  private val currentUidProvider: () -> String? = { auth.currentUser?.uid }
+  private val currentUidProvider: () -> String? = { auth.currentUser?.uid },
+  private val preFlight: CloudSyncActivationPreFlight? = null,
+  private val enforceInitialPreFlight: Boolean = true,
+  private val networkChecker: ((SyncNetworkPreference) -> Boolean)? = null
 ) {
   private val syncMutex = Mutex()
+  private val refreshMutex = Mutex()
   private val specs = SyncCollectionSpec.buildAllSpecs()
   private val specOrderByName = specs.mapIndexed { idx, s -> s.collectionName to idx }.toMap()
   private val activeListeners = mutableListOf<ListenerRegistration>()
   private val signOutAborted = AtomicBoolean(false)
   private val activeSyncJob = AtomicReference<Job?>(null)
+  private val lastScannedRevisionByUid = java.util.concurrent.ConcurrentHashMap<String, String>()
+  private val localTableScanPassCount = java.util.concurrent.atomic.AtomicInteger(0)
+  private val activeAuthorizedTransportUids = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
 
   private val firestore: FirebaseFirestore by lazy { firestoreProvider() }
-  private val syncTransport: CloudSyncTransport by lazy {
+  private val effectivePreFlight: CloudSyncActivationPreFlight by lazy {
+    preFlight ?: CloudSyncActivationPreFlight(syncDb, syncGate)
+  }
+  private val rawSyncTransport: CloudSyncTransport by lazy {
     transport ?: FirebaseFirestoreSyncTransport(firestoreProvider)
+  }
+  private val syncTransport: CloudSyncTransport by lazy {
+    AuthorizedCloudSyncTransport(
+      delegate = rawSyncTransport,
+      requireWriteAuthorized = { targetUid ->
+        requireTransportWriteAuthorized(targetUid)
+      }
+    )
+  }
+
+  /**
+   * Returns the authorization-guarded transport instance used by all repository cloud writes.
+   * Exposed strictly for audit & verification testing of transport-layer Pre-Flight enforcement.
+   */
+  internal fun guardedTransportForVerification(): CloudSyncTransport = syncTransport
+
+  private suspend fun isUidLiveSyncActivated(uid: String?): Boolean {
+    if (uid.isNullOrBlank()) return false
+    return syncDb.syncStateDao().getWorkspaceMetaSync(uid)?.isLiveSyncActivatedFor(uid) == true
+  }
+
+  /**
+   * Transport-level write barrier: prevents any write (`ensureWorkspace` or `commitAtomicBatch`)
+   * from reaching Firestore if the Safety Gate is blocked, the authenticated UID mismatches,
+   * or initial onboarding Pre-Flight authorization is missing/stale.
+   */
+  private suspend fun requireTransportWriteAuthorized(targetUid: String) {
+    val activeUid = currentUidProvider()
+    val uidActivated = isUidLiveSyncActivated(activeUid)
+    val gateDecision = syncGate.checkSyncAllowedForUid(
+      uid = activeUid,
+      uidLiveSyncActivated = uidActivated,
+      mutationGate = mutationGate,
+      recoveryPending = isReconciliationRequired()
+    )
+    if (gateDecision is SyncGateDecision.Blocked) {
+      throw CloudSyncPausedException(gateDecision.reason, gateDecision.details)
+    }
+    if (activeUid.isNullOrBlank() || activeUid != targetUid) {
+      throw CloudSyncPausedException(
+        SyncBlockReason.UNAUTHENTICATED,
+        "Cloud transport write rejected: authenticated UID does not match target workspace."
+      )
+    }
+    if (!enforceInitialPreFlight) return
+    if (activeAuthorizedTransportUids[targetUid] == true) return
+    val decision = verifyRuntimeActivationAuthorized(targetUid)
+    if (decision is OnboardingAuthorizationDecision.Blocked) {
+      throw CloudSyncPausedException(
+        SyncBlockReason.PREFLIGHT_REQUIRED,
+        decision.blockers.joinToString(" ")
+      )
+    }
+  }
+
+  /**
+   * Runtime Pre-Flight verifier separating initial production onboarding authorization from
+   * subsequent routine synchronization:
+   * - Once initial onboarding succeeds for THIS exact UID (`initialSyncAuthorizedUid == uid`),
+   *   subsequent routine syncs proceed without requiring a fresh external backup export every time.
+   * - Before initial onboarding completes, verifies fresh local DB revision, fresh live cloud
+   *   comparison & V6 rules compatibility, verified external encrypted backup export, and
+   *   UID-bound owner approval matching both local DB and cloud state fingerprints.
+   */
+  private suspend fun verifyRuntimeActivationAuthorized(uid: String): OnboardingAuthorizationDecision {
+    if (!enforceInitialPreFlight) {
+      return OnboardingAuthorizationDecision.RoutineSyncAuthorized
+    }
+    val meta = syncDb.syncStateDao().getWorkspaceMetaSync(uid)
+    if (meta?.initialSyncAuthorizedAtMs != null &&
+      meta.initialSyncAuthorizedUid == uid &&
+      !meta.initialSyncAuthorizedBackupSha256.isNullOrBlank()
+    ) {
+      return OnboardingAuthorizationDecision.RoutineSyncAuthorized
+    }
+
+    val currentLocalRev = LocalDbRevisionFingerprinter.computeLocalRevisionFingerprint(localDb)
+    val liveComparison = runNonDestructiveComparison(uid)
+    if (liveComparison.isFailure) {
+      val msg = "Initial activation blocked: unable to verify live cloud comparison and rules compatibility (${liveComparison.exceptionOrNull()?.message ?: "unknown error"})."
+      return OnboardingAuthorizationDecision.Blocked(
+        reason = msg,
+        blockers = listOf(msg)
+      )
+    }
+    val compReport = liveComparison.getOrThrow()
+    if (compReport.liveRulesStatus != LiveRulesCompatibilityStatus.V6_COMPATIBLE) {
+      val msg = "Initial activation blocked: live Firestore rules are not V6 compatible (${compReport.liveRulesStatus.displayLabel})."
+      return OnboardingAuthorizationDecision.Blocked(
+        reason = msg,
+        blockers = listOf(msg)
+      )
+    }
+    return effectivePreFlight.verifyOnboardingAuthorizationForLiveSync(
+      uid = uid,
+      currentLocalDbRevision = currentLocalRev,
+      latestCloudFingerprint = compReport.cloudStateFingerprint,
+      uidLiveSyncActivated = meta?.isLiveSyncActivatedFor(uid) == true
+    )
+  }
+
+  /**
+   * Explicitly activates live Cloud Sync for this exact UID ONLY after verifying live V6 rules,
+   * fresh local DB revision, fresh non-destructive comparison, verified SAF external encrypted
+   * backup export, and non-stale UID-bound owner approval.
+   */
+  suspend fun activateLiveCloudSync(uid: String): Result<SyncWorkspaceMetaEntity> = syncMutex.withLock {
+    withContext(Dispatchers.IO) {
+      val activeUid = currentUidProvider()
+      if (activeUid.isNullOrBlank() || activeUid != uid) {
+        return@withContext Result.failure(
+          CloudSyncPausedException(SyncBlockReason.UNAUTHENTICATED, SyncBlockReason.UNAUTHENTICATED.userMessage)
+        )
+      }
+      if (isReconciliationRequired()) {
+        return@withContext Result.failure(
+          CloudSyncPausedException(SyncBlockReason.RECOVERY_REQUIRED, SyncBlockReason.RECOVERY_REQUIRED.userMessage)
+        )
+      }
+      guardSessionMutation(mutationGate, notifyCommit = false) {
+        val currentLocalRev = LocalDbRevisionFingerprinter.computeLocalRevisionFingerprint(localDb)
+        val liveComparison = runNonDestructiveComparison(uid)
+        if (liveComparison.isFailure) {
+          return@guardSessionMutation Result.failure(
+            IllegalStateException(
+              "Cannot activate Cloud Sync: live rules & comparison check failed (${liveComparison.exceptionOrNull()?.message ?: "unknown error"})."
+            )
+          )
+        }
+        val compReport = liveComparison.getOrThrow()
+        if (compReport.liveRulesStatus != LiveRulesCompatibilityStatus.V6_COMPATIBLE) {
+          return@guardSessionMutation Result.failure(
+            IllegalStateException(
+              "Cannot activate Cloud Sync: live Firestore rules are not V6 compatible (${compReport.liveRulesStatus.displayLabel})."
+            )
+          )
+        }
+        val readiness = effectivePreFlight.evaluateReadiness(
+          uid = uid,
+          currentLocalDbRevision = currentLocalRev,
+          latestCloudFingerprint = compReport.cloudStateFingerprint,
+          uidLiveSyncActivated = true
+        )
+        if (!readiness.isReadyToActivateLiveSync) {
+          val reason = readiness.remainingBlockers.joinToString(" ")
+            .ifBlank { SyncBlockReason.PREFLIGHT_REQUIRED.userMessage }
+          return@guardSessionMutation Result.failure(
+            CloudSyncPausedException(SyncBlockReason.PREFLIGHT_REQUIRED, reason)
+          )
+        }
+        val dao = syncDb.syncStateDao()
+        val prev = dao.getWorkspaceMetaSync(uid) ?: SyncWorkspaceMetaEntity(ownerUid = uid)
+        val now = System.currentTimeMillis()
+        val updated = prev.copy(
+          liveSyncActivatedAtMs = now,
+          liveSyncActivatedUid = uid,
+          liveSyncActivatedBackupSha256 = readiness.backupSha256
+        )
+        dao.upsertWorkspaceMeta(updated)
+        if (updated.autoSyncDailyEnabled) {
+          DailyCloudSyncScheduler.scheduleDailySync(context, uid, updated.resolvedNetworkPreference())
+        }
+        Result.success(updated)
+      }
+    }
+  }
+
+  /**
+   * Pauses live Cloud Sync and cancels any scheduled daily WorkManager job for this UID while
+   * preserving ALL local data, pending sync queues, cursors, and pre-flight proofs intact.
+   */
+  suspend fun pauseCloudSyncForUid(uid: String): Result<SyncWorkspaceMetaEntity> = syncMutex.withLock {
+    withContext(Dispatchers.IO) {
+      val dao = syncDb.syncStateDao()
+      val prev = dao.getWorkspaceMetaSync(uid) ?: SyncWorkspaceMetaEntity(ownerUid = uid)
+      val updated = prev.copy(
+        liveSyncActivatedAtMs = null,
+        liveSyncActivatedUid = null,
+        liveSyncActivatedBackupSha256 = null,
+        autoSyncDailyEnabled = false
+      )
+      dao.upsertWorkspaceMeta(updated)
+      DailyCloudSyncScheduler.cancelDailySync(context, uid)
+      Result.success(updated)
+    }
+  }
+
+  /**
+   * Persists daily automatic Cloud Sync toggle and network preference (`WIFI_ONLY` / `ANY_NETWORK`)
+   * and updates the UID-scoped WorkManager schedule immediately.
+   */
+  suspend fun updateAutoSyncSettings(
+    uid: String,
+    dailyEnabled: Boolean,
+    networkPreference: SyncNetworkPreference
+  ): Result<SyncWorkspaceMetaEntity> = withContext(Dispatchers.IO) {
+    val dao = syncDb.syncStateDao()
+    val prev = dao.getWorkspaceMetaSync(uid) ?: SyncWorkspaceMetaEntity(ownerUid = uid)
+    val effectiveDaily = dailyEnabled && prev.isLiveSyncActivatedFor(uid)
+    val updated = prev.copy(
+      autoSyncDailyEnabled = effectiveDaily,
+      syncNetworkPreference = networkPreference.name
+    )
+    dao.upsertWorkspaceMeta(updated)
+    if (effectiveDaily) {
+      DailyCloudSyncScheduler.scheduleDailySync(context, uid, networkPreference)
+    } else {
+      DailyCloudSyncScheduler.cancelDailySync(context, uid)
+    }
+    Result.success(updated)
+  }
+
+  /** Diagnostic counter of full 27-table local scans performed by this repository instance. */
+  fun getLocalScanPassCount(): Int = localTableScanPassCount.get()
+
+  /** Computes the lightweight deterministic SHA-256 fingerprint of the local Room V6 database. */
+  suspend fun computeCurrentLocalDbRevision(): String = withContext(Dispatchers.IO) {
+    LocalDbRevisionFingerprinter.computeLocalRevisionFingerprint(localDb)
   }
 
   /**
@@ -153,6 +402,11 @@ class CloudSyncRepository(
             }
           }
         }
+        val allStockMovements = if ("product_batches" in neededEntityTypes) {
+          runCatching { localDb.stockMovementDao().getAllSync() }.getOrDefault(emptyList())
+        } else {
+          emptyList()
+        }
         rows.map { r ->
           val remoteMap = runCatching {
             SyncCollectionSpec.parseRemotePayloadForConflict(r.remotePayloadJson ?: "{}")
@@ -162,6 +416,17 @@ class CloudSyncRepository(
             CloudSyncConflictEngine.computeFieldDiffs(localMap, remoteMap)
           } else {
             emptyList()
+          }
+          val stockPreview = if (r.entityType == "product_batches" && r.localId > 0L) {
+            runCatching {
+              computeStockConflictReconciliationPreview(
+                batchId = r.localId,
+                remoteMap = remoteMap,
+                allMovements = allStockMovements
+              )
+            }.getOrNull()
+          } else {
+            null
           }
           ConflictCandidate(
             entityType = r.entityType,
@@ -178,11 +443,50 @@ class CloudSyncRepository(
             cloudPayloadJson = r.remotePayloadJson ?: "{}",
             txGroupId = r.txGroupId,
             isFinancialAggregate = CloudSyncConflictEngine.isFinancialAggregateEntity(r.entityType),
-            fieldDiffs = diffs
+            fieldDiffs = diffs,
+            stockReconciliation = stockPreview
           )
         }
       }
     }
+
+  private suspend fun computeStockConflictReconciliationPreview(
+    batchId: Long,
+    remoteMap: Map<String, Any?>,
+    allMovements: List<com.example.data.local.entity.StockMovementEntity>
+  ): StockConflictReconciliationPreview? {
+    val batch = localDb.productBatchDao().getById(batchId) ?: return null
+    val cloudQty = (remoteMap["currentQuantityPieces"] as? Number)?.toInt() ?: batch.currentQuantityPieces
+    val nonReceiptDelta = allMovements
+      .asSequence()
+      .filter { it.batchId == batchId && it.movementType != StockMovementType.PURCHASE_RECEIPT }
+      .sumOf { it.quantityPieces }
+    val derivedQty = batch.initialQuantityPieces + nonReceiptDelta
+    val isOversold = derivedQty < 0
+    val derivedRemainingCostPaise = when {
+      derivedQty <= 0 -> 0L
+      batch.initialQuantityPieces > 0 -> {
+        ((batch.initialTotalPurchaseCostPaise * derivedQty.toLong() + batch.initialQuantityPieces.toLong() / 2L) /
+          batch.initialQuantityPieces.toLong()).coerceIn(0L, batch.initialTotalPurchaseCostPaise)
+      }
+      else -> derivedQty.toLong() * batch.purchaseCostPerPiecePaise
+    }
+    val explanation = if (isOversold) {
+      "Combined multi-device movements exceed initial batch quantity (${batch.initialQuantityPieces} pcs -> $derivedQty pcs). Review and adjust oversold invoices before reconciling."
+    } else {
+      "Initial ${batch.initialQuantityPieces} pcs + combined movements ($nonReceiptDelta pcs) = $derivedQty pcs remaining (Local: ${batch.currentQuantityPieces}, Cloud: $cloudQty)."
+    }
+    return StockConflictReconciliationPreview(
+      batchId = batchId,
+      initialQtyPieces = batch.initialQuantityPieces,
+      localQtyPieces = batch.currentQuantityPieces,
+      cloudQtyPieces = cloudQty,
+      movementDerivedQtyPieces = derivedQty,
+      movementDerivedRemainingCostPaise = derivedRemainingCostPaise,
+      isOversold = isOversold,
+      explanation = explanation
+    )
+  }
 
   /**
    * User-scoped realtime workspace observer so changes pushed from another signed-in device
@@ -191,8 +495,14 @@ class CloudSyncRepository(
    */
   fun observeRemoteWorkspaceVersion(uid: String): Flow<Long?> = callbackFlow {
     val activeUid = currentUidProvider()
-    val decision = syncGate.checkSyncAllowed(
+    val meta = if (uid.isNotBlank() && activeUid == uid) {
+      withContext(Dispatchers.IO) { syncDb.syncStateDao().getWorkspaceMetaSync(uid) }
+    } else {
+      null
+    }
+    val decision = syncGate.checkSyncAllowedForUid(
       uid = activeUid,
+      uidLiveSyncActivated = meta?.isLiveSyncActivatedFor(uid) == true,
       mutationGate = mutationGate,
       recoveryPending = isReconciliationRequired()
     )
@@ -200,6 +510,13 @@ class CloudSyncRepository(
       trySend(null)
       awaitClose { }
       return@callbackFlow
+    }
+    if (enforceInitialPreFlight) {
+      if (meta?.initialSyncAuthorizedAtMs == null || meta.initialSyncAuthorizedUid != uid) {
+        trySend(null)
+        awaitClose { }
+        return@callbackFlow
+      }
     }
     val docPath = "users/$uid"
     val registration = firestore.document(docPath)
@@ -242,13 +559,18 @@ class CloudSyncRepository(
     detachAllListenersStrict()
   }
 
+  /** Returns this workspace's persistent device ID, initializing and backfilling legacy metadata if needed. */
+  suspend fun getOrCreateDeviceId(uid: String): String = ensureDeviceIdAndBackfillLegacyStates(uid)
+
   /**
-   * Ensures this workspace has a stable persistent `deviceId` and backfills any V1->V2 migrated
-   * `sync_record_states` rows that lack a `globalSyncId` WITHOUT losing pending upload states or
+   * Ensures this workspace has a stable persistent `deviceId` and backfills any V1->V5 migrated
+   * `sync_record_states` / uncommitted `sync_outbox_entries` rows that lack a `globalSyncId` or
+   * still carry legacy bare local-ID-only `txGroupId`s WITHOUT losing pending upload states or
    * altering already-synced cloud document IDs.
    */
   suspend fun ensureDeviceIdAndBackfillLegacyStates(uid: String, now: Long = System.currentTimeMillis()): String {
     val dao = syncDb.syncStateDao()
+    val outboxDao = syncDb.syncOutboxDao()
     val prevMeta = dao.getWorkspaceMetaSync(uid)
     val deviceId = prevMeta?.deviceId?.takeIf { it.isNotBlank() } ?: SyncIdentityGenerator.newDeviceId()
     if (prevMeta == null || prevMeta.deviceId.isBlank()) {
@@ -258,59 +580,145 @@ class CloudSyncRepository(
     }
 
     val existingRows = dao.getAllForUserSync(uid)
+    val originByKey = HashMap<String, String>(existingRows.size)
     val backfilled = mutableListOf<SyncRecordStateEntity>()
     for (row in existingRows) {
-      if (row.globalSyncId.isBlank()) {
+      val originDev = row.originDeviceId.ifBlank { deviceId }
+      originByKey["${row.entityType}:${row.localKey}"] = originDev
+      val needsGlobalId = row.globalSyncId.isBlank()
+      val needsOriginDev = row.originDeviceId.isBlank()
+      val needsGlobalTxGroup = row.txGroupId.isNotBlank() && !row.txGroupId.startsWith("g_")
+      if (needsGlobalId || needsOriginDev || needsGlobalTxGroup) {
         val isSingletonKey = row.entityType == "app_settings"
-        val assignedGlobalId = when {
-          isSingletonKey -> row.cloudDocId.ifBlank { SyncIdentityGenerator.sanitizeDocId(row.localKey) }
-          row.lastSyncedHash != null && row.cloudDocId.isNotBlank() -> row.cloudDocId
-          else -> SyncIdentityGenerator.newGlobalSyncId(deviceId, row.entityType)
+        val assignedGlobalId = if (!needsGlobalId) {
+          row.globalSyncId
+        } else {
+          when {
+            isSingletonKey -> row.cloudDocId.ifBlank { SyncIdentityGenerator.sanitizeDocId(row.localKey) }
+            row.lastSyncedHash != null && row.cloudDocId.isNotBlank() -> row.cloudDocId
+            else -> SyncIdentityGenerator.newGlobalSyncId(deviceId, row.entityType)
+          }
         }
         val effectiveCloudDocId = if (row.lastSyncedHash != null && row.cloudDocId.isNotBlank()) {
           row.cloudDocId
         } else {
           assignedGlobalId
         }
+        val normalizedTxGroup = if (needsGlobalTxGroup) {
+          SyncIdentityGenerator.globalTxGroupId(originDev, row.txGroupId)
+        } else {
+          row.txGroupId
+        }
         backfilled.add(
           row.copy(
             globalSyncId = assignedGlobalId,
             cloudDocId = effectiveCloudDocId,
-            originDeviceId = row.originDeviceId.ifBlank { deviceId }
+            originDeviceId = originDev,
+            txGroupId = normalizedTxGroup
           )
         )
       }
     }
-    if (backfilled.isNotEmpty()) {
-      dao.upsertAllRecords(backfilled)
+
+    val uncommittedOutbox = outboxDao.getUncommittedEntriesSync(uid)
+    val backfilledOutbox = uncommittedOutbox.mapNotNull { entry ->
+      if (entry.txGroupId.isNotBlank() && !entry.txGroupId.startsWith("g_")) {
+        val originDev = originByKey["${entry.entityType}:${entry.localKey}"] ?: deviceId
+        entry.copy(
+          txGroupId = SyncIdentityGenerator.globalTxGroupId(originDev, entry.txGroupId),
+          updatedAtMs = now
+        )
+      } else {
+        null
+      }
+    }
+
+    if (backfilled.isNotEmpty() || backfilledOutbox.isNotEmpty()) {
+      syncDb.withTransaction {
+        if (backfilled.isNotEmpty()) dao.upsertAllRecords(backfilled)
+        if (backfilledOutbox.isNotEmpty()) outboxDao.upsertAll(backfilledOutbox)
+      }
     }
     return deviceId
   }
 
-  suspend fun refreshLocalPendingQueueSummary(): SyncWorkspaceMetaEntity? = withContext(Dispatchers.IO) {
-    guardSessionMutation(mutationGate, notifyCommit = false) {
-      val uid = currentUidProvider() ?: return@guardSessionMutation null
-      val now = System.currentTimeMillis()
-      val deviceId = ensureDeviceIdAndBackfillLegacyStates(uid, now)
-      stageLocalChangesAndDeletions(uid, deviceId, now)
-      recomputeWorkspaceMeta(uid, lastSyncedAtMs = null, lastError = null)
+  suspend fun refreshLocalPendingQueueSummary(
+    forceFullScan: Boolean = false
+  ): SyncWorkspaceMetaEntity? = refreshMutex.withLock {
+    withContext(Dispatchers.IO) {
+      guardSessionMutation(mutationGate, notifyCommit = false) {
+        val uid = currentUidProvider() ?: return@guardSessionMutation null
+        val currentRevision = LocalDbRevisionFingerprinter.computeLocalRevisionFingerprint(localDb)
+        val cachedRevision = lastScannedRevisionByUid[uid]
+        val existingMeta = syncDb.syncStateDao().getWorkspaceMetaSync(uid)
+        if (!forceFullScan && cachedRevision == currentRevision && existingMeta != null) {
+          return@guardSessionMutation existingMeta
+        }
+        val now = System.currentTimeMillis()
+        val deviceId = ensureDeviceIdAndBackfillLegacyStates(uid, now)
+        stageLocalChangesAndDeletions(uid, deviceId, now)
+        lastScannedRevisionByUid[uid] = currentRevision
+        recomputeWorkspaceMeta(uid, lastSyncedAtMs = null, lastError = null)
+      }
     }
   }
+
+  private data class StagedLocalScanResult(
+    val rowsByCollection: Map<String, List<LocalSyncRow>>,
+    val localOperationKeysByTxGroup: Map<String, List<String>>
+  )
 
   private suspend fun stageLocalChangesAndDeletions(
     uid: String,
     deviceId: String,
     now: Long
-  ) {
+  ): StagedLocalScanResult {
+    localTableScanPassCount.incrementAndGet()
     val dao = syncDb.syncStateDao()
     val outboxDao = syncDb.syncOutboxDao()
     val existing = dao.getAllForUserSync(uid).associateBy { "${it.entityType}:${it.localKey}" }
     val stateUpdates = mutableListOf<SyncRecordStateEntity>()
     val outboxUpserts = mutableListOf<SyncOutboxEntryEntity>()
+    val scannedRowsByCollection = LinkedHashMap<String, List<LocalSyncRow>>(specs.size)
 
+    // Pass 1: Scan all 27 collections and collect dirty record keys + base local txGroups
+    val dirtyRecordKeys = LinkedHashSet<String>()
+    val baseLocalTxGroups = LinkedHashMap<String, String>()
     for (spec in specs) {
       ensureSyncCanProceed()
       val localRows = spec.loadLocalRows(uid, localDb, now)
+      scannedRowsByCollection[spec.collectionName] = localRows
+      for (row in localRows) {
+        val stateKey = "${spec.collectionName}:${row.localKey}"
+        val prev = existing[stateKey]
+        val isDirty = prev == null || prev.lastSyncedHash != row.contentHash || prev.isDeleted
+        if (row.txGroupId.isNotBlank()) {
+          baseLocalTxGroups[stateKey] = row.txGroupId
+        }
+        if (isDirty && prev?.syncStatus != SyncStatus.CONFLICT.name) {
+          dirtyRecordKeys.add(stateKey)
+        }
+      }
+    }
+
+    // Pass 2: Resolve unified globally-unique operation boundaries from durable sync_operation_journal
+    // + crash-recovery FK boundary reconstruction (unifying Sale+Batch, Payment+Invoice, Return+Note/Batch!)
+    val resolvedBoundaries = CloudOperationBoundaryResolver.resolveUnifiedGlobalTxGroups(
+      uid = uid,
+      deviceId = deviceId,
+      localDb = localDb,
+      syncDb = syncDb,
+      dirtyRecordKeys = dirtyRecordKeys,
+      baseLocalTxGroupByRecordKey = baseLocalTxGroups,
+      existingStateByRecordKey = existing,
+      nowMs = now
+    )
+    val unifiedGlobalTxGroups = resolvedBoundaries.globalTxGroupByRecordKey
+
+    // Pass 3: Stage SyncRecordState + transactional SyncOutboxEntry with globally unique txGroupId
+    for (spec in specs) {
+      ensureSyncCanProceed()
+      val localRows = scannedRowsByCollection[spec.collectionName].orEmpty()
       val seenLocalKeys = HashSet<String>(localRows.size)
 
       for (row in localRows) {
@@ -322,6 +730,13 @@ class CloudSyncRepository(
         val originDev = prev?.originDeviceId?.ifBlank { deviceId } ?: deviceId
 
         val isDirty = prev == null || prev.lastSyncedHash != row.contentHash || prev.isDeleted
+        val resolvedTxGroupId = unifiedGlobalTxGroups[stateKey]
+          ?: prev?.txGroupId?.takeIf { it.startsWith("g_") && !isDirty }
+          ?: SyncIdentityGenerator.globalTxGroupId(
+            originDeviceId = originDev,
+            localGroupKey = row.txGroupId.ifBlank { "${spec.collectionName}_${row.localKey}" }
+          )
+
         if (isDirty) {
           if (prev?.syncStatus != SyncStatus.CONFLICT.name) {
             stateUpdates.add(
@@ -345,19 +760,24 @@ class CloudSyncRepository(
                 lastError = prev?.lastError,
                 globalSyncId = globalId,
                 originDeviceId = originDev,
-                txGroupId = row.txGroupId,
+                originLocalId = prev?.originLocalId?.takeIf { it > 0L } ?: row.localId,
+                txGroupId = resolvedTxGroupId,
                 isDeleted = false,
                 deletedAtMs = null,
                 lastServerUpdatedAtMs = prev?.lastServerUpdatedAtMs ?: 0L
               )
             )
             val existingOutbox = outboxDao.getActiveEntryForRecordSync(uid, spec.collectionName, row.localKey)
-            if (existingOutbox == null || existingOutbox.payloadHash != row.contentHash || existingOutbox.operationType != "UPSERT") {
+            if (existingOutbox == null ||
+              existingOutbox.payloadHash != row.contentHash ||
+              existingOutbox.operationType != "UPSERT" ||
+              existingOutbox.txGroupId != resolvedTxGroupId
+            ) {
               outboxUpserts.add(
                 SyncOutboxEntryEntity(
                   outboxId = existingOutbox?.outboxId ?: 0L,
                   ownerUid = uid,
-                  txGroupId = row.txGroupId,
+                  txGroupId = resolvedTxGroupId,
                   entityType = spec.collectionName,
                   localKey = row.localKey,
                   globalSyncId = globalId,
@@ -373,13 +793,14 @@ class CloudSyncRepository(
               )
             }
           }
-        } else if (prev != null && (prev.globalSyncId.isBlank() || prev.txGroupId.isBlank())) {
+        } else if (prev != null && (prev.globalSyncId.isBlank() || prev.txGroupId.isBlank() || !prev.txGroupId.startsWith("g_") || (prev.originLocalId == 0L && row.localId > 0L))) {
           stateUpdates.add(
             prev.copy(
               globalSyncId = globalId,
               cloudDocId = cloudDocId,
               originDeviceId = originDev,
-              txGroupId = row.txGroupId
+              originLocalId = prev.originLocalId.takeIf { it > 0L } ?: row.localId,
+              txGroupId = resolvedTxGroupId
             )
           )
         }
@@ -394,7 +815,12 @@ class CloudSyncRepository(
           if (prev.lastSyncedHash == null) continue // never uploaded, nothing to tombstone remotely
 
           val delHash = CloudSyncConflictEngine.computeSha256("DELETED:${spec.collectionName}:${prev.cloudDocId}")
-          val delTxGroup = prev.txGroupId.ifBlank { "del_${spec.collectionName}_${prev.localKey}" }
+          val delOriginDev = prev.originDeviceId.ifBlank { deviceId }
+          val delTxGroup = prev.txGroupId.takeIf { it.startsWith("g_") }
+            ?: SyncIdentityGenerator.globalTxGroupId(
+              originDeviceId = delOriginDev,
+              localGroupKey = prev.txGroupId.ifBlank { "del_${spec.collectionName}_${prev.localKey}" }
+            )
           stateUpdates.add(
             prev.copy(
               syncStatus = SyncStatus.PENDING_UPLOAD.name,
@@ -406,7 +832,7 @@ class CloudSyncRepository(
             )
           )
           val existingOutbox = outboxDao.getActiveEntryForRecordSync(uid, spec.collectionName, prev.localKey)
-          if (existingOutbox == null || existingOutbox.operationType != "DELETE") {
+          if (existingOutbox == null || existingOutbox.operationType != "DELETE" || existingOutbox.txGroupId != delTxGroup) {
             outboxUpserts.add(
               SyncOutboxEntryEntity(
                 outboxId = existingOutbox?.outboxId ?: 0L,
@@ -430,8 +856,16 @@ class CloudSyncRepository(
       }
     }
 
-    if (stateUpdates.isNotEmpty()) dao.upsertAllRecords(stateUpdates)
-    if (outboxUpserts.isNotEmpty()) outboxDao.upsertAll(outboxUpserts)
+    if (stateUpdates.isNotEmpty() || outboxUpserts.isNotEmpty()) {
+      syncDb.withTransaction {
+        if (stateUpdates.isNotEmpty()) dao.upsertAllRecords(stateUpdates)
+        if (outboxUpserts.isNotEmpty()) outboxDao.upsertAll(outboxUpserts)
+      }
+    }
+    return StagedLocalScanResult(
+      rowsByCollection = scannedRowsByCollection,
+      localOperationKeysByTxGroup = resolvedBoundaries.localOperationKeysByTxGroup
+    )
   }
 
   private fun resolveGlobalSyncId(
@@ -459,11 +893,16 @@ class CloudSyncRepository(
     return globalSyncId
   }
 
-  suspend fun syncNow(forceRetryFailed: Boolean = true): Result<SyncSummary> = syncMutex.withLock {
+  suspend fun syncNow(
+    forceRetryFailed: Boolean = true,
+    forceFullReconciliation: Boolean = false
+  ): Result<SyncSummary> = syncMutex.withLock {
     withContext(Dispatchers.IO) {
       val uid = currentUidProvider()
-      val gateDecision = syncGate.checkSyncAllowed(
+      val uidActivated = isUidLiveSyncActivated(uid)
+      val gateDecision = syncGate.checkSyncAllowedForUid(
         uid = uid,
+        uidLiveSyncActivated = uidActivated,
         mutationGate = mutationGate,
         recoveryPending = isReconciliationRequired()
       )
@@ -475,13 +914,50 @@ class CloudSyncRepository(
       val resolvedUid = uid ?: return@withContext Result.failure(
         IllegalStateException("Google Sign-In required before accessing Firestore.")
       )
+      if (networkChecker != null) {
+        val pref = syncDb.syncStateDao().getWorkspaceMetaSync(resolvedUid)?.resolvedNetworkPreference()
+          ?: SyncNetworkPreference.WIFI_ONLY
+        if (!networkChecker.invoke(pref)) {
+          return@withContext Result.failure(
+            CloudSyncPausedException(
+              SyncBlockReason.NETWORK_CONSTRAINED,
+              if (pref == SyncNetworkPreference.WIFI_ONLY) {
+                "Cloud Sync deferred: connect to Wi-Fi (unmetered) or change your network preference to 'Wi-Fi or mobile data'."
+              } else {
+                "Cloud Sync deferred: no active internet connection."
+              }
+            )
+          )
+        }
+      }
 
       guardSessionMutation(mutationGate, notifyCommit = false) {
+        val onboardingDecision = verifyRuntimeActivationAuthorized(resolvedUid)
+        if (onboardingDecision is OnboardingAuthorizationDecision.Blocked) {
+          return@guardSessionMutation Result.failure(
+            CloudSyncPausedException(
+              SyncBlockReason.PREFLIGHT_REQUIRED,
+              onboardingDecision.blockers.joinToString(" ")
+            )
+          )
+        }
         val currentJob = currentCoroutineContext().job
         activeSyncJob.set(currentJob)
+        activeAuthorizedTransportUids[resolvedUid] = true
         try {
-          executeSyncNowInternal(resolvedUid, forceRetryFailed)
+          val syncResult = executeSyncNowInternal(resolvedUid, forceRetryFailed, forceFullReconciliation)
+          if (syncResult.isSuccess && onboardingDecision is OnboardingAuthorizationDecision.InitialActivationAuthorized) {
+            val deviceId = ensureDeviceIdAndBackfillLegacyStates(resolvedUid, syncResult.getOrThrow().syncedAtEpochMs)
+            effectivePreFlight.recordInitialSyncCompleted(
+              uid = resolvedUid,
+              deviceId = deviceId,
+              backupSha256 = onboardingDecision.report.backupSha256 ?: "",
+              nowMs = syncResult.getOrThrow().syncedAtEpochMs
+            )
+          }
+          syncResult
         } finally {
+          activeAuthorizedTransportUids.remove(resolvedUid)
           activeSyncJob.compareAndSet(currentJob, null)
         }
       }
@@ -510,12 +986,14 @@ class CloudSyncRepository(
     val remoteRevision: Int,
     val remoteUpdatedAtMs: Long,
     val serverUpdatedAtMs: Long,
-    val isDeleted: Boolean
+    val isDeleted: Boolean,
+    val payload: Map<String, Any?> = emptyMap()
   )
 
   private suspend fun executeSyncNowInternal(
     uid: String,
-    forceRetryFailed: Boolean
+    forceRetryFailed: Boolean,
+    forceFullReconciliation: Boolean = false
   ): Result<SyncSummary> {
     val now = System.currentTimeMillis()
     val syncDao = syncDb.syncStateDao()
@@ -526,9 +1004,11 @@ class CloudSyncRepository(
       ensureSyncCanProceed()
       val deviceId = ensureDeviceIdAndBackfillLegacyStates(uid, now)
 
-      // 0. Recover any crash-interrupted IN_FLIGHT outbox entries & stage local changes/deletions
+      // 0. Recover any crash-interrupted IN_FLIGHT outbox entries & stage local changes/deletions ONCE
       outboxDao.recoverStuckInFlightSync(uid, now)
-      stageLocalChangesAndDeletions(uid, deviceId, now)
+      val stagedScan = stageLocalChangesAndDeletions(uid, deviceId, now)
+      val stagedLocalRowsByCollection = stagedScan.rowsByCollection
+      lastScannedRevisionByUid[uid] = LocalDbRevisionFingerprinter.computeLocalRevisionFingerprint(localDb)
 
       ensureSyncCanProceed()
       val user = auth.currentUser
@@ -555,6 +1035,12 @@ class CloudSyncRepository(
       val existingStates = syncDao.getAllForUserSync(uid).associateBy { "${it.entityType}:${it.localKey}" }
       val activeOutboxByKey = outboxDao.getUncommittedEntriesSync(uid)
         .associateBy { "${it.entityType}:${it.localKey}" }
+      val preExistingOriginRemapsByDevice: Map<String, Map<String, Long>> =
+        syncDao.getRemappedOriginRecordsSync(uid)
+          .groupBy { it.originDeviceId }
+          .mapValues { (_, records) ->
+            records.associate { "${it.entityType}:${it.originLocalId}" to it.localId }
+          }
 
       var uploadedCount = 0
       var deletedCount = 0
@@ -563,24 +1049,51 @@ class CloudSyncRepository(
       var committedBatchCount = 0
       var lastCommittedBatchId: String? = null
 
-      var pulledBundle = CloudRestoreApplicator.RemoteSnapshotBundle()
-      val collidingKeys = mutableSetOf<String>()
-      val pendingPulledMetas = mutableListOf<PendingPulledRecordMeta>()
+      var directUpdatePulledBundle = CloudRestoreApplicator.RemoteSnapshotBundle()
+      val existingLocalIdsByCollection = mutableMapOf<String, MutableSet<Long>>()
+      val pendingNewPulledDocs = mutableListOf<PendingPulledRecordMeta>()
+      val conflictOutboxKeys = mutableListOf<Pair<String, String>>()
+      val committedOutboxIds = mutableListOf<Long>()
       val immediateStateUpserts = mutableListOf<SyncRecordStateEntity>()
       val pendingPushItems = mutableListOf<PendingBatchPushItem>()
       val pendingCursorUpdates = mutableListOf<SyncCollectionCursorEntity>()
 
+      // 1. Pre-load committed VALIDATED_CHUNKS manifests so oversized staged documents remain
+      //    strictly invisible until their complete parent manifest & SHA-256 digest validate!
+      ensureSyncCanProceed()
+      val appliedBatchDao = syncDb.syncAppliedBatchDao()
+      val alreadyAppliedBatchIds = appliedBatchDao.getAllAppliedBatchIdsSync(uid).toHashSet()
+      val committedValidatedManifests = runCatching {
+        syncTransport.fetchCommittedValidatedManifests(uid)
+      }.getOrElse { emptyList() }.associateBy { it.batchId }
+      val stagedBatchesToMarkApplied = mutableListOf<SyncAppliedBatchEntity>()
+      val verifiedValidatedBatchIds = mutableSetOf<String>()
+      val stagedHeldBackCollections = mutableSetOf<String>()
+      val quarantinedByBatchId = linkedMapOf<String, MutableList<Pair<SyncCollectionSpec, RemoteDocSnapshot>>>()
+      val visibleDocsByCollection = linkedMapOf<String, MutableList<RemoteDocSnapshot>>()
+      val afterServerMsByCollection = mutableMapOf<String, Long>()
+
+      // 1a. Pull Pass across all 27 collections: partition stagedBatchId-tagged docs into quarantine
       for (spec in specs) {
         ensureSyncCanProceed()
 
-        // 1. Paginated incremental pull for this collection
+        // Paginated incremental pull with periodic 24h full reconciliation & anchor-loop protection
         val prevCursor = cursorDao.getCursorSync(uid, spec.collectionName)
-        val afterServerMs = prevCursor?.lastServerUpdatedAtMs ?: 0L
+        val needsPeriodicFullScan = prevCursor == null ||
+          forceFullReconciliation ||
+          prevCursor.lastFullScanAtMs <= 0L ||
+          (now - prevCursor.lastFullScanAtMs) >= CloudSyncTransport.FULL_RECONCILIATION_INTERVAL_MS
+        val afterServerMs = if (needsPeriodicFullScan) 0L else prevCursor!!.lastServerUpdatedAtMs
+        afterServerMsByCollection[spec.collectionName] = afterServerMs
         var startAfterDocId: String? = null
-        var maxServerMsSeen = afterServerMs
+        var startAfterServerMs: Long? = null
+        var maxServerMsSeen = prevCursor?.lastServerUpdatedAtMs ?: 0L
         var lastDocIdSeen = prevCursor?.lastDocId ?: ""
-        val pulledDocs = mutableListOf<RemoteDocSnapshot>()
+        val pulledDocsById = linkedMapOf<String, RemoteDocSnapshot>()
+        val seenCursorAnchors = mutableSetOf<String>()
         var safetyPageCounter = 0
+        var paginationCompletedCleanly = true
+        val maxPages = 10_000
 
         do {
           ensureSyncCanProceed()
@@ -589,9 +1102,12 @@ class CloudSyncRepository(
             collectionName = spec.collectionName,
             afterServerUpdatedAtMs = afterServerMs,
             startAfterDocId = startAfterDocId,
-            pageSize = pullPageSize
+            pageSize = pullPageSize,
+            startAfterServerUpdatedAtMs = startAfterServerMs
           )
-          pulledDocs.addAll(page.docs)
+          for (doc in page.docs) {
+            pulledDocsById[doc.docId] = doc
+          }
           if (page.maxServerUpdatedAtMs > maxServerMsSeen) {
             maxServerMsSeen = page.maxServerUpdatedAtMs
           }
@@ -600,11 +1116,22 @@ class CloudSyncRepository(
           } else if (page.docs.isNotEmpty()) {
             lastDocIdSeen = page.docs.last().docId
           }
-          startAfterDocId = page.nextCursorDocId
+          val nextDocId = page.nextCursorDocId
+          val nextTs = page.nextCursorServerUpdatedAtMs ?: page.docs.lastOrNull()?.serverUpdatedAtMs
           safetyPageCounter++
-        } while (page.hasMore && !startAfterDocId.isNullOrBlank() && safetyPageCounter < 10_000)
+          if (page.hasMore) {
+            if (nextDocId.isNullOrBlank() || !seenCursorAnchors.add("$nextDocId:${nextTs ?: 0L}") || safetyPageCounter >= maxPages) {
+              paginationCompletedCleanly = false
+              break
+            }
+          }
+          startAfterDocId = nextDocId
+          startAfterServerMs = nextTs
+        } while (page.hasMore)
 
-        if (pulledDocs.isNotEmpty() || prevCursor == null) {
+        val pulledDocs = pulledDocsById.values.toList()
+
+        if (paginationCompletedCleanly && (pulledDocs.isNotEmpty() || prevCursor == null || afterServerMs == 0L)) {
           pendingCursorUpdates.add(
             SyncCollectionCursorEntity(
               ownerUid = uid,
@@ -618,6 +1145,57 @@ class CloudSyncRepository(
           )
         }
 
+        val visibleList = visibleDocsByCollection.getOrPut(spec.collectionName) { mutableListOf() }
+        for (doc in pulledDocs) {
+          val stagedId = (doc.data["stagedBatchId"] as? String)?.takeIf { it.isNotBlank() }
+          if (stagedId != null) {
+            quarantinedByBatchId.getOrPut(stagedId) { mutableListOf() }.add(spec to doc)
+          } else {
+            visibleList.add(doc)
+          }
+        }
+      }
+
+      // 1b. Validate & promote quarantined VALIDATED_CHUNKS docs strictly atomically per batchId.
+      //     Missing manifest, incomplete doc count, or SHA-256 mismatch -> promote ZERO docs & hold back cursors!
+      for ((batchId, entries) in quarantinedByBatchId) {
+        ensureSyncCanProceed()
+        val manifest = committedValidatedManifests[batchId]
+          ?: runCatching { syncTransport.getCommittedValidatedManifest(uid, batchId) }.getOrNull()
+        val digests = entries.map { (spec, doc) ->
+          StagedBatchCodec.extractDocDigest(spec.collectionName, doc)
+        }
+        val isVerified = manifest != null && StagedBatchCodec.verifyCommittedValidatedBatch(manifest, digests)
+        if (isVerified) {
+          verifiedValidatedBatchIds.add(batchId)
+          for ((spec, doc) in entries) {
+            visibleDocsByCollection.getOrPut(spec.collectionName) { mutableListOf() }.add(doc)
+          }
+          if (batchId !in alreadyAppliedBatchIds) {
+            stagedBatchesToMarkApplied.add(
+              SyncAppliedBatchEntity(
+                ownerUid = uid,
+                batchId = manifest!!.batchId,
+                txGroupId = SyncIdentityGenerator.globalTxGroupId(manifest.originDeviceId, manifest.txGroupId),
+                manifestSha256 = manifest.manifestSha256,
+                operationCount = manifest.operationCount,
+                appliedAtMs = now
+              )
+            )
+          }
+        } else {
+          for ((spec, _) in entries) {
+            stagedHeldBackCollections.add(spec.collectionName)
+          }
+        }
+      }
+
+      // 1c. Process Pass across all 27 collections using strictly visible (verified) remote docs
+      for (spec in specs) {
+        ensureSyncCanProceed()
+        val afterServerMs = afterServerMsByCollection[spec.collectionName] ?: 0L
+        val pulledDocs = visibleDocsByCollection[spec.collectionName].orEmpty()
+
         val remoteByDocId = pulledDocs.associateBy { it.docId }
         val remoteByGlobalId = pulledDocs.mapNotNull { doc ->
           val gid = (doc.data["globalSyncId"] as? String)?.takeIf { it.isNotBlank() } ?: doc.docId
@@ -628,8 +1206,12 @@ class CloudSyncRepository(
           if (!nk.isNullOrBlank()) nk to doc else null
         }.toMap()
 
-        val localRows = spec.loadLocalRows(uid, localDb, now)
+        // Reuse the single-pass staged local rows (eliminating duplicate 27-table Room reads!)
+        val localRows = stagedLocalRowsByCollection[spec.collectionName] ?: spec.loadLocalRows(uid, localDb, now)
         val localByLocalId = localRows.associateBy { it.localId }
+        existingLocalIdsByCollection
+          .getOrPut(spec.collectionName) { mutableSetOf() }
+          .addAll(localByLocalId.keys)
         val matchedRemoteDocIds = mutableSetOf<String>()
 
         // 2. Evaluate all local records against pulled remote snapshots + baseline
@@ -641,6 +1223,12 @@ class CloudSyncRepository(
           val cloudDocId = resolveCloudDocId(spec, prevState, globalId, row.cloudDocId)
           val originDev = prevState?.originDeviceId?.ifBlank { deviceId } ?: deviceId
           val outboxEntry = activeOutboxByKey[stateKey]
+          val effectiveTxGroupId = prevState?.txGroupId?.takeIf { it.startsWith("g_") }
+            ?: outboxEntry?.txGroupId?.takeIf { it.startsWith("g_") }
+            ?: SyncIdentityGenerator.globalTxGroupId(
+              originDeviceId = originDev,
+              localGroupKey = row.txGroupId.ifBlank { "${spec.collectionName}_${row.localKey}" }
+            )
 
           // Locate remote document by globalSyncId, cloudDocId, or naturalUniqueKey (duplicate prevention!)
           var remoteSnap: RemoteDocSnapshot? =
@@ -652,8 +1240,20 @@ class CloudSyncRepository(
 
           // Under incremental cursors, if local has a pending change and the remote doc wasn't in the delta page,
           // fetch the exact target cloud doc before writing so we NEVER silently overwrite a diverged cloud state!
+          var fallbackQuarantined = false
           if (remoteSnap == null && isLocalDirty && prevState?.lastSyncedHash != null) {
-            remoteSnap = syncTransport.getDocument(uid, spec.collectionName, cloudDocId)
+            val fetched = syncTransport.getDocument(uid, spec.collectionName, cloudDocId)
+            val fbStagedId = (fetched?.data?.get("stagedBatchId") as? String)?.takeIf { it.isNotBlank() }
+            if (fbStagedId != null && fbStagedId !in verifiedValidatedBatchIds) {
+              stagedHeldBackCollections.add(spec.collectionName)
+              fallbackQuarantined = true
+              remoteSnap = null
+            } else {
+              remoteSnap = fetched
+            }
+          }
+          if (fallbackQuarantined) {
+            continue
           }
 
           if (remoteSnap != null) {
@@ -662,7 +1262,23 @@ class CloudSyncRepository(
 
           val remoteData = remoteSnap?.data
           val remoteDeleted = (remoteData?.get("deleted") as? Boolean) == true
-          val remoteHash = remoteData?.get("contentHash") as? String
+          val rawRemoteHash = remoteData?.get("contentHash") as? String
+          val remoteOriginDevForHash = (remoteData?.get("originDeviceId") as? String)?.ifBlank { originDev } ?: originDev
+          val originRemapsForRow = preExistingOriginRemapsByDevice[remoteOriginDevForHash].orEmpty()
+          val fkRemappedRemoteData = if (remoteData != null && !remoteDeleted && originRemapsForRow.isNotEmpty()) {
+            CloudRestoreApplicator.remapRemotePayloadForeignKeys(
+              entityType = spec.collectionName,
+              payload = remoteData,
+              originRemaps = originRemapsForRow
+            )
+          } else {
+            remoteData
+          }
+          val remoteHash = if (fkRemappedRemoteData != null && !remoteDeleted && originRemapsForRow.isNotEmpty()) {
+            CloudSyncConflictEngine.computeBusinessHash(fkRemappedRemoteData)
+          } else {
+            rawRemoteHash
+          }
           val remoteRev = remoteData?.let { spec.extractRemoteRevision(it) }
           val remoteUpd = remoteData?.let { spec.extractRemoteUpdatedAtMs(it) }
           val effectiveCloudDocId = remoteSnap?.docId ?: cloudDocId
@@ -689,6 +1305,7 @@ class CloudSyncRepository(
             val localChangedSinceSync = prevState?.lastSyncedHash != null && prevState.lastSyncedHash != row.contentHash
             if (localChangedSinceSync) {
               conflictCount++
+              conflictOutboxKeys.add(spec.collectionName to row.localKey)
               immediateStateUpserts.add(
                 SyncRecordStateEntity(
                   ownerUid = uid,
@@ -709,17 +1326,19 @@ class CloudSyncRepository(
                   lastSyncedAtMs = prevState?.lastSyncedAtMs,
                   globalSyncId = effectiveGlobalId,
                   originDeviceId = originDev,
-                  txGroupId = row.txGroupId,
+                  originLocalId = prevState?.originLocalId?.takeIf { it > 0L } ?: row.localId,
+                  txGroupId = effectiveTxGroupId,
                   lastServerUpdatedAtMs = remoteSnap.serverUpdatedAtMs
                 )
               )
             } else {
-              pulledBundle = CloudRestoreApplicator.parseConflictCandidateToApply(
+              directUpdatePulledBundle = CloudRestoreApplicator.parseConflictCandidateToApply(
                 entityType = spec.collectionName,
                 payload = remoteData!!,
-                bundle = pulledBundle,
+                bundle = directUpdatePulledBundle,
                 overrideLocalId = row.localId
               )
+              if (outboxEntry != null) committedOutboxIds.add(outboxEntry.outboxId)
               immediateStateUpserts.add(
                 SyncRecordStateEntity(
                   ownerUid = uid,
@@ -738,7 +1357,8 @@ class CloudSyncRepository(
                   lastSyncedAtMs = now,
                   globalSyncId = effectiveGlobalId,
                   originDeviceId = originDev,
-                  txGroupId = row.txGroupId,
+                  originLocalId = prevState?.originLocalId?.takeIf { it > 0L } ?: row.localId,
+                  txGroupId = effectiveTxGroupId,
                   isDeleted = true,
                   deletedAtMs = (remoteData["deletedAtEpochMs"] as? Number)?.toLong() ?: now,
                   lastServerUpdatedAtMs = remoteSnap.serverUpdatedAtMs
@@ -784,29 +1404,31 @@ class CloudSyncRepository(
                   lastSyncedAtMs = now,
                   globalSyncId = effectiveGlobalId,
                   originDeviceId = originDev,
-                  txGroupId = row.txGroupId,
+                  originLocalId = prevState?.originLocalId?.takeIf { it > 0L } ?: row.localId,
+                  txGroupId = effectiveTxGroupId,
                   lastServerUpdatedAtMs = remoteSnap?.serverUpdatedAtMs ?: (prevState?.lastServerUpdatedAtMs ?: 0L)
                 )
               )
               if (outboxEntry != null) {
-                outboxDao.updateBatchStatus(listOf(outboxEntry.outboxId), "COMMITTED", now, null, 0, 0L)
+                committedOutboxIds.add(outboxEntry.outboxId)
               }
             }
 
             SyncComparisonDecision.PULL_TO_LOCAL -> {
-              if (remoteData != null && remoteHash != null) {
-                // Ensure the pulled update targets THIS local record's localId even if previously remapped
-                val patchedRemoteData = remoteData.toMutableMap().apply {
+              if (fkRemappedRemoteData != null && remoteData != null && remoteHash != null) {
+                // Target THIS local record's localId while preserving FK-remapped parent references!
+                val patchedRemoteData = fkRemappedRemoteData.toMutableMap().apply {
                   if (row.localId > 0L && containsKey("localId")) {
                     put("localId", row.localId)
                   }
                 }
-                pulledBundle = CloudRestoreApplicator.parseConflictCandidateToApply(
+                directUpdatePulledBundle = CloudRestoreApplicator.parseConflictCandidateToApply(
                   entityType = spec.collectionName,
                   payload = patchedRemoteData,
-                  bundle = pulledBundle,
+                  bundle = directUpdatePulledBundle,
                   overrideLocalId = row.localId
                 )
+                if (outboxEntry != null) committedOutboxIds.add(outboxEntry.outboxId)
                 immediateStateUpserts.add(
                   SyncRecordStateEntity(
                     ownerUid = uid,
@@ -825,7 +1447,11 @@ class CloudSyncRepository(
                     lastSyncedAtMs = now,
                     globalSyncId = effectiveGlobalId,
                     originDeviceId = (remoteData["originDeviceId"] as? String)?.ifBlank { originDev } ?: originDev,
-                    txGroupId = row.txGroupId,
+                    originLocalId = prevState?.originLocalId?.takeIf { it > 0L }
+                      ?: ((remoteData["localId"] as? Number)?.toLong()?.takeIf { it > 0L } ?: row.localId),
+                    txGroupId = (remoteData["txGroupId"] as? String)?.takeIf { it.isNotBlank() }?.let {
+                      SyncIdentityGenerator.globalTxGroupId(remoteOriginDevForHash, it)
+                    } ?: effectiveTxGroupId,
                     lastServerUpdatedAtMs = remoteSnap.serverUpdatedAtMs
                   )
                 )
@@ -834,6 +1460,7 @@ class CloudSyncRepository(
 
             SyncComparisonDecision.CONFLICT_NEEDS_REVIEW -> {
               conflictCount++
+              conflictOutboxKeys.add(spec.collectionName to row.localKey)
               immediateStateUpserts.add(
                 SyncRecordStateEntity(
                   ownerUid = uid,
@@ -854,7 +1481,8 @@ class CloudSyncRepository(
                   lastSyncedAtMs = prevState?.lastSyncedAtMs,
                   globalSyncId = effectiveGlobalId,
                   originDeviceId = originDev,
-                  txGroupId = row.txGroupId,
+                  originLocalId = prevState?.originLocalId?.takeIf { it > 0L } ?: row.localId,
+                  txGroupId = effectiveTxGroupId,
                   lastServerUpdatedAtMs = remoteSnap?.serverUpdatedAtMs ?: (prevState?.lastServerUpdatedAtMs ?: 0L)
                 )
               )
@@ -866,7 +1494,7 @@ class CloudSyncRepository(
                   map = row.fields.toMutableMap(),
                   globalSyncId = effectiveGlobalId,
                   originDeviceId = originDev,
-                  txGroupId = row.txGroupId
+                  txGroupId = effectiveTxGroupId
                 )
                 // Always attach updatedAt (permitted by V6 rules even on append-only creates) so incremental cursors catch every doc!
                 val createPayload = FirestoreSyncMappers.attachCreateTimestamps(
@@ -876,7 +1504,7 @@ class CloudSyncRepository(
                 pendingPushItems.add(
                   PendingBatchPushItem(
                     spec = spec,
-                    txGroupId = row.txGroupId.ifBlank { "${spec.collectionName}:${row.localKey}" },
+                    txGroupId = effectiveTxGroupId,
                     batchOp = SyncBatchOp.SetDoc(spec.collectionName, effectiveCloudDocId, createPayload),
                     successState = SyncRecordStateEntity(
                       ownerUid = uid,
@@ -895,7 +1523,8 @@ class CloudSyncRepository(
                       lastSyncedAtMs = now,
                       globalSyncId = effectiveGlobalId,
                       originDeviceId = originDev,
-                      txGroupId = row.txGroupId,
+                      originLocalId = prevState?.originLocalId?.takeIf { it > 0L } ?: row.localId,
+                      txGroupId = effectiveTxGroupId,
                       lastServerUpdatedAtMs = now
                     ),
                     prevState = prevState,
@@ -905,6 +1534,7 @@ class CloudSyncRepository(
                 )
               } else if (spec.appendOnly || remoteData == null || !spec.canUpdateRemote(row.fields, remoteData)) {
                 conflictCount++
+                conflictOutboxKeys.add(spec.collectionName to row.localKey)
                 immediateStateUpserts.add(
                   SyncRecordStateEntity(
                     ownerUid = uid,
@@ -925,19 +1555,23 @@ class CloudSyncRepository(
                     lastSyncedAtMs = prevState?.lastSyncedAtMs,
                     globalSyncId = effectiveGlobalId,
                     originDeviceId = originDev,
-                    txGroupId = row.txGroupId,
+                    originLocalId = prevState?.originLocalId?.takeIf { it > 0L } ?: row.localId,
+                    txGroupId = effectiveTxGroupId,
                     lastServerUpdatedAtMs = remoteSnap.serverUpdatedAtMs
                   )
                 )
               } else {
+                val updateFieldsWithGroup = row.fields.toMutableMap().apply {
+                  put("txGroupId", effectiveTxGroupId)
+                }
                 val updatePayload = FirestoreSyncMappers.attachUpdateTimestamp(
-                  fullMap = row.fields,
+                  fullMap = updateFieldsWithGroup,
                   immutableKeys = spec.immutableUpdateKeys
                 )
                 pendingPushItems.add(
                   PendingBatchPushItem(
                     spec = spec,
-                    txGroupId = row.txGroupId.ifBlank { "${spec.collectionName}:${row.localKey}" },
+                    txGroupId = effectiveTxGroupId,
                     batchOp = SyncBatchOp.UpdateDoc(spec.collectionName, effectiveCloudDocId, updatePayload),
                     successState = SyncRecordStateEntity(
                       ownerUid = uid,
@@ -956,7 +1590,8 @@ class CloudSyncRepository(
                       lastSyncedAtMs = now,
                       globalSyncId = effectiveGlobalId,
                       originDeviceId = originDev,
-                      txGroupId = row.txGroupId,
+                      originLocalId = prevState?.originLocalId?.takeIf { it > 0L } ?: row.localId,
+                      txGroupId = effectiveTxGroupId,
                       lastServerUpdatedAtMs = now
                     ),
                     prevState = prevState,
@@ -976,20 +1611,30 @@ class CloudSyncRepository(
           for (delState in deletedStates) {
             val delOutbox = activeOutboxByKey["${spec.collectionName}:${delState.localKey}"]
             val delAt = delState.deletedAtMs ?: now
+            val delOriginDev = delState.originDeviceId.ifBlank { deviceId }
+            val delTxGroup = delState.txGroupId.takeIf { it.startsWith("g_") }
+              ?: SyncIdentityGenerator.globalTxGroupId(
+                originDeviceId = delOriginDev,
+                localGroupKey = delState.txGroupId.ifBlank { "del_${spec.collectionName}_${delState.localKey}" }
+              )
             val tombstonePayload = linkedMapOf<String, Any>(
               "deleted" to true,
               "deletedAtEpochMs" to delAt,
+              "localUpdatedAtMs" to delAt,
+              "txGroupId" to delTxGroup,
+              "contentHash" to delState.currentLocalHash,
               "updatedAt" to FieldValue.serverTimestamp()
             )
             pendingPushItems.add(
               PendingBatchPushItem(
                 spec = spec,
-                txGroupId = delState.txGroupId.ifBlank { "del_${spec.collectionName}_${delState.localKey}" },
+                txGroupId = delTxGroup,
                 batchOp = SyncBatchOp.UpdateDoc(spec.collectionName, delState.cloudDocId, tombstonePayload),
                 successState = delState.copy(
                   syncStatus = SyncStatus.SYNCED.name,
                   lastSyncedHash = delState.currentLocalHash,
                   lastSyncedAtMs = now,
+                  txGroupId = delTxGroup,
                   lastError = null,
                   lastServerUpdatedAtMs = now
                 ),
@@ -1013,19 +1658,14 @@ class CloudSyncRepository(
             ?: remoteSnap.docId
           val remoteGlobalId = (remoteData["globalSyncId"] as? String)?.takeIf { it.isNotBlank() } ?: remoteSnap.docId
           val remoteOriginDev = (remoteData["originDeviceId"] as? String)?.ifBlank { "remote" } ?: "remote"
-          val remoteTxGroup = (remoteData["txGroupId"] as? String) ?: ""
-
-          // Detect multi-device Room auto-increment localId collision!
-          if (spec.collectionName != "app_settings" && remoteLocalId > 0L && remoteLocalId in localByLocalId) {
-            collidingKeys.add("${spec.collectionName}:$remoteLocalId")
+          val rawRemoteTxGroup = (remoteData["txGroupId"] as? String) ?: ""
+          val remoteTxGroup = if (rawRemoteTxGroup.isNotBlank()) {
+            SyncIdentityGenerator.globalTxGroupId(remoteOriginDev, rawRemoteTxGroup)
+          } else {
+            ""
           }
 
-          pulledBundle = CloudRestoreApplicator.parseConflictCandidateToApply(
-            entityType = spec.collectionName,
-            payload = remoteData,
-            bundle = pulledBundle
-          )
-          pendingPulledMetas.add(
+          pendingNewPulledDocs.add(
             PendingPulledRecordMeta(
               entityType = spec.collectionName,
               originalRemoteLocalId = remoteLocalId,
@@ -1038,62 +1678,178 @@ class CloudSyncRepository(
               remoteRevision = spec.extractRemoteRevision(remoteData),
               remoteUpdatedAtMs = spec.extractRemoteUpdatedAtMs(remoteData),
               serverUpdatedAtMs = remoteSnap.serverUpdatedAtMs,
-              isDeleted = false
+              isDeleted = false,
+              payload = remoteData
             )
           )
         }
       }
 
-      // 5. Remap any colliding cross-device localIds cleanly & apply pulled bundle transactionally!
-      ensureSyncCanProceed()
-      val remapOutcome = CloudRestoreApplicator.remapCollidingRemoteIds(
-        db = localDb,
-        bundle = pulledBundle,
-        collidingKeys = collidingKeys
-      )
-      val finalPulledBundle = remapOutcome.remappedBundle
-      val pulledCount = finalPulledBundle.totalCount()
-      if (pulledCount > 0) {
-        CloudRestoreApplicator.applyBundleTransactionally(localDb, finalPulledBundle, mutationGate)
-      }
+      // Obsolete sync_staged_chunks (opsJson blob) pull path removed in favor of schema-validated
+      // VALIDATED_CHUNKS direct publication verified above in Step 1b.
 
-      // Persist SyncRecordState for newly pulled records using their final (remapped if needed) localIds
-      for (meta in pendingPulledMetas) {
-        val remappedId = remapOutcome.assignedLocalIds["${meta.entityType}:${meta.originalRemoteLocalId}"]
-          ?: meta.originalRemoteLocalId
-        val finalLocalKey = if (meta.entityType == "app_settings") meta.originalLocalKey else remappedId.toString()
-        immediateStateUpserts.add(
-          SyncRecordStateEntity(
-            ownerUid = uid,
+      // 5. Receiver-side financial operation completeness check:
+      //    NEVER apply a partial financial transaction (e.g., invoice items or payment allocations
+      //    without their parent header) into Room! Hold back incomplete groups + their cursors cleanly.
+      val incompletePulledTxGroups = CloudOperationBoundaryResolver.findIncompletePulledFinancialGroups(
+        localDb = localDb,
+        pulledRecords = pendingNewPulledDocs.map { meta ->
+          CloudOperationBoundaryResolver.PulledRecordRef(
             entityType = meta.entityType,
-            localKey = finalLocalKey,
-            localId = remappedId,
+            originalRemoteLocalId = meta.originalRemoteLocalId,
             cloudDocId = meta.cloudDocId,
-            displayLabel = "${meta.entityType} #$finalLocalKey",
-            syncStatus = SyncStatus.SYNCED.name,
-            lastSyncedHash = meta.remoteHash,
-            currentLocalHash = meta.remoteHash,
-            localRevision = meta.remoteRevision,
-            remoteRevision = meta.remoteRevision,
-            localUpdatedAtMs = meta.remoteUpdatedAtMs,
-            remoteUpdatedAtMs = meta.remoteUpdatedAtMs,
-            lastSyncedAtMs = now,
-            globalSyncId = meta.globalSyncId,
             originDeviceId = meta.originDeviceId,
             txGroupId = meta.txGroupId,
-            isDeleted = meta.isDeleted,
-            lastServerUpdatedAtMs = meta.serverUpdatedAtMs
+            payload = meta.payload,
+            originRemaps = preExistingOriginRemapsByDevice[meta.originDeviceId].orEmpty()
           )
-        )
+        }
+      )
+      val heldBackCollections = if (incompletePulledTxGroups.isEmpty()) {
+        emptySet()
+      } else {
+        pendingNewPulledDocs
+          .filter { it.txGroupId.isNotBlank() && it.txGroupId in incompletePulledTxGroups }
+          .map { it.entityType }
+          .toSet()
+      }
+      val completePendingNewPulledDocs = if (incompletePulledTxGroups.isEmpty()) {
+        pendingNewPulledDocs
+      } else {
+        pendingNewPulledDocs.filterNot { it.txGroupId.isNotBlank() && it.txGroupId in incompletePulledTxGroups }
+      }
+      val eligibleStagedBatchesToMarkApplied = if (incompletePulledTxGroups.isEmpty()) {
+        stagedBatchesToMarkApplied
+      } else {
+        stagedBatchesToMarkApplied.filterNot { it.txGroupId in incompletePulledTxGroups }
       }
 
-      if (immediateStateUpserts.isNotEmpty()) {
-        syncDao.upsertAllRecords(immediateStateUpserts)
+      // 5b. Apply in-place remote updates AND remap cross-device colliding localIds per originDeviceId
+      //     (consulting previously persisted cross-pull originLocalId -> localId remaps so child FKs stay intact!)
+      ensureSyncCanProceed()
+      var pulledCount = 0
+      var totalRemappedCollisions = 0
+
+      if (directUpdatePulledBundle.totalCount() > 0) {
+        CloudRestoreApplicator.applyBundleTransactionally(localDb, directUpdatePulledBundle, mutationGate)
+        pulledCount += directUpdatePulledBundle.totalCount()
       }
 
-      // Advance incremental cursors ONLY after local Room commit succeeded!
-      for (cursor in pendingCursorUpdates) {
-        cursorDao.upsert(cursor)
+      if (completePendingNewPulledDocs.isNotEmpty()) {
+        val groupedByOrigin = completePendingNewPulledDocs.groupBy { it.originDeviceId }
+        for ((originDev, originMetas) in groupedByOrigin) {
+          ensureSyncCanProceed()
+          val orderedOriginMetas = originMetas.sortedBy { specOrderByName[it.entityType] ?: Int.MAX_VALUE }
+          var originBundle = CloudRestoreApplicator.RemoteSnapshotBundle()
+          val originCollidingKeys = mutableSetOf<String>()
+          for (meta in orderedOriginMetas) {
+            val occupied = existingLocalIdsByCollection.getOrPut(meta.entityType) { mutableSetOf() }
+            if (meta.entityType != "app_settings" && meta.originalRemoteLocalId > 0L && meta.originalRemoteLocalId in occupied) {
+              originCollidingKeys.add("${meta.entityType}:${meta.originalRemoteLocalId}")
+            }
+            originBundle = CloudRestoreApplicator.parseConflictCandidateToApply(
+              entityType = meta.entityType,
+              payload = meta.payload,
+              bundle = originBundle
+            )
+          }
+
+          val remapOutcome = CloudRestoreApplicator.remapCollidingRemoteIds(
+            db = localDb,
+            bundle = originBundle,
+            collidingKeys = originCollidingKeys,
+            preExistingOriginRemaps = preExistingOriginRemapsByDevice[originDev].orEmpty()
+          )
+          val finalOriginBundle = remapOutcome.remappedBundle
+          val originPulledCount = finalOriginBundle.totalCount()
+          if (originPulledCount > 0) {
+            CloudRestoreApplicator.applyBundleTransactionally(localDb, finalOriginBundle, mutationGate)
+            pulledCount += originPulledCount
+          }
+          totalRemappedCollisions += remapOutcome.assignedLocalIds.size
+
+          val combinedOriginRemaps = preExistingOriginRemapsByDevice[originDev].orEmpty() + remapOutcome.assignedLocalIds
+
+          for (meta in orderedOriginMetas) {
+            val remappedId = remapOutcome.assignedLocalIds["${meta.entityType}:${meta.originalRemoteLocalId}"]
+              ?: meta.originalRemoteLocalId
+            if (meta.entityType != "app_settings" && remappedId > 0L) {
+              existingLocalIdsByCollection.getOrPut(meta.entityType) { mutableSetOf() }.add(remappedId)
+            }
+            val finalLocalKey = if (meta.entityType == "app_settings") meta.originalLocalKey else remappedId.toString()
+            val localSpaceHash = if (combinedOriginRemaps.isNotEmpty() && !meta.isDeleted && meta.payload.isNotEmpty()) {
+              val fkRemappedPayload = CloudRestoreApplicator.remapRemotePayloadForeignKeys(
+                entityType = meta.entityType,
+                payload = meta.payload,
+                originRemaps = combinedOriginRemaps
+              )
+              CloudSyncConflictEngine.computeBusinessHash(fkRemappedPayload)
+            } else {
+              meta.remoteHash
+            }
+            immediateStateUpserts.add(
+              SyncRecordStateEntity(
+                ownerUid = uid,
+                entityType = meta.entityType,
+                localKey = finalLocalKey,
+                localId = remappedId,
+                cloudDocId = meta.cloudDocId,
+                displayLabel = "${meta.entityType} #$finalLocalKey",
+                syncStatus = SyncStatus.SYNCED.name,
+                lastSyncedHash = localSpaceHash,
+                currentLocalHash = localSpaceHash,
+                localRevision = meta.remoteRevision,
+                remoteRevision = meta.remoteRevision,
+                localUpdatedAtMs = meta.remoteUpdatedAtMs,
+                remoteUpdatedAtMs = meta.remoteUpdatedAtMs,
+                lastSyncedAtMs = now,
+                globalSyncId = meta.globalSyncId,
+                originDeviceId = meta.originDeviceId,
+                originLocalId = meta.originalRemoteLocalId,
+                txGroupId = meta.txGroupId,
+                isDeleted = meta.isDeleted,
+                lastServerUpdatedAtMs = meta.serverUpdatedAtMs
+              )
+            )
+          }
+        }
+      }
+
+      if (pulledCount > 0) {
+        lastScannedRevisionByUid[uid] = LocalDbRevisionFingerprinter.computeLocalRevisionFingerprint(localDb)
+      }
+
+      val allHeldBackCollections = heldBackCollections + stagedHeldBackCollections
+      val safeCursorUpdates = if (allHeldBackCollections.isEmpty()) {
+        pendingCursorUpdates
+      } else {
+        pendingCursorUpdates.filterNot { it.collectionName in allHeldBackCollections }
+      }
+
+      // Persist pulled SyncRecordState, outbox transitions, applied staged batches, and incremental cursors ATOMICALLY in Sync DB!
+      if (immediateStateUpserts.isNotEmpty() ||
+        safeCursorUpdates.isNotEmpty() ||
+        committedOutboxIds.isNotEmpty() ||
+        conflictOutboxKeys.isNotEmpty() ||
+        eligibleStagedBatchesToMarkApplied.isNotEmpty()
+      ) {
+        syncDb.withTransaction {
+          if (immediateStateUpserts.isNotEmpty()) {
+            syncDao.upsertAllRecords(immediateStateUpserts)
+          }
+          if (committedOutboxIds.isNotEmpty()) {
+            outboxDao.updateBatchStatus(committedOutboxIds, "COMMITTED", now, null, 0, 0L)
+          }
+          for ((cEntity, cKey) in conflictOutboxKeys) {
+            outboxDao.updateStatusForRecordSync(uid, cEntity, cKey, "CONFLICT_HELD", now, "Pending owner conflict review")
+          }
+          for (applied in eligibleStagedBatchesToMarkApplied) {
+            appliedBatchDao.markApplied(applied)
+          }
+          for (cursor in safeCursorUpdates) {
+            cursorDao.upsert(cursor)
+          }
+        }
       }
 
       // 6. Commit pending pushes atomically per transaction group (`txGroupId`) via WriteBatch + receipt
@@ -1134,9 +1890,16 @@ class CloudSyncRepository(
           lastCommittedBatchId = deterministicBatchId
           uploadedCount += orderedItems.count { !it.isDelete }
           deletedCount += orderedItems.count { it.isDelete }
-          syncDao.upsertAllRecords(orderedItems.map { it.successState })
-          if (outboxIds.isNotEmpty()) {
-            outboxDao.updateBatchStatus(outboxIds, "COMMITTED", now, null, 1, 0L)
+          syncDb.withTransaction {
+            syncDao.upsertAllRecords(orderedItems.map { it.successState })
+            if (outboxIds.isNotEmpty()) {
+              outboxDao.updateBatchStatus(outboxIds, "COMMITTED", now, null, 1, 0L)
+            }
+            syncDb.syncOperationJournalDao().markCommittedByTxGroupSync(uid, txGroupId, now)
+          }
+          val localOpKeys = stagedScan.localOperationKeysByTxGroup[txGroupId].orEmpty()
+          if (localOpKeys.isNotEmpty()) {
+            localDb.operationBoundaryJournalDao().markCommittedByKeysSync(localOpKeys, now)
           }
         } catch (e: CancellationException) {
           // Leave outbox recoverable on next launch; abort cleanly for sign-out
@@ -1154,23 +1917,28 @@ class CloudSyncRepository(
               lastError = friendlyError
             )
           }
-          syncDao.upsertAllRecords(failedStates)
-          if (outboxIds.isNotEmpty()) {
-            val maxRetry = orderedItems.maxOfOrNull { it.prevState?.retryCount ?: 0 } ?: 0
-            outboxDao.updateBatchStatus(
-              ids = outboxIds,
-              status = "FAILED",
-              nowMs = now,
-              lastError = friendlyError,
-              attemptDelta = 1,
-              nextRetryAtMs = CloudSyncConflictEngine.computeNextRetryAtMs(maxRetry, now)
-            )
+          syncDb.withTransaction {
+            syncDao.upsertAllRecords(failedStates)
+            if (outboxIds.isNotEmpty()) {
+              val maxRetry = orderedItems.maxOfOrNull { it.prevState?.retryCount ?: 0 } ?: 0
+              outboxDao.updateBatchStatus(
+                ids = outboxIds,
+                status = "FAILED",
+                nowMs = now,
+                lastError = friendlyError,
+                attemptDelta = 1,
+                nextRetryAtMs = CloudSyncConflictEngine.computeNextRetryAtMs(maxRetry, now)
+              )
+            }
           }
         }
       }
 
-      // Prune committed outbox entries older than 7 days to keep sync DB lean
-      outboxDao.pruneCommittedBeforeSync(uid, now - 7L * 24L * 60L * 60L * 1000L)
+      // Prune committed outbox & operation journal entries older than 7 days to keep sync DB lean
+      val pruneBeforeMs = now - 7L * 24L * 60L * 60L * 1000L
+      outboxDao.pruneCommittedBeforeSync(uid, pruneBeforeMs)
+      syncDb.syncOperationJournalDao().pruneCommittedBeforeSync(uid, pruneBeforeMs)
+      localDb.operationBoundaryJournalDao().pruneCommittedBeforeSync(pruneBeforeMs)
 
       recomputeWorkspaceMeta(
         uid = uid,
@@ -1187,7 +1955,7 @@ class CloudSyncRepository(
           skippedRetryBackoffCount = skippedRetry,
           syncedAtEpochMs = now,
           committedBatchCount = committedBatchCount,
-          remappedCollisionCount = remapOutcome.assignedLocalIds.size,
+          remappedCollisionCount = totalRemappedCollisions,
           deletedCount = deletedCount
         )
       )
@@ -1203,6 +1971,11 @@ class CloudSyncRepository(
   /**
    * Performs a strictly READ-ONLY non-destructive comparison between local Room records and
    * cloud Firestore documents (zero local or cloud mutations) for Pre-Activation Safety Pre-Flight.
+   *
+   * Also probes live Firestore workspace schema version and detects whether V6 collections
+   * (`financial_invoice_baselines`, `financial_adjustment_events`, `financial_operations`) are
+   * blocked by legacy V5 deployed Firestore rules (`PERMISSION_DENIED`) so the owner sees an
+   * explicit deployment readiness verdict without aborting comparison of existing collections.
    */
   suspend fun runNonDestructiveComparison(uid: String): Result<SyncComparisonReport> = withContext(Dispatchers.IO) {
     try {
@@ -1210,26 +1983,133 @@ class CloudSyncRepository(
       val existingStates = syncDb.syncStateDao().getAllForUserSync(uid)
         .associateBy { "${it.entityType}:${it.localKey}" }
       val collectionSummaries = mutableListOf<CollectionComparisonSummary>()
+      val blockedV6Collections = mutableListOf<String>()
+
+      val workspaceInfo = runCatching { syncTransport.getWorkspaceInfo(uid) }.getOrElse { err ->
+        val fsEx = FirestoreErrorHandler.unwrapFirestoreException(err)
+        if (fsEx?.code == FirebaseFirestoreException.Code.UNAVAILABLE ||
+          fsEx?.code == FirebaseFirestoreException.Code.UNAUTHENTICATED
+        ) {
+          return@withContext Result.failure(err)
+        }
+        RemoteWorkspaceInfo(exists = false)
+      }
+
+      val v6NewCollections = setOf(
+        "financial_invoice_baselines",
+        "financial_adjustment_events",
+        "financial_operations"
+      )
+
+      val cloudFingerprintParts = mutableListOf<String>()
+      cloudFingerprintParts.add("ws:${workspaceInfo.exists}:${workspaceInfo.schemaVersion ?: -1}")
+
+      val committedValidatedManifests = runCatching {
+        syncTransport.fetchCommittedValidatedManifests(uid)
+      }.getOrElse { emptyList() }.associateBy { it.batchId }
+      val pulledNonDeletedByCollection = linkedMapOf<String, MutableList<RemoteDocSnapshot>>()
+      val quarantinedComparisonByBatchId = linkedMapOf<String, MutableList<Pair<SyncCollectionSpec, RemoteDocSnapshot>>>()
+      val blockedCollectionSet = mutableSetOf<String>()
 
       for (spec in specs) {
         ensureSyncCanProceed()
-        val remoteDocs = mutableListOf<RemoteDocSnapshot>()
+        val remoteDocsById = linkedMapOf<String, RemoteDocSnapshot>()
         var startAfter: String? = null
+        var startAfterServerMs: Long? = null
+        val seenAnchors = mutableSetOf<String>()
         var pages = 0
-        do {
-          val page = syncTransport.fetchCollectionPage(
-            uid = uid,
-            collectionName = spec.collectionName,
-            afterServerUpdatedAtMs = 0L,
-            startAfterDocId = startAfter,
-            pageSize = pullPageSize
-          )
-          remoteDocs.addAll(page.docs.filter { (it.data["deleted"] as? Boolean) != true })
-          startAfter = page.nextCursorDocId
-          pages++
-        } while (page.hasMore && !startAfter.isNullOrBlank() && pages < 10_000)
+        var v6RuleBlocked = false
+        try {
+          do {
+            val page = syncTransport.fetchCollectionPage(
+              uid = uid,
+              collectionName = spec.collectionName,
+              afterServerUpdatedAtMs = 0L,
+              startAfterDocId = startAfter,
+              pageSize = pullPageSize,
+              startAfterServerUpdatedAtMs = startAfterServerMs
+            )
+            page.docs
+              .filter { (it.data["deleted"] as? Boolean) != true }
+              .forEach { remoteDocsById[it.docId] = it }
+            val nextDocId = page.nextCursorDocId
+            val nextTs = page.nextCursorServerUpdatedAtMs ?: page.docs.lastOrNull()?.serverUpdatedAtMs
+            pages++
+            if (page.hasMore && (nextDocId.isNullOrBlank() || !seenAnchors.add("$nextDocId:${nextTs ?: 0L}") || pages >= 10_000)) {
+              break
+            }
+            startAfter = nextDocId
+            startAfterServerMs = nextTs
+          } while (page.hasMore)
+        } catch (e: CancellationException) {
+          throw e
+        } catch (e: Exception) {
+          val fsEx = FirestoreErrorHandler.unwrapFirestoreException(e)
+          val isPermissionDenied = fsEx?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED ||
+            e.message?.contains("PERMISSION_DENIED", ignoreCase = true) == true
+          if (isPermissionDenied && spec.collectionName in v6NewCollections) {
+            v6RuleBlocked = true
+            blockedV6Collections.add(spec.collectionName)
+            blockedCollectionSet.add(spec.collectionName)
+          } else {
+            throw e
+          }
+        }
 
+        if (!v6RuleBlocked) {
+          val visibleList = pulledNonDeletedByCollection.getOrPut(spec.collectionName) { mutableListOf() }
+          for (doc in remoteDocsById.values) {
+            val stagedId = (doc.data["stagedBatchId"] as? String)?.takeIf { it.isNotBlank() }
+            if (stagedId != null) {
+              quarantinedComparisonByBatchId.getOrPut(stagedId) { mutableListOf() }.add(spec to doc)
+            } else {
+              visibleList.add(doc)
+            }
+          }
+        }
+      }
+
+      // Strictly promote only verified VALIDATED_CHUNKS batches into non-destructive comparison
+      for ((batchId, entries) in quarantinedComparisonByBatchId) {
+        val manifest = committedValidatedManifests[batchId]
+          ?: runCatching { syncTransport.getCommittedValidatedManifest(uid, batchId) }.getOrNull()
+        val digests = entries.map { (spec, doc) ->
+          StagedBatchCodec.extractDocDigest(spec.collectionName, doc)
+        }
+        if (manifest != null && StagedBatchCodec.verifyCommittedValidatedBatch(manifest, digests)) {
+          for ((spec, doc) in entries) {
+            pulledNonDeletedByCollection.getOrPut(spec.collectionName) { mutableListOf() }.add(doc)
+          }
+        }
+      }
+
+      for (spec in specs) {
+        ensureSyncCanProceed()
+        val v6RuleBlocked = spec.collectionName in blockedCollectionSet
+        val remoteDocs = pulledNonDeletedByCollection[spec.collectionName].orEmpty()
         val localRows = spec.loadLocalRows(uid, localDb, now)
+        if (v6RuleBlocked) {
+          cloudFingerprintParts.add("${spec.collectionName}:BLOCKED")
+          collectionSummaries.add(
+            CollectionComparisonSummary(
+              collectionName = spec.collectionName,
+              localCount = localRows.size,
+              cloudCount = 0,
+              matchedCount = 0,
+              localOnlyCount = localRows.size,
+              cloudOnlyCount = 0,
+              idCollisionCount = 0,
+              conflictCount = 0
+            )
+          )
+          continue
+        }
+
+        val colRemoteDigest = remoteDocs
+          .sortedBy { it.docId }
+          .joinToString(",") { d -> "${d.docId}=${d.data["contentHash"] ?: ""}" }
+        cloudFingerprintParts.add("${spec.collectionName}:${remoteDocs.size}:${CloudSyncConflictEngine.computeSha256(colRemoteDigest).take(16)}")
+
         val localById = localRows.associateBy { it.localId }
         val remoteByDocId = remoteDocs.associateBy { it.docId }
         val remoteByGlobalId = remoteDocs.mapNotNull { doc ->
@@ -1300,6 +2180,35 @@ class CloudSyncRepository(
         )
       }
 
+      // Probe sync_batches (canonical manifest/receipt collection for ATOMIC_SINGLE_BATCH & VALIDATED_CHUNKS)
+      try {
+        syncTransport.fetchCollectionPage(
+          uid = uid,
+          collectionName = "sync_batches",
+          afterServerUpdatedAtMs = 0L,
+          startAfterDocId = null,
+          pageSize = 1,
+          startAfterServerUpdatedAtMs = null
+        )
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        val fsEx = FirestoreErrorHandler.unwrapFirestoreException(e)
+        val isPermissionDenied = fsEx?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED ||
+          e.message?.contains("PERMISSION_DENIED", ignoreCase = true) == true
+        if (isPermissionDenied) {
+          blockedV6Collections.add("sync_batches")
+        }
+      }
+
+      val liveRulesStatus = if (blockedV6Collections.isNotEmpty()) {
+        LiveRulesCompatibilityStatus.V6_RULES_DEPLOYMENT_REQUIRED
+      } else {
+        LiveRulesCompatibilityStatus.V6_COMPATIBLE
+      }
+      cloudFingerprintParts.add("rules:${liveRulesStatus.name}:${blockedV6Collections.sorted().joinToString(",")}")
+      val cloudStateFingerprint = CloudSyncConflictEngine.computeSha256(cloudFingerprintParts.joinToString("|"))
+
       Result.success(
         SyncComparisonReport(
           ownerUid = uid,
@@ -1311,7 +2220,12 @@ class CloudSyncRepository(
           cloudOnlyRecords = collectionSummaries.sumOf { it.cloudOnlyCount },
           potentialIdCollisions = collectionSummaries.sumOf { it.idCollisionCount },
           potentialConflicts = collectionSummaries.sumOf { it.conflictCount },
-          collections = collectionSummaries
+          collections = collectionSummaries,
+          remoteWorkspaceExists = workspaceInfo.exists,
+          remoteWorkspaceSchemaVersion = workspaceInfo.schemaVersion,
+          liveRulesStatus = liveRulesStatus,
+          blockedV6Collections = blockedV6Collections.toList(),
+          cloudStateFingerprint = cloudStateFingerprint
         )
       )
     } catch (e: CancellationException) {
@@ -1332,8 +2246,10 @@ class CloudSyncRepository(
   ): Result<Unit> = syncMutex.withLock {
     withContext(Dispatchers.IO) {
       val uid = currentUidProvider()
-      val gateDecision = syncGate.checkSyncAllowed(
+      val uidActivated = isUidLiveSyncActivated(uid)
+      val gateDecision = syncGate.checkSyncAllowedForUid(
         uid = uid,
+        uidLiveSyncActivated = uidActivated,
         mutationGate = mutationGate,
         recoveryPending = isReconciliationRequired()
       )
@@ -1346,7 +2262,21 @@ class CloudSyncRepository(
         IllegalStateException("Google Sign-In required before resolving conflicts.")
       )
       guardSessionMutation(mutationGate, notifyCommit = false) {
-        executeResolveConflictGroupInternal(resolvedUid, txGroupId, strategy)
+        val onboardingDecision = verifyRuntimeActivationAuthorized(resolvedUid)
+        if (onboardingDecision is OnboardingAuthorizationDecision.Blocked) {
+          return@guardSessionMutation Result.failure(
+            CloudSyncPausedException(
+              SyncBlockReason.PREFLIGHT_REQUIRED,
+              onboardingDecision.blockers.joinToString(" ")
+            )
+          )
+        }
+        activeAuthorizedTransportUids[resolvedUid] = true
+        try {
+          executeResolveConflictGroupInternal(resolvedUid, txGroupId, strategy)
+        } finally {
+          activeAuthorizedTransportUids.remove(resolvedUid)
+        }
       }
     }
   }
@@ -1365,14 +2295,40 @@ class CloudSyncRepository(
       return Result.failure(IllegalStateException("No pending conflicts found for group $txGroupId."))
     }
 
+    // Hard stock-conflict protection: NEVER allow blind Keep Local / Use Cloud overwrite on product_batches.
+    // Both sales and append-only stock movements MUST be preserved; owner must reconcile from verified movements.
+    val hasStockBatchConflict = groupRows.any { it.entityType == "product_batches" }
+    if (hasStockBatchConflict && (
+        strategy == ConflictResolutionStrategy.APPLY_CLOUD_TO_LOCAL ||
+        strategy == ConflictResolutionStrategy.KEEP_LOCAL_OVERWRITE_CLOUD
+      )
+    ) {
+      return Result.failure(
+        IllegalStateException(
+          "Stock batch conflicts cannot be resolved using Keep Local or Use Cloud overwrite. " +
+            "Both original sales and stock movements must be preserved; use movement-based stock reconciliation " +
+            "(after creating a legitimate corrective transaction if oversold)."
+        )
+      )
+    }
+
     return try {
       when (strategy) {
         ConflictResolutionStrategy.APPLY_CLOUD_TO_LOCAL -> {
+          val originRemapsByDevice = syncDao.getRemappedOriginRecordsSync(uid)
+            .groupBy { it.originDeviceId }
+            .mapValues { (_, records) -> records.associate { "${it.entityType}:${it.originLocalId}" to it.localId } }
           var bundle = CloudRestoreApplicator.RemoteSnapshotBundle()
           val resolvedStates = mutableListOf<SyncRecordStateEntity>()
           for (row in groupRows) {
             val payload = SyncCollectionSpec.parseRemotePayloadForConflict(row.remotePayloadJson ?: "{}")
-            val patched = payload.toMutableMap().apply {
+            val originDev = (payload["originDeviceId"] as? String)?.ifBlank { row.originDeviceId } ?: row.originDeviceId
+            val fkRemapped = CloudRestoreApplicator.remapRemotePayloadForeignKeys(
+              entityType = row.entityType,
+              payload = payload,
+              originRemaps = originRemapsByDevice[originDev].orEmpty()
+            )
+            val patched = fkRemapped.toMutableMap().apply {
               if (row.localId > 0L && containsKey("localId")) put("localId", row.localId)
             }
             bundle = CloudRestoreApplicator.parseConflictCandidateToApply(
@@ -1397,7 +2353,13 @@ class CloudSyncRepository(
             )
           }
           CloudRestoreApplicator.applyBundleTransactionally(localDb, bundle, mutationGate)
-          syncDao.upsertAllRecords(resolvedStates)
+          lastScannedRevisionByUid.remove(uid)
+          syncDb.withTransaction {
+            syncDao.upsertAllRecords(resolvedStates)
+            for (r in resolvedStates) {
+              syncDb.syncOutboxDao().updateStatusForRecordSync(uid, r.entityType, r.localKey, "COMMITTED", now, null)
+            }
+          }
         }
 
         ConflictResolutionStrategy.KEEP_LOCAL_OVERWRITE_CLOUD -> {
@@ -1484,7 +2446,23 @@ class CloudSyncRepository(
             ops = batchOps,
             committedAtEpochMs = now
           )
-          syncDao.upsertAllRecords(resolvedStates)
+          syncDb.withTransaction {
+            syncDao.upsertAllRecords(resolvedStates)
+            for (r in resolvedStates) {
+              syncDb.syncOutboxDao().updateStatusForRecordSync(uid, r.entityType, r.localKey, "COMMITTED", now, null)
+            }
+          }
+        }
+
+        ConflictResolutionStrategy.RECONCILE_STOCK_FROM_MOVEMENTS -> {
+          val batchRows = groupRows.filter { it.entityType == "product_batches" }
+          if (batchRows.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Stock movement reconciliation applies only to product batch conflicts."))
+          }
+          for (row in batchRows) {
+            val res = reconcileSingleStockBatchConflict(uid, deviceId, row, now)
+            if (res.isFailure) return res
+          }
         }
       }
       recomputeWorkspaceMeta(uid, lastSyncedAtMs = now, lastError = null)
@@ -1502,8 +2480,10 @@ class CloudSyncRepository(
   ): Result<Unit> = syncMutex.withLock {
     withContext(Dispatchers.IO) {
       val uid = currentUidProvider()
-      val gateDecision = syncGate.checkSyncAllowed(
+      val uidActivated = isUidLiveSyncActivated(uid)
+      val gateDecision = syncGate.checkSyncAllowedForUid(
         uid = uid,
+        uidLiveSyncActivated = uidActivated,
         mutationGate = mutationGate,
         recoveryPending = isReconciliationRequired()
       )
@@ -1516,7 +2496,21 @@ class CloudSyncRepository(
         IllegalStateException("Google Sign-In required before resolving conflicts.")
       )
       guardSessionMutation(mutationGate, notifyCommit = false) {
-        executeResolveConflictInternal(resolvedUid, candidate, strategy)
+        val onboardingDecision = verifyRuntimeActivationAuthorized(resolvedUid)
+        if (onboardingDecision is OnboardingAuthorizationDecision.Blocked) {
+          return@guardSessionMutation Result.failure(
+            CloudSyncPausedException(
+              SyncBlockReason.PREFLIGHT_REQUIRED,
+              onboardingDecision.blockers.joinToString(" ")
+            )
+          )
+        }
+        activeAuthorizedTransportUids[resolvedUid] = true
+        try {
+          executeResolveConflictInternal(resolvedUid, candidate, strategy)
+        } finally {
+          activeAuthorizedTransportUids.remove(resolvedUid)
+        }
       }
     }
   }
@@ -1532,6 +2526,21 @@ class CloudSyncRepository(
     val spec = specs.firstOrNull { it.collectionName == candidate.entityType }
       ?: return Result.failure(IllegalArgumentException("Unknown entityType ${candidate.entityType}"))
 
+    // Hard stock-conflict protection: block blind Keep Local / Use Cloud overwrite on product_batches!
+    if (spec.collectionName == "product_batches" && (
+        strategy == ConflictResolutionStrategy.APPLY_CLOUD_TO_LOCAL ||
+        strategy == ConflictResolutionStrategy.KEEP_LOCAL_OVERWRITE_CLOUD
+      )
+    ) {
+      return Result.failure(
+        IllegalStateException(
+          "Stock batch conflicts cannot be resolved using Keep Local or Use Cloud overwrite. " +
+            "Both original sales and stock movements must be preserved; use movement-based stock reconciliation " +
+            "(after creating a legitimate corrective transaction if oversold)."
+        )
+      )
+    }
+
     val localKey = if (spec.collectionName == "app_settings") {
       SyncCollectionSpec.parseRemotePayloadForConflict(candidate.cloudPayloadJson)["settingKey"] as? String
         ?: candidate.cloudDocId
@@ -1544,7 +2553,21 @@ class CloudSyncRepository(
       when (strategy) {
         ConflictResolutionStrategy.APPLY_CLOUD_TO_LOCAL -> {
           val payload = SyncCollectionSpec.parseRemotePayloadForConflict(candidate.cloudPayloadJson)
-          val patched = payload.toMutableMap().apply {
+          val originDev = (payload["originDeviceId"] as? String)?.ifBlank { prevState?.originDeviceId ?: "" }
+            ?: (prevState?.originDeviceId ?: "")
+          val originRemaps = if (originDev.isNotBlank()) {
+            syncDao.getRemappedOriginRecordsSync(uid)
+              .filter { it.originDeviceId == originDev }
+              .associate { "${it.entityType}:${it.originLocalId}" to it.localId }
+          } else {
+            emptyMap()
+          }
+          val fkRemapped = CloudRestoreApplicator.remapRemotePayloadForeignKeys(
+            entityType = spec.collectionName,
+            payload = payload,
+            originRemaps = originRemaps
+          )
+          val patched = fkRemapped.toMutableMap().apply {
             if (candidate.localId > 0L && containsKey("localId")) put("localId", candidate.localId)
           }
           val bundle = CloudRestoreApplicator.parseConflictCandidateToApply(
@@ -1554,27 +2577,32 @@ class CloudSyncRepository(
             overrideLocalId = candidate.localId
           )
           CloudRestoreApplicator.applyBundleTransactionally(localDb, bundle, mutationGate)
-          syncDao.upsertRecord(
-            SyncRecordStateEntity(
-              ownerUid = uid,
-              entityType = spec.collectionName,
-              localKey = localKey,
-              localId = candidate.localId,
-              cloudDocId = candidate.cloudDocId,
-              displayLabel = candidate.displayLabel,
-              syncStatus = SyncStatus.SYNCED.name,
-              lastSyncedHash = candidate.cloudContentHash,
-              currentLocalHash = candidate.cloudContentHash,
-              localRevision = candidate.cloudRevision,
-              remoteRevision = candidate.cloudRevision,
-              localUpdatedAtMs = candidate.cloudUpdatedAtMs,
-              remoteUpdatedAtMs = candidate.cloudUpdatedAtMs,
-              lastSyncedAtMs = now,
-              globalSyncId = prevState?.globalSyncId?.ifBlank { candidate.cloudDocId } ?: candidate.cloudDocId,
-              originDeviceId = prevState?.originDeviceId?.ifBlank { deviceId } ?: deviceId,
-              txGroupId = candidate.txGroupId.ifBlank { prevState?.txGroupId ?: "" }
+          lastScannedRevisionByUid.remove(uid)
+          syncDb.withTransaction {
+            syncDao.upsertRecord(
+              SyncRecordStateEntity(
+                ownerUid = uid,
+                entityType = spec.collectionName,
+                localKey = localKey,
+                localId = candidate.localId,
+                cloudDocId = candidate.cloudDocId,
+                displayLabel = candidate.displayLabel,
+                syncStatus = SyncStatus.SYNCED.name,
+                lastSyncedHash = candidate.cloudContentHash,
+                currentLocalHash = candidate.cloudContentHash,
+                localRevision = candidate.cloudRevision,
+                remoteRevision = candidate.cloudRevision,
+                localUpdatedAtMs = candidate.cloudUpdatedAtMs,
+                remoteUpdatedAtMs = candidate.cloudUpdatedAtMs,
+                lastSyncedAtMs = now,
+                globalSyncId = prevState?.globalSyncId?.ifBlank { candidate.cloudDocId } ?: candidate.cloudDocId,
+                originDeviceId = prevState?.originDeviceId?.ifBlank { deviceId } ?: deviceId,
+                originLocalId = prevState?.originLocalId?.takeIf { it > 0L } ?: candidate.localId,
+                txGroupId = candidate.txGroupId.ifBlank { prevState?.txGroupId ?: "" }
+              )
             )
-          )
+            syncDb.syncOutboxDao().updateStatusForRecordSync(uid, spec.collectionName, localKey, "COMMITTED", now, null)
+          }
         }
 
         ConflictResolutionStrategy.KEEP_LOCAL_OVERWRITE_CLOUD -> {
@@ -1600,27 +2628,31 @@ class CloudSyncRepository(
               ops = listOf(SyncBatchOp.SetDoc(spec.collectionName, candidate.cloudDocId, createMap)),
               committedAtEpochMs = now
             )
-            syncDao.upsertRecord(
-              SyncRecordStateEntity(
-                ownerUid = uid,
-                entityType = spec.collectionName,
-                localKey = row.localKey,
-                localId = row.localId,
-                cloudDocId = candidate.cloudDocId,
-                displayLabel = row.displayLabel,
-                syncStatus = SyncStatus.SYNCED.name,
-                lastSyncedHash = row.contentHash,
-                currentLocalHash = row.contentHash,
-                localRevision = row.revisionVersion,
-                remoteRevision = row.revisionVersion,
-                localUpdatedAtMs = row.localUpdatedAtMs,
-                remoteUpdatedAtMs = row.localUpdatedAtMs,
-                lastSyncedAtMs = now,
-                globalSyncId = prevState?.globalSyncId?.ifBlank { candidate.cloudDocId } ?: candidate.cloudDocId,
-                originDeviceId = prevState?.originDeviceId?.ifBlank { deviceId } ?: deviceId,
-                txGroupId = row.txGroupId
+            syncDb.withTransaction {
+              syncDao.upsertRecord(
+                SyncRecordStateEntity(
+                  ownerUid = uid,
+                  entityType = spec.collectionName,
+                  localKey = row.localKey,
+                  localId = row.localId,
+                  cloudDocId = candidate.cloudDocId,
+                  displayLabel = row.displayLabel,
+                  syncStatus = SyncStatus.SYNCED.name,
+                  lastSyncedHash = row.contentHash,
+                  currentLocalHash = row.contentHash,
+                  localRevision = row.revisionVersion,
+                  remoteRevision = row.revisionVersion,
+                  localUpdatedAtMs = row.localUpdatedAtMs,
+                  remoteUpdatedAtMs = row.localUpdatedAtMs,
+                  lastSyncedAtMs = now,
+                  globalSyncId = prevState?.globalSyncId?.ifBlank { candidate.cloudDocId } ?: candidate.cloudDocId,
+                  originDeviceId = prevState?.originDeviceId?.ifBlank { deviceId } ?: deviceId,
+                  originLocalId = prevState?.originLocalId?.takeIf { it > 0L } ?: row.localId,
+                  txGroupId = row.txGroupId
+                )
               )
-            )
+              syncDb.syncOutboxDao().updateStatusForRecordSync(uid, spec.collectionName, row.localKey, "COMMITTED", now, null)
+            }
           } else {
             if (spec.appendOnly) {
               return Result.failure(
@@ -1655,28 +2687,42 @@ class CloudSyncRepository(
               ops = listOf(SyncBatchOp.UpdateDoc(spec.collectionName, candidate.cloudDocId, updateMap)),
               committedAtEpochMs = now
             )
-            syncDao.upsertRecord(
-              SyncRecordStateEntity(
-                ownerUid = uid,
-                entityType = spec.collectionName,
-                localKey = row.localKey,
-                localId = row.localId,
-                cloudDocId = candidate.cloudDocId,
-                displayLabel = row.displayLabel,
-                syncStatus = SyncStatus.SYNCED.name,
-                lastSyncedHash = rehash,
-                currentLocalHash = rehash,
-                localRevision = row.revisionVersion,
-                remoteRevision = row.revisionVersion,
-                localUpdatedAtMs = row.localUpdatedAtMs,
-                remoteUpdatedAtMs = row.localUpdatedAtMs,
-                lastSyncedAtMs = now,
-                globalSyncId = prevState?.globalSyncId?.ifBlank { candidate.cloudDocId } ?: candidate.cloudDocId,
-                originDeviceId = prevState?.originDeviceId?.ifBlank { deviceId } ?: deviceId,
-                txGroupId = row.txGroupId
+            syncDb.withTransaction {
+              syncDao.upsertRecord(
+                SyncRecordStateEntity(
+                  ownerUid = uid,
+                  entityType = spec.collectionName,
+                  localKey = row.localKey,
+                  localId = row.localId,
+                  cloudDocId = candidate.cloudDocId,
+                  displayLabel = row.displayLabel,
+                  syncStatus = SyncStatus.SYNCED.name,
+                  lastSyncedHash = rehash,
+                  currentLocalHash = rehash,
+                  localRevision = row.revisionVersion,
+                  remoteRevision = row.revisionVersion,
+                  localUpdatedAtMs = row.localUpdatedAtMs,
+                  remoteUpdatedAtMs = row.localUpdatedAtMs,
+                  lastSyncedAtMs = now,
+                  globalSyncId = prevState?.globalSyncId?.ifBlank { candidate.cloudDocId } ?: candidate.cloudDocId,
+                  originDeviceId = prevState?.originDeviceId?.ifBlank { deviceId } ?: deviceId,
+                  originLocalId = prevState?.originLocalId?.takeIf { it > 0L } ?: row.localId,
+                  txGroupId = row.txGroupId
+                )
               )
-            )
+              syncDb.syncOutboxDao().updateStatusForRecordSync(uid, spec.collectionName, row.localKey, "COMMITTED", now, null)
+            }
           }
+        }
+
+        ConflictResolutionStrategy.RECONCILE_STOCK_FROM_MOVEMENTS -> {
+          if (spec.collectionName != "product_batches") {
+            return Result.failure(IllegalArgumentException("Stock movement reconciliation applies only to product_batches conflicts."))
+          }
+          val rowState = prevState
+            ?: return Result.failure(IllegalStateException("No pending conflict state found for ${candidate.displayLabel}."))
+          val res = reconcileSingleStockBatchConflict(uid, deviceId, rowState, now)
+          if (res.isFailure) return res
         }
       }
       recomputeWorkspaceMeta(uid, lastSyncedAtMs = now, lastError = null)
@@ -1687,6 +2733,100 @@ class CloudSyncRepository(
       FirestoreErrorHandler.handleFirestoreError(e, OperationType.UPDATE, "users/$uid/${spec.collectionName}/${candidate.cloudDocId}")
       Result.failure(e)
     }
+  }
+
+  /**
+   * Reconciles a multi-device stock batch conflict mathematically from combined append-only
+   * `stock_movements` (excluding `PURCHASE_RECEIPT`, already counted in `initialQuantityPieces`).
+   * Rejects oversold negative stock (`derivedQty < 0`) so negative stock can never be committed.
+   */
+  private suspend fun reconcileSingleStockBatchConflict(
+    uid: String,
+    deviceId: String,
+    rowState: SyncRecordStateEntity,
+    now: Long
+  ): Result<Unit> {
+    val spec = specs.firstOrNull { it.collectionName == "product_batches" }
+      ?: return Result.failure(IllegalStateException("product_batches spec missing."))
+    val remoteMap = runCatching {
+      SyncCollectionSpec.parseRemotePayloadForConflict(rowState.remotePayloadJson ?: "{}")
+    }.getOrDefault(emptyMap())
+    val allMovements = localDb.stockMovementDao().getAllSync()
+    val preview = computeStockConflictReconciliationPreview(
+      batchId = rowState.localId,
+      remoteMap = remoteMap,
+      allMovements = allMovements
+    ) ?: return Result.failure(IllegalStateException("Local stock batch #${rowState.localId} not found."))
+
+    if (preview.isOversold) {
+      return Result.failure(
+        IllegalStateException(
+          "Oversold stock conflict detected (${preview.movementDerivedQtyPieces} pcs). " +
+            "Cannot commit negative stock; review and adjust conflicting sales invoices first."
+        )
+      )
+    }
+
+    val currentBatch = localDb.productBatchDao().getById(rowState.localId)
+      ?: return Result.failure(IllegalStateException("Local stock batch #${rowState.localId} not found."))
+    val reconciledBatch = currentBatch.copy(
+      currentQuantityPieces = preview.movementDerivedQtyPieces,
+      remainingTotalCostPaise = preview.movementDerivedRemainingCostPaise
+    )
+    localDb.withTransaction {
+      localDb.productBatchDao().update(reconciledBatch)
+    }
+
+    val effectiveUpdatedAtMs = maxOf(now, rowState.remoteUpdatedAtMs + 1L)
+    val (rehashedFields, rehash) = FirestoreSyncMappers.toBatchFields(
+      uid = uid,
+      b = reconciledBatch,
+      updatedAtMs = effectiveUpdatedAtMs
+    )
+    val remoteSnap = syncTransport.getDocument(uid, spec.collectionName, rowState.cloudDocId)
+    val batchId = SyncIdentityGenerator.newBatchId(deviceId)
+    val op: SyncBatchOp = if (remoteSnap == null) {
+      val createMap = FirestoreSyncMappers.attachCreateTimestamps(
+        FirestoreSyncMappers.attachSyncIdentity(
+          rehashedFields.toMutableMap(),
+          rowState.globalSyncId.ifBlank { rowState.cloudDocId },
+          rowState.originDeviceId.ifBlank { deviceId },
+          rowState.txGroupId
+        ),
+        hasUpdatedAt = true
+      )
+      SyncBatchOp.SetDoc(spec.collectionName, rowState.cloudDocId, createMap)
+    } else {
+      val updateMap = FirestoreSyncMappers.attachUpdateTimestamp(rehashedFields, spec.immutableUpdateKeys)
+      SyncBatchOp.UpdateDoc(spec.collectionName, rowState.cloudDocId, updateMap)
+    }
+
+    syncTransport.commitAtomicBatch(
+      uid = uid,
+      batchId = batchId,
+      txGroupId = rowState.txGroupId.ifBlank { "batch_reconcile_${rowState.localId}" },
+      originDeviceId = deviceId,
+      ops = listOf(op),
+      committedAtEpochMs = now
+    )
+
+    syncDb.withTransaction {
+      syncDb.syncStateDao().upsertRecord(
+        rowState.copy(
+          syncStatus = SyncStatus.SYNCED.name,
+          lastSyncedHash = rehash,
+          currentLocalHash = rehash,
+          remoteConflictHash = null,
+          remotePayloadJson = null,
+          localUpdatedAtMs = maxOf(now, rowState.remoteUpdatedAtMs + 1L),
+          remoteUpdatedAtMs = maxOf(now, rowState.remoteUpdatedAtMs + 1L),
+          lastSyncedAtMs = now,
+          lastError = null
+        )
+      )
+      syncDb.syncOutboxDao().updateStatusForRecordSync(uid, spec.collectionName, rowState.localKey, "COMMITTED", now, null)
+    }
+    return Result.success(Unit)
   }
 
   private suspend fun recomputeWorkspaceMeta(
@@ -1710,8 +2850,25 @@ class CloudSyncRepository(
       lastSyncBatchId = lastSyncBatchId ?: prev?.lastSyncBatchId,
       preFlightBackupSha256 = prev?.preFlightBackupSha256,
       preFlightBackupVerifiedAtMs = prev?.preFlightBackupVerifiedAtMs,
+      preFlightBackupFilePath = prev?.preFlightBackupFilePath,
       preFlightComparisonSummaryJson = prev?.preFlightComparisonSummaryJson,
-      ownerActivationApprovedAtMs = prev?.ownerActivationApprovedAtMs
+      preFlightLiveRulesStatus = prev?.preFlightLiveRulesStatus,
+      ownerActivationApprovedAtMs = prev?.ownerActivationApprovedAtMs,
+      preFlightLocalDbRevision = prev?.preFlightLocalDbRevision,
+      preFlightComparisonLocalDbRevision = prev?.preFlightComparisonLocalDbRevision,
+      preFlightComparisonCloudFingerprint = prev?.preFlightComparisonCloudFingerprint,
+      preFlightApprovedLocalDbRevision = prev?.preFlightApprovedLocalDbRevision,
+      preFlightApprovedCloudFingerprint = prev?.preFlightApprovedCloudFingerprint,
+      preFlightBackupExportedAtMs = prev?.preFlightBackupExportedAtMs,
+      initialSyncAuthorizedAtMs = prev?.initialSyncAuthorizedAtMs,
+      initialSyncAuthorizedUid = prev?.initialSyncAuthorizedUid,
+      initialSyncAuthorizedBackupSha256 = prev?.initialSyncAuthorizedBackupSha256,
+      initialSyncAuthorizedDeviceId = prev?.initialSyncAuthorizedDeviceId,
+      liveSyncActivatedAtMs = prev?.liveSyncActivatedAtMs,
+      liveSyncActivatedUid = prev?.liveSyncActivatedUid,
+      liveSyncActivatedBackupSha256 = prev?.liveSyncActivatedBackupSha256,
+      autoSyncDailyEnabled = prev?.autoSyncDailyEnabled ?: false,
+      syncNetworkPreference = prev?.syncNetworkPreference ?: SyncNetworkPreference.WIFI_ONLY.name
     )
     dao.upsertWorkspaceMeta(meta)
     return meta

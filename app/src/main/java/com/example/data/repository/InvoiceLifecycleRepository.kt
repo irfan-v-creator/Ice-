@@ -312,6 +312,8 @@ class InvoiceLifecycleRepository(
     }
 
     val now = System.currentTimeMillis()
+    val touchedMembers = mutableListOf<Pair<String, String>>()
+    touchedMembers.add("sales_invoices" to existing.id.toString())
     val oldItems = salesItemDao.getItemsForInvoiceSync(existing.id)
     var oldTotalCogsPaise = 0L
 
@@ -336,12 +338,13 @@ class InvoiceLifecycleRepository(
             remainingTotalCostPaise = batch.remainingTotalCostPaise + restoreCostPaise
           )
         )
+        touchedMembers.add("product_batches" to batch.id.toString())
         val moveUnitCost = if (oldItem.quantityPieces > 0 && restoreCostPaise > 0L) {
           restoreCostPaise / oldItem.quantityPieces.toLong()
         } else {
           batch.purchaseCostPerPiecePaise
         }
-        movementDao.insert(
+        val revMovId = movementDao.insert(
           StockMovementEntity(
             productId = oldItem.productId,
             batchId = oldItem.batchId,
@@ -355,6 +358,7 @@ class InvoiceLifecycleRepository(
             createdAt = now
           )
         )
+        touchedMembers.add("stock_movements" to revMovId.toString())
       }
     }
     salesItemDao.deleteForInvoice(existing.id)
@@ -555,7 +559,8 @@ class InvoiceLifecycleRepository(
           remainingTotalCostPaise = (batchAfter.remainingTotalCostPaise - sliceCogs).coerceAtLeast(0L)
         )
       )
-      movementDao.insert(
+      touchedMembers.add("product_batches" to entity.batchId.toString())
+      val dispMovId = movementDao.insert(
         StockMovementEntity(
           productId = entity.productId,
           batchId = entity.batchId,
@@ -569,14 +574,19 @@ class InvoiceLifecycleRepository(
           createdAt = now
         )
       )
+      touchedMembers.add("stock_movements" to dispMovId.toString())
+    }
+    salesItemDao.getItemsForInvoiceSync(existing.id).forEach { insertedItem ->
+      touchedMembers.add("sales_invoice_items" to insertedItem.id.toString())
     }
 
     // 3. Subledger & Payment Allocation Reconciliation
     val oldActiveSubledger = subledgerDao.getActiveByReferenceSync("SALES_INVOICE", existing.id)
     for (se in oldActiveSubledger) {
       subledgerDao.markReversed(se.id, now, "Edited: $cleanReason")
+      touchedMembers.add("subledger_entries" to se.id.toString())
     }
-    subledgerDao.insert(
+    val newInvoiceSubledgerId = subledgerDao.insert(
       SubledgerEntryEntity(
         partyType = PartyType.CUSTOMER,
         partyId = req.customerId,
@@ -591,6 +601,7 @@ class InvoiceLifecycleRepository(
         createdAt = now
       )
     )
+    touchedMembers.add("subledger_entries" to newInvoiceSubledgerId.toString())
 
     val activeAllocs = allocationDao.getForInvoiceSync(PartyType.CUSTOMER, existing.id)
     var finalPaidPaise = 0L
@@ -599,7 +610,8 @@ class InvoiceLifecycleRepository(
       // Return old customer's INVOICE allocations to old customer's ADVANCE pool cleanly
       for (alloc in activeAllocs) {
         allocationDao.markReversed(alloc.id, now, "Invoice transferred to ${targetCustomer.shopName}: $cleanReason")
-        allocationDao.insert(
+        touchedMembers.add("payment_allocations" to alloc.id.toString())
+        val newAdvId = allocationDao.insert(
           PaymentAllocationEntity(
             paymentId = alloc.paymentId,
             partyType = PartyType.CUSTOMER,
@@ -612,6 +624,7 @@ class InvoiceLifecycleRepository(
             isFromAdvanceConsumption = false
           )
         )
+        touchedMembers.add("payment_allocations" to newAdvId.toString())
       }
     } else {
       val currentAllocated = activeAllocs.sumOf { it.allocatedAmountPaise }
@@ -632,20 +645,22 @@ class InvoiceLifecycleRepository(
           val trimFromAlloc = kotlin.math.min(excessLeft, alloc.allocatedAmountPaise)
           val keepOnInvoice = alloc.allocatedAmountPaise - trimFromAlloc
           allocationDao.markReversed(alloc.id, now, "Invoice edited down: $cleanReason")
+          touchedMembers.add("payment_allocations" to alloc.id.toString())
 
           if (keepOnInvoice > 0L) {
-            allocationDao.insert(
+            val keptId = allocationDao.insert(
               alloc.copy(
                 id = 0L,
                 allocatedAmountPaise = keepOnInvoice,
                 notes = "Adjusted allocation after edit on #${existing.invoiceNumber}"
               )
             )
+            touchedMembers.add("payment_allocations" to keptId.toString())
           }
 
           val toAdvance = kotlin.math.min(trimFromAlloc, advanceLeftToAssign)
           if (toAdvance > 0L) {
-            allocationDao.insert(
+            val advId = allocationDao.insert(
               PaymentAllocationEntity(
                 paymentId = alloc.paymentId,
                 partyType = PartyType.CUSTOMER,
@@ -658,6 +673,7 @@ class InvoiceLifecycleRepository(
                 isFromAdvanceConsumption = false
               )
             )
+            touchedMembers.add("payment_allocations" to advId.toString())
             advanceLeftToAssign -= toAdvance
           }
 
@@ -669,7 +685,7 @@ class InvoiceLifecycleRepository(
         }
 
         if (split.refundLiabilityPaise > 0L) {
-          refundDao.insert(
+          val refundId = refundDao.insert(
             RefundRecordEntity(
               partyType = PartyType.CUSTOMER,
               partyId = existing.customerId,
@@ -684,6 +700,7 @@ class InvoiceLifecycleRepository(
               recordedAt = now
             )
           )
+          touchedMembers.add("refund_records" to refundId.toString())
         }
         finalPaidPaise = newTotalPaise
       }
@@ -706,7 +723,7 @@ class InvoiceLifecycleRepository(
         )
       }
       if (assessment.isExceeded && req.allowCreditLimitOverride) {
-        auditDao.insert(
+        val ovAuditId = auditDao.insert(
           FinancialAuditLogEntity(
             operationType = AuditOperationType.FINANCIAL_ADJUSTMENT,
             entityType = "SALES_INVOICE",
@@ -727,6 +744,7 @@ class InvoiceLifecycleRepository(
             createdAt = now
           )
         )
+        touchedMembers.add("financial_audit_logs" to ovAuditId.toString())
       }
     }
 
@@ -758,7 +776,7 @@ class InvoiceLifecycleRepository(
     )
     salesDao.update(updatedInvoice)
 
-    auditDao.insert(
+    val editAuditId = auditDao.insert(
       FinancialAuditLogEntity(
         operationType = AuditOperationType.INVOICE_EDIT,
         entityType = "SALES_INVOICE",
@@ -782,8 +800,9 @@ class InvoiceLifecycleRepository(
         createdAt = now
       )
     )
+    touchedMembers.add("financial_audit_logs" to editAuditId.toString())
 
-    adjustmentEventDao.insert(
+    val editAdjId = adjustmentEventDao.insert(
       FinancialAdjustmentEventEntity(
         eventType = FinancialAdjustmentEventType.SALES_INVOICE_EDIT,
         sourceEntityType = "SALES_INVOICE",
@@ -800,6 +819,7 @@ class InvoiceLifecycleRepository(
         createdAt = now
       )
     )
+    touchedMembers.add("financial_adjustment_events" to editAdjId.toString())
 
     FinancialIdempotencyService.recordCommitted(
       dao = operationDao,
@@ -808,6 +828,17 @@ class InvoiceLifecycleRepository(
       payloadHash = payloadHash,
       resultEntityType = "SALES_INVOICE",
       resultEntityId = existing.id
+    )
+    normalizedIdemKey?.let { key ->
+      operationDao.getByScopeAndKeySync(FinancialOperationScope.EDIT_SALES_INVOICE, key)?.let { op ->
+        touchedMembers.add("financial_operations" to op.id.toString())
+      }
+    }
+    TransactionalOperationJournal.recordInTransaction(
+      db = db,
+      operationScope = "EDIT_SALES_INVOICE",
+      members = touchedMembers,
+      occurredAtMs = now
     )
     }
   }
@@ -879,6 +910,8 @@ class InvoiceLifecycleRepository(
     }
 
     val now = System.currentTimeMillis()
+    val touchedMembers = mutableListOf<Pair<String, String>>()
+    touchedMembers.add("purchase_invoices" to existing.id.toString())
     val existingBatches = batchDao.getBatchesByPurchaseInvoiceSync(existing.id)
     val oldBatchByKey = existingBatches.associateBy { it.productId to it.batchNumber }
     val seenOldBatchIds = mutableSetOf<Long>()
@@ -941,7 +974,8 @@ class InvoiceLifecycleRepository(
           )
         }
         batchDao.update(oldBatch.copy(isActive = false, currentQuantityPieces = 0, remainingTotalCostPaise = 0L))
-        movementDao.insert(
+        touchedMembers.add("product_batches" to oldBatch.id.toString())
+        val remMovId = movementDao.insert(
           StockMovementEntity(
             productId = oldBatch.productId,
             batchId = oldBatch.id,
@@ -955,6 +989,7 @@ class InvoiceLifecycleRepository(
             createdAt = now
           )
         )
+        touchedMembers.add("stock_movements" to remMovId.toString())
       }
     }
 
@@ -985,7 +1020,7 @@ class InvoiceLifecycleRepository(
     )
 
     if (allocationResult.isZeroValueFreightReclassified) {
-      auditDao.insert(
+      val freightAuditId = auditDao.insert(
         FinancialAuditLogEntity(
           operationType = AuditOperationType.FINANCIAL_ADJUSTMENT,
           entityType = "PURCHASE_INVOICE",
@@ -999,6 +1034,7 @@ class InvoiceLifecycleRepository(
           createdAt = now
         )
       )
+      touchedMembers.add("financial_audit_logs" to freightAuditId.toString())
     }
 
     purchaseItemDao.deleteForInvoice(existing.id)
@@ -1103,8 +1139,9 @@ class InvoiceLifecycleRepository(
             isActive = true
           )
         )
+        touchedMembers.add("product_batches" to oldBatch.id.toString())
         if (delta != 0) {
-          movementDao.insert(
+          val adjMovId = movementDao.insert(
             StockMovementEntity(
               productId = line.productId,
               batchId = oldBatch.id,
@@ -1118,6 +1155,7 @@ class InvoiceLifecycleRepository(
               createdAt = now
             )
           )
+          touchedMembers.add("stock_movements" to adjMovId.toString())
         }
       } else {
         val newBatchId = batchDao.insert(
@@ -1135,7 +1173,8 @@ class InvoiceLifecycleRepository(
             costProvenance = CostProvenance.EXACT_V6
           )
         )
-        movementDao.insert(
+        touchedMembers.add("product_batches" to newBatchId.toString())
+        val addMovId = movementDao.insert(
           StockMovementEntity(
             productId = line.productId,
             batchId = newBatchId,
@@ -1149,14 +1188,19 @@ class InvoiceLifecycleRepository(
             createdAt = now
           )
         )
+        touchedMembers.add("stock_movements" to addMovId.toString())
       }
+    }
+    purchaseItemDao.getItemsForInvoiceSync(existing.id).forEach { insertedItem ->
+      touchedMembers.add("purchase_invoice_items" to insertedItem.id.toString())
     }
 
     val oldActiveSubledger = subledgerDao.getActiveByReferenceSync("PURCHASE_INVOICE", existing.id)
     for (se in oldActiveSubledger) {
       subledgerDao.markReversed(se.id, now, "Edited: $cleanReason")
+      touchedMembers.add("subledger_entries" to se.id.toString())
     }
-    subledgerDao.insert(
+    val newSubId = subledgerDao.insert(
       SubledgerEntryEntity(
         partyType = PartyType.SUPPLIER,
         partyId = req.supplierId,
@@ -1171,6 +1215,7 @@ class InvoiceLifecycleRepository(
         createdAt = now
       )
     )
+    touchedMembers.add("subledger_entries" to newSubId.toString())
 
     val activeAllocs = allocationDao.getForInvoiceSync(PartyType.SUPPLIER, existing.id)
     var finalPaidPaise = 0L
@@ -1178,7 +1223,8 @@ class InvoiceLifecycleRepository(
     if (isSupplierTransfer) {
       for (alloc in activeAllocs) {
         allocationDao.markReversed(alloc.id, now, "Purchase transferred to ${targetSupplier.name}: $cleanReason")
-        allocationDao.insert(
+        touchedMembers.add("payment_allocations" to alloc.id.toString())
+        val newAdvId = allocationDao.insert(
           PaymentAllocationEntity(
             paymentId = alloc.paymentId,
             partyType = PartyType.SUPPLIER,
@@ -1191,6 +1237,7 @@ class InvoiceLifecycleRepository(
             isFromAdvanceConsumption = false
           )
         )
+        touchedMembers.add("payment_allocations" to newAdvId.toString())
       }
     } else {
       val currentAllocated = activeAllocs.sumOf { it.allocatedAmountPaise }
@@ -1208,18 +1255,20 @@ class InvoiceLifecycleRepository(
           val trim = kotlin.math.min(excessLeft, alloc.allocatedAmountPaise)
           val keep = alloc.allocatedAmountPaise - trim
           allocationDao.markReversed(alloc.id, now, "Purchase edited down: $cleanReason")
+          touchedMembers.add("payment_allocations" to alloc.id.toString())
           if (keep > 0L) {
-            allocationDao.insert(
+            val keptId = allocationDao.insert(
               alloc.copy(
                 id = 0L,
                 allocatedAmountPaise = keep,
                 notes = "Adjusted allocation after edit on #${existing.invoiceNumber}"
               )
             )
+            touchedMembers.add("payment_allocations" to keptId.toString())
           }
           val toAdv = kotlin.math.min(trim, advanceLeft)
           if (toAdv > 0L) {
-            allocationDao.insert(
+            val advId = allocationDao.insert(
               PaymentAllocationEntity(
                 paymentId = alloc.paymentId,
                 partyType = PartyType.SUPPLIER,
@@ -1232,13 +1281,14 @@ class InvoiceLifecycleRepository(
                 isFromAdvanceConsumption = false
               )
             )
+            touchedMembers.add("payment_allocations" to advId.toString())
             advanceLeft -= toAdv
           }
           excessLeft -= trim
         }
 
         if (split.refundLiabilityPaise > 0L) {
-          refundDao.insert(
+          val refundId = refundDao.insert(
             RefundRecordEntity(
               partyType = PartyType.SUPPLIER,
               partyId = existing.supplierId,
@@ -1253,6 +1303,7 @@ class InvoiceLifecycleRepository(
               recordedAt = now
             )
           )
+          touchedMembers.add("refund_records" to refundId.toString())
         }
         finalPaidPaise = newTotalPaise
       }
@@ -1289,7 +1340,7 @@ class InvoiceLifecycleRepository(
     )
     purchaseDao.update(updatedInvoice)
 
-    auditDao.insert(
+    val editAuditId = auditDao.insert(
       FinancialAuditLogEntity(
         operationType = AuditOperationType.INVOICE_EDIT,
         entityType = "PURCHASE_INVOICE",
@@ -1313,8 +1364,9 @@ class InvoiceLifecycleRepository(
         createdAt = now
       )
     )
+    touchedMembers.add("financial_audit_logs" to editAuditId.toString())
 
-    adjustmentEventDao.insert(
+    val editAdjId = adjustmentEventDao.insert(
       FinancialAdjustmentEventEntity(
         eventType = FinancialAdjustmentEventType.PURCHASE_INVOICE_EDIT,
         sourceEntityType = "PURCHASE_INVOICE",
@@ -1331,6 +1383,7 @@ class InvoiceLifecycleRepository(
         createdAt = now
       )
     )
+    touchedMembers.add("financial_adjustment_events" to editAdjId.toString())
 
     FinancialIdempotencyService.recordCommitted(
       dao = operationDao,
@@ -1339,6 +1392,17 @@ class InvoiceLifecycleRepository(
       payloadHash = payloadHash,
       resultEntityType = "PURCHASE_INVOICE",
       resultEntityId = existing.id
+    )
+    normalizedIdemKey?.let { key ->
+      operationDao.getByScopeAndKeySync(FinancialOperationScope.EDIT_PURCHASE_INVOICE, key)?.let { op ->
+        touchedMembers.add("financial_operations" to op.id.toString())
+      }
+    }
+    TransactionalOperationJournal.recordInTransaction(
+      db = db,
+      operationScope = "EDIT_PURCHASE_INVOICE",
+      members = touchedMembers,
+      occurredAtMs = now
     )
     }
   }
@@ -1400,9 +1464,12 @@ class InvoiceLifecycleRepository(
     }
 
     val now = System.currentTimeMillis()
+    val touchedMembers = mutableListOf<Pair<String, String>>()
+    touchedMembers.add("sales_invoices" to invoiceId.toString())
     for (alloc in activeAllocs) {
       allocationDao.markReversed(alloc.id, now, "Cancelled invoice #${invoice.invoiceNumber}: $cleanReason")
-      allocationDao.insert(
+      touchedMembers.add("payment_allocations" to alloc.id.toString())
+      val newAdvId = allocationDao.insert(
         PaymentAllocationEntity(
           paymentId = alloc.paymentId,
           partyType = PartyType.CUSTOMER,
@@ -1415,6 +1482,7 @@ class InvoiceLifecycleRepository(
           isFromAdvanceConsumption = false
         )
       )
+      touchedMembers.add("payment_allocations" to newAdvId.toString())
     }
 
     val items = salesItemDao.getItemsForInvoiceSync(invoiceId)
@@ -1438,7 +1506,8 @@ class InvoiceLifecycleRepository(
             remainingTotalCostPaise = batch.remainingTotalCostPaise + restoreCost
           )
         )
-        movementDao.insert(
+        touchedMembers.add("product_batches" to batch.id.toString())
+        val movId = movementDao.insert(
           StockMovementEntity(
             productId = item.productId,
             batchId = item.batchId,
@@ -1452,12 +1521,14 @@ class InvoiceLifecycleRepository(
             createdAt = now
           )
         )
+        touchedMembers.add("stock_movements" to movId.toString())
       }
     }
 
     val subledgerEntries = subledgerDao.getActiveByReferenceSync("SALES_INVOICE", invoiceId)
     for (se in subledgerEntries) {
       subledgerDao.markReversed(se.id, now, "Invoice cancelled: $cleanReason")
+      touchedMembers.add("subledger_entries" to se.id.toString())
     }
 
     salesDao.update(
@@ -1472,7 +1543,7 @@ class InvoiceLifecycleRepository(
       )
     )
 
-    auditDao.insert(
+    val cancelAuditId = auditDao.insert(
       FinancialAuditLogEntity(
         operationType = AuditOperationType.INVOICE_CANCEL,
         entityType = "SALES_INVOICE",
@@ -1493,8 +1564,9 @@ class InvoiceLifecycleRepository(
         createdAt = now
       )
     )
+    touchedMembers.add("financial_audit_logs" to cancelAuditId.toString())
 
-    adjustmentEventDao.insert(
+    val cancelAdjId = adjustmentEventDao.insert(
       FinancialAdjustmentEventEntity(
         eventType = FinancialAdjustmentEventType.SALES_INVOICE_CANCEL,
         sourceEntityType = "SALES_INVOICE",
@@ -1511,6 +1583,7 @@ class InvoiceLifecycleRepository(
         createdAt = now
       )
     )
+    touchedMembers.add("financial_adjustment_events" to cancelAdjId.toString())
 
     FinancialIdempotencyService.recordCommitted(
       dao = operationDao,
@@ -1519,6 +1592,17 @@ class InvoiceLifecycleRepository(
       payloadHash = payloadHash,
       resultEntityType = "SALES_INVOICE",
       resultEntityId = invoiceId
+    )
+    normalizedIdemKey?.let { key ->
+      operationDao.getByScopeAndKeySync(FinancialOperationScope.CANCEL_SALES_INVOICE, key)?.let { op ->
+        touchedMembers.add("financial_operations" to op.id.toString())
+      }
+    }
+    TransactionalOperationJournal.recordInTransaction(
+      db = db,
+      operationScope = "CANCEL_SALES_INVOICE",
+      members = touchedMembers,
+      occurredAtMs = now
     )
     }
   }
@@ -1588,9 +1672,12 @@ class InvoiceLifecycleRepository(
     }
 
     val now = System.currentTimeMillis()
+    val touchedMembers = mutableListOf<Pair<String, String>>()
+    touchedMembers.add("purchase_invoices" to invoiceId.toString())
     for (alloc in activeAllocs) {
       allocationDao.markReversed(alloc.id, now, "Cancelled purchase #${invoice.invoiceNumber}: $cleanReason")
-      allocationDao.insert(
+      touchedMembers.add("payment_allocations" to alloc.id.toString())
+      val newAdvId = allocationDao.insert(
         PaymentAllocationEntity(
           paymentId = alloc.paymentId,
           partyType = PartyType.SUPPLIER,
@@ -1603,13 +1690,15 @@ class InvoiceLifecycleRepository(
           isFromAdvanceConsumption = false
         )
       )
+      touchedMembers.add("payment_allocations" to newAdvId.toString())
     }
 
     for (b in batches) {
       val qtyToRemove = b.currentQuantityPieces
       batchDao.update(b.copy(isActive = false, currentQuantityPieces = 0, remainingTotalCostPaise = 0L))
+      touchedMembers.add("product_batches" to b.id.toString())
       if (qtyToRemove > 0) {
-        movementDao.insert(
+        val movId = movementDao.insert(
           StockMovementEntity(
             productId = b.productId,
             batchId = b.id,
@@ -1623,12 +1712,14 @@ class InvoiceLifecycleRepository(
             createdAt = now
           )
         )
+        touchedMembers.add("stock_movements" to movId.toString())
       }
     }
 
     val subledgerEntries = subledgerDao.getActiveByReferenceSync("PURCHASE_INVOICE", invoiceId)
     for (se in subledgerEntries) {
       subledgerDao.markReversed(se.id, now, "Purchase cancelled: $cleanReason")
+      touchedMembers.add("subledger_entries" to se.id.toString())
     }
 
     purchaseDao.update(
@@ -1643,7 +1734,7 @@ class InvoiceLifecycleRepository(
       )
     )
 
-    auditDao.insert(
+    val cancelAuditId = auditDao.insert(
       FinancialAuditLogEntity(
         operationType = AuditOperationType.INVOICE_CANCEL,
         entityType = "PURCHASE_INVOICE",
@@ -1663,8 +1754,9 @@ class InvoiceLifecycleRepository(
         createdAt = now
       )
     )
+    touchedMembers.add("financial_audit_logs" to cancelAuditId.toString())
 
-    adjustmentEventDao.insert(
+    val cancelAdjId = adjustmentEventDao.insert(
       FinancialAdjustmentEventEntity(
         eventType = FinancialAdjustmentEventType.PURCHASE_INVOICE_CANCEL,
         sourceEntityType = "PURCHASE_INVOICE",
@@ -1681,6 +1773,7 @@ class InvoiceLifecycleRepository(
         createdAt = now
       )
     )
+    touchedMembers.add("financial_adjustment_events" to cancelAdjId.toString())
 
     FinancialIdempotencyService.recordCommitted(
       dao = operationDao,
@@ -1689,6 +1782,17 @@ class InvoiceLifecycleRepository(
       payloadHash = payloadHash,
       resultEntityType = "PURCHASE_INVOICE",
       resultEntityId = invoiceId
+    )
+    normalizedIdemKey?.let { key ->
+      operationDao.getByScopeAndKeySync(FinancialOperationScope.CANCEL_PURCHASE_INVOICE, key)?.let { op ->
+        touchedMembers.add("financial_operations" to op.id.toString())
+      }
+    }
+    TransactionalOperationJournal.recordInTransaction(
+      db = db,
+      operationScope = "CANCEL_PURCHASE_INVOICE",
+      members = touchedMembers,
+      occurredAtMs = now
     )
     }
   }
